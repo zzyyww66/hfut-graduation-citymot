@@ -1,12 +1,19 @@
 from fastapi.testclient import TestClient
 
-from apps.api.main import app
-from apps.api.settings import get_settings
+from apps.api.main import create_app
+from apps.api.settings import Settings, get_settings
 
 
-def test_health_endpoint_returns_system_status():
+def build_client() -> tuple[TestClient, Settings]:
+    get_settings.cache_clear()
+    app = create_app()
     settings = get_settings()
-    client = TestClient(app)
+    return TestClient(app), settings
+
+
+def test_health_endpoint_returns_system_status(monkeypatch):
+    monkeypatch.setenv("CITYMOT_APP_NAME", "Configured City MOT")
+    client, settings = build_client()
 
     response = client.get(f"{settings.api_prefix}/healthz")
 
@@ -19,8 +26,7 @@ def test_health_endpoint_returns_system_status():
 
 
 def test_meta_endpoint_returns_phase_one_navigation():
-    settings = get_settings()
-    client = TestClient(app)
+    client, settings = build_client()
 
     response = client.get(f"{settings.api_prefix}/meta")
 
