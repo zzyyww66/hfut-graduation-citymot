@@ -9,7 +9,7 @@ from apps.api.db.base import Base
 class SystemInfo(Base):
     __tablename__ = "system_info"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
     app_name: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
     phase_label: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(

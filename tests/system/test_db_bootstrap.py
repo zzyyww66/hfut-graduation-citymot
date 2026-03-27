@@ -1,8 +1,30 @@
+import configparser
 from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import inspect
 
 from apps.api.db.base import Base
 from apps.api.db.models import SystemInfo
-from apps.api.db.session import build_engine
+from apps.api.db.session import SessionLocal, build_engine
+from apps.api.settings import get_settings
+
+
+@pytest.fixture(autouse=True)
+def clear_settings_cache() -> None:
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def sqlite_url(db_path: Path) -> str:
+    return f"sqlite+pysqlite:///{db_path}"
+
+
+def build_alembic_config() -> Config:
+    return Config("alembic.ini")
 
 
 def test_system_info_table_is_registered() -> None:
@@ -12,8 +34,7 @@ def test_system_info_table_is_registered() -> None:
     table = Base.metadata.tables["system_info"]
 
     assert list(table.primary_key.columns.keys()) == ["id"]
-    assert table.c.id.default is not None
-    assert table.c.id.default.arg == 1
+    assert table.c.id.default is None
     assert table.c.app_name.nullable is False
     assert table.c.app_name.unique is True
     assert table.c.app_name.type.length == 128
@@ -26,94 +47,72 @@ def test_system_info_table_is_registered() -> None:
 def test_build_engine_accepts_sqlite_for_local_smoke() -> None:
     engine = build_engine("sqlite+pysqlite:///:memory:")
 
-    assert engine.url.render_as_string(hide_password=False) == "sqlite+pysqlite:///:memory:"
+    try:
+        assert engine.url.render_as_string(hide_password=False) == "sqlite+pysqlite:///:memory:"
+    finally:
+        engine.dispose()
 
 
-def test_alembic_ini_matches_phase1_plan() -> None:
-    assert Path("alembic.ini").read_text(encoding="utf-8") == """[alembic]
-script_location = alembic
-sqlalchemy.url = postgresql+psycopg://citymot:citymot@localhost:5432/citymot
+def test_sessionlocal_starts_unbound_for_late_configuration() -> None:
+    assert SessionLocal.kw.get("bind") is None
 
-[loggers]
-keys = root,sqlalchemy,alembic
+    engine = build_engine("sqlite+pysqlite:///:memory:")
 
-[handlers]
-keys = console
-
-[formatters]
-keys = generic
-
-[logger_root]
-level = WARN
-handlers = console
-
-[logger_sqlalchemy]
-level = WARN
-handlers =
-qualname = sqlalchemy.engine
-
-[logger_alembic]
-level = INFO
-handlers = console
-qualname = alembic
-
-[handler_console]
-class = StreamHandler
-args = (sys.stderr,)
-level = NOTSET
-formatter = generic
-
-[formatter_generic]
-format = %(levelname)-5.5s [%(name)s] %(message)s
-"""
+    try:
+        with SessionLocal(bind=engine) as session:
+            bind = session.get_bind()
+            assert bind is not None
+            assert bind.url.render_as_string(hide_password=False) == "sqlite+pysqlite:///:memory:"
+    finally:
+        engine.dispose()
 
 
-def test_alembic_script_template_matches_phase1_plan() -> None:
-    assert Path("alembic/script.py.mako").read_text(encoding="utf-8") == '''"""${message}"""
+def test_alembic_upgrade_uses_settings_database_url_and_allows_multiple_inserts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = sqlite_url(tmp_path / "phase1.db")
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
 
-revision = ${repr(up_revision)}
-down_revision = ${repr(down_revision)}
-branch_labels = ${repr(branch_labels)}
-depends_on = ${repr(depends_on)}
+    command.upgrade(build_alembic_config(), "head")
 
-from alembic import op
-import sqlalchemy as sa
+    engine = build_engine(database_url)
 
+    try:
+        assert "system_info" in inspect(engine).get_table_names()
 
-def upgrade() -> None:
-    ${upgrades if upgrades else "pass"}
+        with SessionLocal(bind=engine) as session:
+            first = SystemInfo(app_name="City MOT Platform", phase_label="phase-1-foundation")
+            second = SystemInfo(app_name="City MOT Platform Second", phase_label="phase-1-foundation")
 
+            session.add_all([first, second])
+            session.commit()
+            session.refresh(first)
+            session.refresh(second)
 
-def downgrade() -> None:
-    ${downgrades if downgrades else "pass"}
-'''
-
-
-def test_phase1_bootstrap_migration_matches_phase1_plan() -> None:
-    assert (
-        Path("alembic/versions/20260327_0001_phase1_bootstrap.py").read_text(encoding="utf-8")
-        == '''"""phase1 bootstrap"""
-
-from alembic import op
-import sqlalchemy as sa
-
-revision = "20260327_0001"
-down_revision = None
-branch_labels = None
-depends_on = None
+            assert first.id == 1
+            assert second.id == 2
+    finally:
+        engine.dispose()
 
 
-def upgrade() -> None:
-    op.create_table(
-        "system_info",
-        sa.Column("id", sa.Integer(), primary_key=True),
-        sa.Column("app_name", sa.String(length=128), nullable=False, unique=True),
-        sa.Column("phase_label", sa.String(length=64), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-    )
+def test_alembic_downgrade_drops_system_info_table(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    database_url = sqlite_url(tmp_path / "phase1.db")
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    alembic_config = build_alembic_config()
+
+    command.upgrade(alembic_config, "head")
+    command.downgrade(alembic_config, "base")
+
+    engine = build_engine(database_url)
+
+    try:
+        assert "system_info" not in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()
 
 
-def downgrade() -> None:
-    op.drop_table("system_info")
-'''
-    )
+def test_alembic_logger_does_not_propagate_to_root() -> None:
+    parser = configparser.ConfigParser()
+    parser.read("alembic.ini")
+
+    assert parser.get("logger_alembic", "propagate") == "0"
