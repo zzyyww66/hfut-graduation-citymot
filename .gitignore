@@ -77,3 +77,5 @@ boxmot/motion/cmc/*.jpg
 *:Zone.Identifier
 sompt22/
 测试结果/
+.superpowers/
+.worktrees/
