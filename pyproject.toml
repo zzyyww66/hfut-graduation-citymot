@@ -205,7 +205,7 @@ boxmot = "boxmot.engine.cli:main"
 
 [dependency-groups]
 dev  = ["ipykernel>=6.29.5,<7.0.0", "pre-commit>=4.0.1"]
-test = ["pytest>=8.0.2,<9.0.0", "pytest-cov>=6.0.0,<7.0.0"]
+test = ["pytest>=8.0.2,<9.0.0", "pytest-cov>=6.0.0,<7.0.0", "httpx>=0.28.1"]
 docs = [
   "mkdocs>=1.6.1", "mkdocs-click>=0.9.0",
   "mkdocs-include-markdown-plugin>=7.1.6",
@@ -218,6 +218,16 @@ docs = [
 #############################
 
 [project.optional-dependencies]
+system = [
+  "fastapi>=0.115.12",
+  "uvicorn[standard]>=0.34.0",
+  "sqlalchemy>=2.0.46",
+  "alembic>=1.14.1",
+  "psycopg[binary]>=3.2.6",
+  "pydantic-settings>=2.7.1",
+  "redis>=5.2.1",
+]
+
 yolo = [
   "ultralytics>=3.8.200",
   "yolox==0.3.0",

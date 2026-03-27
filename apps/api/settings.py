@@ -1,0 +1,26 @@
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="CITYMOT_",
+        env_file=".env",
+        extra="ignore",
+    )
+
+    app_name: str = "City MOT Platform"
+    api_prefix: str = "/api/v1"
+    database_url: str = "postgresql+psycopg://citymot:citymot@localhost:5432/citymot"
+    redis_url: str = "redis://localhost:6379/0"
+    recordings_root: Path = Field(default_factory=lambda: Path("runtime/recordings"))
+    ui_origin: str = "http://localhost:5173"
+    timezone: str = "UTC"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
