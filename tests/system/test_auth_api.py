@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from apps.api.bootstrap.seed_rbac import seed_rbac
 from apps.api.auth import dependencies as auth_dependencies
 from apps.api.auth import security as auth_security
 from apps.api.auth.security import decode_access_token, hash_password
@@ -120,6 +121,52 @@ def seed_default_users(session: Session) -> None:
     seed_admin_user(session)
 
 
+def seed_canonical_role_user(
+    session: Session,
+    *,
+    role_slug: str,
+    email: str,
+    password: str,
+    display_name: str,
+) -> User:
+    role = session.scalar(select(Role).where(Role.slug == role_slug))
+    assert role is not None
+
+    user = User(
+        email=email,
+        display_name=display_name,
+        password_hash=hash_password(password),
+        is_active=True,
+        roles=[role],
+    )
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    return user
+
+
+def build_client_with_seeded_canonical_roles(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    auth_secret: str | None = DEFAULT_AUTH_SECRET,
+) -> TestClient:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase2_seeded_roles.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_EMAIL", "admin@citymot.io")
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_PASSWORD", "super-secret-pass")
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_NAME", "System Admin")
+    if auth_secret is None:
+        monkeypatch.delenv("CITYMOT_AUTH_SECRET_KEY", raising=False)
+    else:
+        monkeypatch.setenv("CITYMOT_AUTH_SECRET_KEY", auth_secret)
+    get_settings.cache_clear()
+    command.upgrade(Config("alembic.ini"), "head")
+    configure_session_local(database_url)
+    seed_rbac()
+    return TestClient(create_app())
+
+
 def build_client(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -175,6 +222,53 @@ def test_login_returns_token_and_allowed_sections(monkeypatch: pytest.MonkeyPatc
         "algorithm-lab",
         "devices",
         "system",
+    ]
+
+
+def test_seeded_monitoring_operator_login_returns_canonical_role_and_sections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = build_client_with_seeded_canonical_roles(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        seed_canonical_role_user(
+            session,
+            role_slug="monitoring_operator",
+            email="operator@citymot.io",
+            password="operator-pass",
+            display_name="Monitoring Operator",
+        )
+
+    payload = login(client, "operator@citymot.io", "operator-pass")
+
+    assert payload["user"]["roles"] == ["monitoring_operator"]
+    assert payload["sections"] == ["overview", "realtime", "history"]
+    assert payload["permissions"] == ["history:view", "overview:view", "realtime:view"]
+
+
+def test_seeded_analyst_login_returns_canonical_role_and_sections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = build_client_with_seeded_canonical_roles(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        seed_canonical_role_user(
+            session,
+            role_slug="analyst",
+            email="analyst@citymot.io",
+            password="analyst-pass",
+            display_name="Research Analyst",
+        )
+
+    payload = login(client, "analyst@citymot.io", "analyst-pass")
+
+    assert payload["user"]["roles"] == ["analyst"]
+    assert payload["sections"] == ["overview", "history", "algorithm-lab"]
+    assert payload["permissions"] == [
+        "algorithm_lab:view",
+        "analysis_jobs:manage",
+        "history:view",
+        "overview:view",
     ]
 
 

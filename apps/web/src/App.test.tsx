@@ -90,6 +90,85 @@ describe("frontend auth shell", () => {
     expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
   });
 
+  test("shows only monitoring operator sections in the shell navigation", async () => {
+    const session = createSession({
+      permissions: ["overview:view", "realtime:view", "history:view"],
+      sections: ["overview", "realtime", "history"],
+      user: {
+        id: 2,
+        email: "operator@citymot.io",
+        display_name: "Monitoring Operator",
+        roles: ["monitoring_operator"],
+      },
+    });
+
+    const fetchMock = mockFetch(() => jsonResponse(session));
+
+    renderApp(["/realtime"], { initialSession: session });
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Realtime Monitoring",
+      }),
+    ).toBeInTheDocument();
+
+    const navigation = screen.getByRole("navigation");
+
+    expect(within(navigation).getByText("Overview")).toBeInTheDocument();
+    expect(within(navigation).getByText("Realtime Monitoring")).toBeInTheDocument();
+    expect(within(navigation).getByText("Historical Analysis")).toBeInTheDocument();
+    expect(within(navigation).queryByText("Algorithm Lab")).not.toBeInTheDocument();
+    expect(
+      within(navigation).queryByText("Device & Rule Management"),
+    ).not.toBeInTheDocument();
+    expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
+    expect(screen.getByText("monitoring_operator")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("shows only analyst sections in the shell navigation", async () => {
+    const session = createSession({
+      permissions: [
+        "overview:view",
+        "history:view",
+        "algorithm_lab:view",
+        "analysis_jobs:manage",
+      ],
+      sections: ["overview", "history", "algorithm-lab"],
+      user: {
+        id: 3,
+        email: "analyst@citymot.io",
+        display_name: "Research Analyst",
+        roles: ["analyst"],
+      },
+    });
+
+    const fetchMock = mockFetch(() => jsonResponse(session));
+
+    renderApp(["/algorithm-lab"], { initialSession: session });
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Algorithm Lab",
+      }),
+    ).toBeInTheDocument();
+
+    const navigation = screen.getByRole("navigation");
+
+    expect(within(navigation).getByText("Overview")).toBeInTheDocument();
+    expect(within(navigation).getByText("Historical Analysis")).toBeInTheDocument();
+    expect(within(navigation).getByText("Algorithm Lab")).toBeInTheDocument();
+    expect(within(navigation).queryByText("Realtime Monitoring")).not.toBeInTheDocument();
+    expect(
+      within(navigation).queryByText("Device & Rule Management"),
+    ).not.toBeInTheDocument();
+    expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
+    expect(screen.getByText("analyst")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   test("restores an authenticated session and filters navigation to allowed sections", async () => {
     const session = createSession();
 
