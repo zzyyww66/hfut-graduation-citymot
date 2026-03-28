@@ -83,6 +83,8 @@ Phase 1 adds a minimal center-platform shell beside the existing BoxMOT algorith
 ```bash
 cp .env.system.example .env
 ./scripts/dev/start_system.sh
+uv sync --all-extras --all-groups
+uv run alembic upgrade head
 uv run uvicorn apps.api.main:app --reload --host 0.0.0.0 --port 8000
 npm --prefix apps/web install
 npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173

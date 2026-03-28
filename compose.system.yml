@@ -5,6 +5,12 @@ services:
       POSTGRES_DB: citymot
       POSTGRES_USER: citymot
       POSTGRES_PASSWORD: citymot
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U citymot -d citymot"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
     ports:
       - "5432:5432"
     volumes:
@@ -12,6 +18,12 @@ services:
 
   redis:
     image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 2s
     ports:
       - "6379:6379"
     volumes:

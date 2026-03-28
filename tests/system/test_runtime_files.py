@@ -3,19 +3,69 @@ from pathlib import Path
 import yaml
 
 
-def test_runtime_manifest_declares_postgres_and_redis() -> None:
+def test_runtime_manifest_declares_expected_service_contract() -> None:
     compose_data = yaml.safe_load(Path("compose.system.yml").read_text(encoding="utf-8"))
+    services = compose_data["services"]
 
-    assert {"postgres", "redis"} <= set(compose_data["services"].keys())
+    assert {"postgres", "redis"} <= set(services)
+    assert compose_data["volumes"] == {
+        "citymot-postgres": None,
+        "citymot-redis": None,
+    }
+
+    postgres = services["postgres"]
+    assert postgres["image"] == "postgres:16"
+    assert postgres["environment"] == {
+        "POSTGRES_DB": "citymot",
+        "POSTGRES_USER": "citymot",
+        "POSTGRES_PASSWORD": "citymot",
+    }
+    assert postgres["ports"] == ["5432:5432"]
+    assert postgres["volumes"] == ["citymot-postgres:/var/lib/postgresql/data"]
+    assert postgres["healthcheck"]["test"] == ["CMD-SHELL", "pg_isready -U citymot -d citymot"]
+
+    redis = services["redis"]
+    assert redis["image"] == "redis:7"
+    assert redis["ports"] == ["6379:6379"]
+    assert redis["volumes"] == ["citymot-redis:/data"]
+    assert redis["healthcheck"]["test"] == ["CMD", "redis-cli", "ping"]
 
 
-def test_env_template_declares_required_system_variables() -> None:
-    text = Path(".env.system.example").read_text(encoding="utf-8")
+def test_env_template_declares_exact_system_defaults() -> None:
+    lines = set(Path(".env.system.example").read_text(encoding="utf-8").splitlines())
 
-    for key in (
-        "CITYMOT_DATABASE_URL",
-        "CITYMOT_REDIS_URL",
-        "CITYMOT_UI_ORIGIN",
-        "CITYMOT_RECORDINGS_ROOT",
-    ):
-        assert key in text
+    assert {
+        "CITYMOT_APP_NAME=City MOT Platform",
+        "CITYMOT_API_PREFIX=/api/v1",
+        "CITYMOT_DATABASE_URL=postgresql+psycopg://citymot:citymot@localhost:5432/citymot",
+        "CITYMOT_REDIS_URL=redis://localhost:6379/0",
+        "CITYMOT_RECORDINGS_ROOT=runtime/recordings",
+        "CITYMOT_UI_ORIGIN=http://localhost:5173",
+        "CITYMOT_TIMEZONE=UTC",
+    } <= lines
+
+
+def test_start_system_script_uses_preflight_wait_and_env_driven_flow() -> None:
+    script = Path("scripts/dev/start_system.sh").read_text(encoding="utf-8")
+
+    assert 'command -v docker >/dev/null 2>&1' in script
+    assert 'docker compose -f compose.system.yml up -d --wait postgres redis' in script
+    assert 'mkdir -p runtime/recordings' in script
+    assert 'echo "  cp .env.system.example .env"' in script
+    assert 'echo "  uv sync --all-extras --all-groups"' in script
+    assert 'echo "  uv run alembic upgrade head"' in script
+    assert 'CITYMOT_DATABASE_URL=' not in script
+
+
+def test_readme_documents_same_canonical_bootstrap_steps() -> None:
+    readme = Path("README.md").read_text(encoding="utf-8")
+
+    assert "## System Apps" in readme
+    assert "cp .env.system.example .env" in readme
+    assert "./scripts/dev/start_system.sh" in readme
+    assert "uv sync --all-extras --all-groups" in readme
+    assert "uv run alembic upgrade head" in readme
+    assert "uv run uvicorn apps.api.main:app --reload --host 0.0.0.0 --port 8000" in readme
+    assert "npm --prefix apps/web install" in readme
+    assert "npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173" in readme
+    assert "curl http://localhost:8000/api/v1/healthz" in readme
