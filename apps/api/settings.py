@@ -19,6 +19,12 @@ class Settings(BaseSettings):
     recordings_root: Path = Field(default_factory=lambda: Path("runtime/recordings"))
     ui_origin: str = "http://localhost:5173"
     timezone: str = "UTC"
+    auth_secret_key: str = "change-me-phase2"
+    auth_algorithm: str = "HS256"
+    auth_access_token_ttl_minutes: int = 60
+    bootstrap_admin_email: str = "admin@citymot.local"
+    bootstrap_admin_password: str = "change-me-now"
+    bootstrap_admin_name: str = "System Administrator"
 
 
 @lru_cache(maxsize=1)
