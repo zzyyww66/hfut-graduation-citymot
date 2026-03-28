@@ -441,8 +441,16 @@ def test_system_shell_route_rejects_insufficient_permissions(
 
 
 def test_inactive_user_token_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    client = build_client(monkeypatch, tmp_path, seed=lambda session: (seed_admin_user(session), seed_inactive_user(session)))
-    inactive_token = encode_access_token({"sub": "inactive@citymot.io", "type": "access", "exp": 4102444800})
+    seeded_users: dict[str, User] = {}
+
+    def seed(session: Session) -> None:
+        seed_admin_user(session)
+        seeded_users["inactive"] = seed_inactive_user(session)
+
+    client = build_client(monkeypatch, tmp_path, seed=seed)
+    inactive_token = encode_access_token(
+        {"sub": str(seeded_users["inactive"].id), "type": "access", "exp": 4102444800}
+    )
 
     response = client.get("/api/v1/auth/me", headers=bearer_headers(inactive_token))
 
