@@ -2,7 +2,7 @@ from collections.abc import Iterable
 
 from sqlalchemy import select
 
-from apps.api.auth.security import hash_password
+from apps.api.auth.security import hash_password, verify_password
 from apps.api.auth.service import SECTION_PERMISSION_MAP
 from apps.api.db.models.auth import Permission, Role, User
 from apps.api.db.session import SessionLocal, configure_session_local
@@ -120,6 +120,8 @@ def seed_rbac() -> dict[str, object]:
                 is_active=True,
             )
             session.add(admin)
+        elif not verify_password(admin_password, admin.password_hash):
+            admin.password_hash = hash_password(admin_password)
 
         admin.display_name = admin_display_name
         admin.is_active = True

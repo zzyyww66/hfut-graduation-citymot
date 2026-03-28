@@ -105,6 +105,8 @@ After migrating the database, seed the canonical Phase 2 roles and the bootstrap
 uv run python -m apps.api.bootstrap.seed_rbac
 ```
 
+Change the placeholder auth secret and bootstrap admin password in `.env` before the first seed outside local demos.
+
 Then sign in with the values from `.env`:
 
 - email: `CITYMOT_BOOTSTRAP_ADMIN_EMAIL`

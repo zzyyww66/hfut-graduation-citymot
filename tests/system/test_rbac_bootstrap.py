@@ -61,12 +61,17 @@ def test_seed_rbac_creates_roles_permissions_and_admin(
     with SessionLocal() as session:
         roles = session.scalars(select(Role).order_by(Role.slug)).all()
         permissions = session.scalars(select(Permission).order_by(Permission.slug)).all()
+        roles_by_slug = {role.slug: role for role in roles}
         admin = session.scalar(select(User).where(User.email == "admin@citymot.io"))
 
         assert [role.slug for role in roles] == sorted(ROLE_PERMISSION_MAP)
         assert {permission.slug for permission in permissions} == {
             slug for permission_slugs in ROLE_PERMISSION_MAP.values() for slug in permission_slugs
         }
+        assert {permission.slug for permission in roles_by_slug["monitoring_operator"].permissions} == ROLE_PERMISSION_MAP[
+            "monitoring_operator"
+        ]
+        assert {permission.slug for permission in roles_by_slug["analyst"].permissions} == ROLE_PERMISSION_MAP["analyst"]
         assert admin is not None
         assert admin.display_name == "Phase 2 Admin"
         assert admin.is_active is True
@@ -99,3 +104,31 @@ def test_seed_rbac_is_idempotent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
         assert admin is not None
         assert [role.slug for role in admin.roles] == ["system_admin"]
+
+
+def test_seed_rbac_reseeds_bootstrap_admin_password_from_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase2_seed.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_EMAIL", "admin@citymot.io")
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_PASSWORD", "super-secret-pass")
+
+    command.upgrade(build_alembic_config(), "head")
+    configure_session_local(database_url)
+
+    first = seed_rbac()
+
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_PASSWORD", "rotated-secret-pass")
+    get_settings.cache_clear()
+    second = seed_rbac()
+
+    assert first["created_admin"] is True
+    assert second["created_admin"] is False
+
+    with SessionLocal() as session:
+        admin = session.scalar(select(User).where(User.email == "admin@citymot.io"))
+
+        assert admin is not None
+        assert verify_password("super-secret-pass", admin.password_hash) is False
+        assert verify_password("rotated-secret-pass", admin.password_hash) is True
