@@ -146,6 +146,76 @@ describe("frontend auth shell", () => {
     ).toBeInTheDocument();
   });
 
+  test("routes authenticated users without shell sections into the protected no-access state", async () => {
+    const session = createSession({
+      permissions: [],
+      sections: [],
+    });
+
+    const fetchMock = mockFetch(() => jsonResponse(session));
+
+    renderApp(["/login"], { initialSession: session });
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "No shell sections assigned",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/does not currently map to any frontend section/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { level: 1, name: /sign in/i }),
+    ).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("preserves the cached session when auth restore fails transiently", async () => {
+    const session = createSession();
+
+    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+
+    const fetchMock = mockFetch(() =>
+      jsonResponse(
+        { detail: "Service unavailable" },
+        { status: 503, statusText: "Service Unavailable" },
+      ),
+    );
+
+    renderApp(["/devices"]);
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Device & Rule Management",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { level: 1, name: /sign in/i }),
+    ).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(window.localStorage.getItem(SESSION_STORAGE_KEY) ?? "null")).toEqual(
+      session,
+    );
+  });
+
+  test("clears the cached session when auth restore returns an invalid payload", async () => {
+    const session = createSession();
+
+    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+
+    const fetchMock = mockFetch(() => jsonResponse({ access_token: "broken" }));
+
+    renderApp(["/devices"]);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /sign in/i }),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(window.localStorage.getItem(SESSION_STORAGE_KEY)).toBeNull();
+  });
+
   test("logs in against the auth API and supports logout", async () => {
     const session = createSession({
       permissions: ["system:view"],

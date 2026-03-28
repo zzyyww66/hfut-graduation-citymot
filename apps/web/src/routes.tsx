@@ -52,6 +52,7 @@ export function AppRoutes() {
   const { session } = useAuth();
   const visibleSections =
     session === null ? [] : getVisibleShellSections(session.sections);
+  const hasVisibleSections = visibleSections.length > 0;
   const defaultPath = getDefaultShellPath(session?.sections ?? []);
 
   return (
@@ -59,6 +60,7 @@ export function AppRoutes() {
       <Route path="/login" element={<LoginPage />} />
 
       <Route element={<ProtectedShell />}>
+        {!hasVisibleSections ? <Route index element={null} /> : null}
         {visibleSections.map((section) =>
           section.path === "/" ? (
             <Route
@@ -74,7 +76,10 @@ export function AppRoutes() {
             />
           ),
         )}
-        <Route path="*" element={<Navigate replace to={defaultPath} />} />
+        <Route
+          path="*"
+          element={hasVisibleSections ? <Navigate replace to={defaultPath} /> : null}
+        />
       </Route>
     </Routes>
   );

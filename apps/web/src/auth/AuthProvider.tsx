@@ -6,6 +6,8 @@ import {
   type PropsWithChildren,
 } from "react";
 
+import { ApiError } from "../lib/api";
+
 import { clearStoredSession, persistSession, readStoredSession } from "./storage";
 import { getCurrentSession, loginSession } from "./sessionApi";
 import type { LoginCredentials, SessionPayload } from "./types";
@@ -23,6 +25,14 @@ type AuthContextValue = {
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+
+function shouldClearSessionOnRestoreError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.status === 401 || error.status === 403;
+  }
+
+  return error instanceof Error && error.message === "Invalid session payload.";
+}
 
 function getInitialAuthState(
   initialSession?: SessionPayload | null,
@@ -70,15 +80,23 @@ export function AuthProvider({
           session,
         });
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!isCurrent) {
           return;
         }
 
-        clearStoredSession();
+        if (shouldClearSessionOnRestoreError(error)) {
+          clearStoredSession();
+          setState({
+            status: "unauthenticated",
+            session: null,
+          });
+          return;
+        }
+
         setState({
-          status: "unauthenticated",
-          session: null,
+          status: "authenticated",
+          session: state.session,
         });
       });
 

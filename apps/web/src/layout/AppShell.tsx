@@ -107,7 +107,7 @@ export function getVisibleShellSections(sectionKeys: AppSectionKey[]): ShellSect
 }
 
 export function getDefaultShellPath(sectionKeys: AppSectionKey[]): string {
-  return getVisibleShellSections(sectionKeys)[0]?.path ?? "/login";
+  return getVisibleShellSections(sectionKeys)[0]?.path ?? "/";
 }
 
 export function AppShell() {
