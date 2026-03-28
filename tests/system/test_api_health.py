@@ -43,4 +43,26 @@ def test_meta_endpoint_returns_phase_one_navigation():
             "devices",
             "system",
         ],
+        "tracking_baseline": {
+            "detector": "yolov8m_pretrain_crowdhuman",
+            "reid": "osnet_x0_25_msmt17",
+            "tracker": "bytetrack",
+            "tracker_config": "boxmot/configs/trackers/bytetrack_improved.yaml",
+        },
+        "demo_dataset": {
+            "dataset": "DukeMTMC",
+            "mode": "simulated_edge",
+            "channel_count": 8,
+            "camera_ids": [
+                "duke-01",
+                "duke-02",
+                "duke-03",
+                "duke-04",
+                "duke-05",
+                "duke-06",
+                "duke-07",
+                "duke-08",
+            ],
+            "video_root_policy": "runtime-configured",
+        },
     }

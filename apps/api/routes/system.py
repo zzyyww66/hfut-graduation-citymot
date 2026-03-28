@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from apps.api.platform_contract import build_phase_one_contract
 from apps.api.settings import get_settings
 
 system_router = APIRouter(tags=["system"])
@@ -16,9 +17,9 @@ def healthz() -> dict[str, str]:
 
 
 @system_router.get("/meta")
-def meta() -> dict[str, str | list[str]]:
+def meta() -> dict[str, object]:
     settings = get_settings()
-    return {
+    response: dict[str, object] = {
         "app_name": settings.app_name,
         "api_prefix": settings.api_prefix,
         "phase": "phase-1-foundation",
@@ -31,3 +32,5 @@ def meta() -> dict[str, str | list[str]]:
             "system",
         ],
     }
+    response.update(build_phase_one_contract())
+    return response

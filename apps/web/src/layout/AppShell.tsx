@@ -18,9 +18,9 @@ export const SHELL_SECTIONS: ShellSection[] = [
       "Phase 1 establishes the platform shell, API boundary, and navigation structure.",
     phaseTag: "Phase 1",
     futurePhases: [
-      "Shared command center orientation",
-      "System-wide health snapshot",
-      "Landing workflow for operators",
+      "Online device count",
+      "Active streams",
+      "Storage and service health summaries",
     ],
   },
   {
@@ -28,12 +28,12 @@ export const SHELL_SECTIONS: ShellSection[] = [
     label: "Realtime Monitoring",
     navPhase: "Phase 6",
     description:
-      "Reserved for live camera operations, alert context, and active event coordination.",
+      "Reserved for multi-camera live monitoring with a user-selected main analysis channel.",
     phaseTag: "Reserved for Phase 6",
     futurePhases: [
-      "Live stream wall and focus view",
-      "Realtime incident panels",
-      "Operator escalation controls",
+      "Multi-camera live view",
+      "Main analysis channel selection",
+      "Realtime overlays and device health",
     ],
   },
   {
@@ -41,12 +41,12 @@ export const SHELL_SECTIONS: ShellSection[] = [
     label: "Historical Analysis",
     navPhase: "Phases 7-8",
     description:
-      "Reserved for timeline review, retrieval workflows, and offline evidence handling.",
+      "Reserved for replay, track search, and result-version-aware analysis.",
     phaseTag: "Reserved for Phases 7 and 8",
     futurePhases: [
-      "Playback and scrubbing workspace",
-      "Track search and filtering",
-      "Export-oriented review tooling",
+      "Single-camera playback",
+      "Synchronized multi-camera playback",
+      "Track search and version selection",
     ],
   },
   {
@@ -54,12 +54,12 @@ export const SHELL_SECTIONS: ShellSection[] = [
     label: "Algorithm Lab",
     navPhase: "Phase 10",
     description:
-      "Reserved for experiment-facing algorithm evaluation once the platform data loop exists.",
+      "Reserved for frame-accurate tracker explanation and baseline-vs-improved comparison.",
     phaseTag: "Reserved for Phase 10",
     futurePhases: [
-      "Model and tracker comparisons",
-      "Run summaries and diagnostics",
-      "Research-facing validation surfaces",
+      "Evolution mode",
+      "Decision explanations",
+      "Baseline-vs-improved comparison",
     ],
   },
   {
@@ -67,12 +67,12 @@ export const SHELL_SECTIONS: ShellSection[] = [
     label: "Device & Rule Management",
     navPhase: "Phases 3 and 9",
     description:
-      "Reserved for edge inventory, stream configuration, and rule lifecycle management.",
+      "Reserved for cameras, edge nodes, stream configuration, and rule lifecycle management.",
     phaseTag: "Reserved for Phases 3 and 9",
     futurePhases: [
-      "Device registry and status",
-      "Zone and rule configuration",
-      "Deployment-oriented configuration review",
+      "Cameras and edge nodes",
+      "Stream configuration",
+      "Region rules and retention settings",
     ],
   },
   {
@@ -80,12 +80,12 @@ export const SHELL_SECTIONS: ShellSection[] = [
     label: "System Management",
     navPhase: "Phase 2+",
     description:
-      "Reserved for platform settings, operational controls, and later administration tasks.",
+      "Reserved for users, permissions, audit logs, analysis jobs, and platform settings.",
     phaseTag: "Reserved for Phase 2 and later",
     futurePhases: [
-      "Platform configuration surfaces",
-      "Background job and service status",
-      "Administrative controls and auditing",
+      "Users, roles, and permissions",
+      "Audit logs",
+      "Analysis jobs and system settings",
     ],
   },
 ];

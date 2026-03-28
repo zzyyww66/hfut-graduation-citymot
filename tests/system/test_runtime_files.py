@@ -69,3 +69,22 @@ def test_readme_documents_same_canonical_bootstrap_steps() -> None:
     assert "npm --prefix apps/web install" in readme
     assert "npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173" in readme
     assert "curl http://localhost:8000/api/v1/healthz" in readme
+
+
+def test_readme_freezes_phase_one_tracking_and_demo_conventions() -> None:
+    readme = Path("README.md").read_text(encoding="utf-8")
+
+    assert "## Phase 1 Frozen Defaults" in readme
+    assert (
+        "- Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + "
+        "`osnet_x0_25_msmt17` ReID + `bytetrack` with "
+        "`boxmot/configs/trackers/bytetrack_improved.yaml`."
+    ) in readme
+    assert (
+        "- Duke demo convention: 8 simulated-edge replay channels named "
+        "`duke-01` through `duke-08`."
+    ) in readme
+    assert (
+        "- Duke demo video roots stay runtime-configured; Phase 1 does not hard-code "
+        "dataset paths into platform boot code."
+    ) in readme

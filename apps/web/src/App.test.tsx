@@ -5,12 +5,32 @@ import { describe, expect, test } from "vitest";
 import App from "./App";
 
 const REQUIRED_SECTIONS = [
-  { path: "/", label: "Overview" },
-  { path: "/realtime", label: "Realtime Monitoring" },
-  { path: "/history", label: "Historical Analysis" },
-  { path: "/algorithm-lab", label: "Algorithm Lab" },
-  { path: "/devices", label: "Device & Rule Management" },
-  { path: "/system", label: "System Management" },
+  { path: "/", label: "Overview", futureBullet: "Online device count" },
+  {
+    path: "/realtime",
+    label: "Realtime Monitoring",
+    futureBullet: "Main analysis channel selection",
+  },
+  {
+    path: "/history",
+    label: "Historical Analysis",
+    futureBullet: "Synchronized multi-camera playback",
+  },
+  {
+    path: "/algorithm-lab",
+    label: "Algorithm Lab",
+    futureBullet: "Baseline-vs-improved comparison",
+  },
+  {
+    path: "/devices",
+    label: "Device & Rule Management",
+    futureBullet: "Region rules and retention settings",
+  },
+  {
+    path: "/system",
+    label: "System Management",
+    futureBullet: "Analysis jobs and system settings",
+  },
 ] as const;
 
 function renderApp(initialEntries: string[]) {
@@ -46,7 +66,7 @@ describe("frontend shell routes", () => {
 
   test.each(REQUIRED_SECTIONS)(
     "resolves $path to the $label placeholder page",
-    ({ path, label }) => {
+    ({ path, label, futureBullet }) => {
       renderApp([path]);
 
       expect(
@@ -60,6 +80,7 @@ describe("frontend shell routes", () => {
         screen.getByText("This section is intentionally a placeholder in Phase 1."),
       ).toBeInTheDocument();
       expect(screen.getByText("What lands here later")).toBeInTheDocument();
+      expect(screen.getByText(futureBullet)).toBeInTheDocument();
     },
   );
 

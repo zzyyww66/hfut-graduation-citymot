@@ -96,6 +96,13 @@ Backend health check:
 curl http://localhost:8000/api/v1/healthz
 ```
 
+## Phase 1 Frozen Defaults
+
+- Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_improved.yaml`.
+- Duke demo convention: 8 simulated-edge replay channels named `duke-01` through `duke-08`.
+- Duke demo video roots stay runtime-configured; Phase 1 does not hard-code dataset paths into platform boot code.
+- These defaults are also exposed through `GET /api/v1/meta` so later phases reuse one canonical platform contract.
+
 ## 💻 CLI
 
 BoxMOT provides a unified CLI with a simple syntax:
