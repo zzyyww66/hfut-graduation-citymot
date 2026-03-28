@@ -1,0 +1,138 @@
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from apps.api.db.session import SessionLocal
+from tests.system.test_auth_api import (
+    bearer_headers,
+    build_client_with_seeded_canonical_roles,
+    seed_canonical_role_user,
+)
+
+
+def create_system_admin_client(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> tuple[TestClient, str]:
+    client = build_client_with_seeded_canonical_roles(monkeypatch, tmp_path)
+    login_response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@citymot.io", "password": "super-secret-pass"},
+    )
+    assert login_response.status_code == 200
+    return client, str(login_response.json()["access_token"])
+
+
+def test_system_admin_can_manage_devices_and_stream_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    video_file = tmp_path / "cam-01.mp4"
+    video_file.write_bytes(b"video")
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+    headers = bearer_headers(access_token)
+
+    created_edge_node = client.post(
+        "/api/v1/devices/edge-nodes",
+        headers=headers,
+        json={"slug": "lab-node", "name": "Lab Node", "node_type": "single_machine"},
+    )
+    assert created_edge_node.status_code == 201
+    edge_node_id = created_edge_node.json()["id"]
+
+    listed_edge_nodes = client.get("/api/v1/devices/edge-nodes", headers=headers)
+    assert listed_edge_nodes.status_code == 200
+    assert [node["slug"] for node in listed_edge_nodes.json()] == ["lab-node"]
+
+    updated_edge_node = client.patch(
+        f"/api/v1/devices/edge-nodes/{edge_node_id}",
+        headers=headers,
+        json={"name": "Lab Node Updated", "description": "Main ingest node"},
+    )
+    assert updated_edge_node.status_code == 200
+    assert updated_edge_node.json()["name"] == "Lab Node Updated"
+    assert updated_edge_node.json()["description"] == "Main ingest node"
+
+    created_camera = client.post(
+        "/api/v1/devices/cameras",
+        headers=headers,
+        json={
+            "slug": "cam-01",
+            "name": "Camera 01",
+            "edge_node_id": edge_node_id,
+            "source_type": "file",
+            "source_uri": str(video_file),
+        },
+    )
+    assert created_camera.status_code == 201
+    camera_id = created_camera.json()["id"]
+    assert created_camera.json()["status"] == "idle"
+
+    listed_cameras = client.get("/api/v1/devices/cameras", headers=headers)
+    assert listed_cameras.status_code == 200
+    assert [camera["slug"] for camera in listed_cameras.json()] == ["cam-01"]
+
+    updated_camera = client.patch(
+        f"/api/v1/devices/cameras/{camera_id}",
+        headers=headers,
+        json={"name": "Camera 01 Updated"},
+    )
+    assert updated_camera.status_code == 200
+    assert updated_camera.json()["name"] == "Camera 01 Updated"
+
+    started_session = client.post(f"/api/v1/devices/cameras/{camera_id}/start", headers=headers)
+    assert started_session.status_code == 200
+    assert started_session.json()["camera_id"] == camera_id
+    assert started_session.json()["status"] == "running"
+    assert started_session.json()["health_state"] == "healthy"
+
+    listed_stream_sessions = client.get("/api/v1/devices/stream-sessions", headers=headers)
+    assert listed_stream_sessions.status_code == 200
+    assert len(listed_stream_sessions.json()) == 1
+    assert listed_stream_sessions.json()[0]["camera_id"] == camera_id
+    assert listed_stream_sessions.json()[0]["status"] == "running"
+
+    stopped_session = client.post(f"/api/v1/devices/cameras/{camera_id}/stop", headers=headers)
+    assert stopped_session.status_code == 200
+    assert stopped_session.json()["id"] == started_session.json()["id"]
+    assert stopped_session.json()["status"] == "stopped"
+    assert stopped_session.json()["stopped_at"] is not None
+
+    listed_stopped_sessions = client.get("/api/v1/devices/stream-sessions", headers=headers)
+    assert listed_stopped_sessions.status_code == 200
+    assert len(listed_stopped_sessions.json()) == 1
+    assert listed_stopped_sessions.json()[0]["status"] == "stopped"
+
+    deleted_camera = client.delete(f"/api/v1/devices/cameras/{camera_id}", headers=headers)
+    assert deleted_camera.status_code == 204
+
+    deleted_edge_node = client.delete(f"/api/v1/devices/edge-nodes/{edge_node_id}", headers=headers)
+    assert deleted_edge_node.status_code == 204
+
+
+def test_devices_routes_require_devices_view_permission(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client = build_client_with_seeded_canonical_roles(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        seed_canonical_role_user(
+            session,
+            role_slug="monitoring_operator",
+            email="operator@citymot.io",
+            password="operator-pass",
+            display_name="Monitoring Operator",
+        )
+
+    login_response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "operator@citymot.io", "password": "operator-pass"},
+    )
+    assert login_response.status_code == 200
+    access_token = str(login_response.json()["access_token"])
+
+    response = client.get("/api/v1/devices/edge-nodes", headers=bearer_headers(access_token))
+
+    assert response.status_code == 403

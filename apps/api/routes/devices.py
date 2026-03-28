@@ -1,0 +1,153 @@
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy.orm import Session
+
+from apps.api.auth.dependencies import get_db, require_permission
+from apps.api.devices.schemas import (
+    CameraCreate,
+    CameraRead,
+    CameraUpdate,
+    EdgeNodeCreate,
+    EdgeNodeRead,
+    EdgeNodeUpdate,
+    StreamSessionRead,
+)
+from apps.api.devices.service import (
+    create_camera,
+    create_edge_node,
+    delete_camera,
+    delete_edge_node,
+    list_cameras,
+    list_edge_nodes,
+    list_stream_sessions,
+    update_camera,
+    update_edge_node,
+)
+from apps.api.devices.session_service import start_stream_session, stop_stream_session
+
+router = APIRouter(prefix="/devices", tags=["devices"])
+
+
+def _not_found(error: ValueError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+
+
+@router.get("/edge-nodes", response_model=list[EdgeNodeRead])
+def get_edge_nodes(
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> list[EdgeNodeRead]:
+    return [EdgeNodeRead.model_validate(edge_node) for edge_node in list_edge_nodes(db)]
+
+
+@router.post("/edge-nodes", response_model=EdgeNodeRead, status_code=status.HTTP_201_CREATED)
+def post_edge_node(
+    payload: EdgeNodeCreate,
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> EdgeNodeRead:
+    return EdgeNodeRead.model_validate(create_edge_node(db, payload))
+
+
+@router.patch("/edge-nodes/{edge_node_id}", response_model=EdgeNodeRead)
+def patch_edge_node(
+    edge_node_id: int,
+    payload: EdgeNodeUpdate,
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> EdgeNodeRead:
+    try:
+        edge_node = update_edge_node(db, edge_node_id, payload)
+    except ValueError as error:
+        raise _not_found(error) from error
+    return EdgeNodeRead.model_validate(edge_node)
+
+
+@router.delete("/edge-nodes/{edge_node_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_edge_node(
+    edge_node_id: int,
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> Response:
+    try:
+        delete_edge_node(db, edge_node_id)
+    except ValueError as error:
+        raise _not_found(error) from error
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/cameras", response_model=list[CameraRead])
+def get_cameras(
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> list[CameraRead]:
+    return [CameraRead.model_validate(camera) for camera in list_cameras(db)]
+
+
+@router.post("/cameras", response_model=CameraRead, status_code=status.HTTP_201_CREATED)
+def post_camera(
+    payload: CameraCreate,
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> CameraRead:
+    return CameraRead.model_validate(create_camera(db, payload))
+
+
+@router.patch("/cameras/{camera_id}", response_model=CameraRead)
+def patch_camera(
+    camera_id: int,
+    payload: CameraUpdate,
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> CameraRead:
+    try:
+        camera = update_camera(db, camera_id, payload)
+    except ValueError as error:
+        raise _not_found(error) from error
+    return CameraRead.model_validate(camera)
+
+
+@router.delete("/cameras/{camera_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_camera(
+    camera_id: int,
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> Response:
+    try:
+        delete_camera(db, camera_id)
+    except ValueError as error:
+        raise _not_found(error) from error
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/stream-sessions", response_model=list[StreamSessionRead])
+def get_stream_sessions(
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> list[StreamSessionRead]:
+    return [StreamSessionRead.model_validate(stream_session) for stream_session in list_stream_sessions(db)]
+
+
+@router.post("/cameras/{camera_id}/start", response_model=StreamSessionRead)
+def start_camera(
+    camera_id: int,
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> StreamSessionRead:
+    try:
+        stream_session = start_stream_session(db, camera_id)
+    except ValueError as error:
+        raise _not_found(error) from error
+    return StreamSessionRead.model_validate(stream_session)
+
+
+@router.post("/cameras/{camera_id}/stop", response_model=StreamSessionRead)
+def stop_camera(
+    camera_id: int,
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> StreamSessionRead:
+    try:
+        stream_session = stop_stream_session(db, camera_id)
+    except ValueError as error:
+        raise _not_found(error) from error
+    return StreamSessionRead.model_validate(stream_session)
