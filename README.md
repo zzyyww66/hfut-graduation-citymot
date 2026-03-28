@@ -112,6 +112,15 @@ Then sign in with the values from `.env`:
 - email: `CITYMOT_BOOTSTRAP_ADMIN_EMAIL`
 - password: `CITYMOT_BOOTSTRAP_ADMIN_PASSWORD`
 
+## Phase 3 Device Workflow
+
+Phase 3 activates `/devices` as the first operational workspace in the web shell.
+
+1. Sign in as the seeded Phase 2 system admin.
+2. Create an edge node and one or more cameras.
+3. Configure camera sources as `file`, `simulated_edge`, or `rtsp`.
+4. Start and stop stream sessions directly from the web UI.
+
 ## Phase 1 Frozen Defaults
 
 - Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_improved.yaml`.

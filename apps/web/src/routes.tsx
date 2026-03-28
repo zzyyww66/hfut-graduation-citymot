@@ -7,6 +7,7 @@ import {
   getVisibleShellSections,
   type ShellSection,
 } from "./layout/AppShell";
+import { DevicesPage } from "./pages/DevicesPage";
 import { LoginPage } from "./pages/LoginPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 
@@ -20,6 +21,14 @@ function renderPlaceholderPage(section: ShellSection) {
       futurePhases={section.futurePhases}
     />
   );
+}
+
+function renderSection(section: ShellSection, accessToken: string) {
+  if (section.key === "devices") {
+    return <DevicesPage accessToken={accessToken} />;
+  }
+
+  return renderPlaceholderPage(section);
 }
 
 function ProtectedShell() {
@@ -54,6 +63,7 @@ export function AppRoutes() {
     session === null ? [] : getVisibleShellSections(session.sections);
   const hasVisibleSections = visibleSections.length > 0;
   const defaultPath = getDefaultShellPath(session?.sections ?? []);
+  const accessToken = session?.access_token ?? "";
 
   return (
     <Routes>
@@ -66,13 +76,13 @@ export function AppRoutes() {
             <Route
               key={section.path}
               index
-              element={renderPlaceholderPage(section)}
+              element={renderSection(section, accessToken)}
             />
           ) : (
             <Route
               key={section.path}
               path={section.path}
-              element={renderPlaceholderPage(section)}
+              element={renderSection(section, accessToken)}
             />
           ),
         )}

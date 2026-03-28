@@ -73,15 +73,15 @@ export const SHELL_SECTIONS: ShellSection[] = [
   {
     key: "devices",
     path: "/devices",
-    label: "Device & Rule Management",
-    navPhase: "Phases 3 and 9",
+    label: "Device Management",
+    navPhase: "Phase 3",
     description:
-      "Reserved for cameras, edge nodes, stream configuration, and rule lifecycle management.",
-    phaseTag: "Reserved for Phases 3 and 9",
+      "Phase 3 device operations with camera registry, source setup, and stream-session controls.",
+    phaseTag: "Phase 3",
     futurePhases: [
-      "Cameras and edge nodes",
-      "Stream configuration",
-      "Region rules and retention settings",
+      "Recording indicators from Phase 4",
+      "Edge result ingest from Phase 5",
+      "Rule lifecycle management in Phase 9",
     ],
   },
   {

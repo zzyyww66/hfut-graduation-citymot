@@ -1,0 +1,556 @@
+import { useEffect, useMemo, useState } from "react";
+
+import {
+  createCamera,
+  createEdgeNode,
+  listCameras,
+  listEdgeNodes,
+  listStreamSessions,
+  startCameraSession,
+  stopCameraSession,
+} from "../devices/deviceApi";
+import type {
+  Camera,
+  CameraCreate,
+  EdgeNode,
+  EdgeNodeCreate,
+  EdgeNodeType,
+  SourceType,
+  StreamSession,
+} from "../devices/types";
+
+type DevicesPageProps = {
+  accessToken: string;
+};
+
+const EDGE_NODE_TYPE_LABELS: Record<EdgeNodeType, string> = {
+  simulated_edge: "Simulated edge",
+  single_machine: "Single machine",
+  remote_edge: "Remote edge",
+};
+
+const SOURCE_TYPE_LABELS: Record<SourceType, string> = {
+  file: "File replay",
+  simulated_edge: "Simulated edge",
+  rtsp: "RTSP",
+};
+
+function compareByName<T extends { name: string; id: number }>(left: T, right: T) {
+  return left.name.localeCompare(right.name) || left.id - right.id;
+}
+
+function formatErrorMessage(error: unknown) {
+  return error instanceof Error ? error.message : "Request failed.";
+}
+
+function upsertStreamSession(
+  currentSessions: StreamSession[],
+  nextSession: StreamSession,
+): StreamSession[] {
+  const remainingSessions = currentSessions.filter((session) => session.id !== nextSession.id);
+  return [nextSession, ...remainingSessions];
+}
+
+export function DevicesPage({ accessToken }: DevicesPageProps) {
+  const [edgeNodes, setEdgeNodes] = useState<EdgeNode[]>([]);
+  const [cameras, setCameras] = useState<Camera[]>([]);
+  const [streamSessions, setStreamSessions] = useState<StreamSession[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [isEdgeNodeSubmitting, setIsEdgeNodeSubmitting] = useState(false);
+  const [isCameraSubmitting, setIsCameraSubmitting] = useState(false);
+  const [activeCameraActionId, setActiveCameraActionId] = useState<number | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [edgeNodeDraft, setEdgeNodeDraft] = useState<EdgeNodeCreate>({
+    slug: "",
+    name: "",
+    node_type: "single_machine",
+    description: "",
+  });
+  const [cameraDraft, setCameraDraft] = useState<CameraCreate>({
+    slug: "",
+    name: "",
+    edge_node_id: null,
+    source_type: "file",
+    source_uri: "",
+  });
+
+  async function loadSnapshot() {
+    setPageError(null);
+
+    try {
+      const [nextEdgeNodes, nextCameras, nextStreamSessions] = await Promise.all([
+        listEdgeNodes({ accessToken }),
+        listCameras({ accessToken }),
+        listStreamSessions({ accessToken }),
+      ]);
+      setEdgeNodes(nextEdgeNodes.sort(compareByName));
+      setCameras(nextCameras.sort(compareByName));
+      setStreamSessions(nextStreamSessions);
+    } catch (error) {
+      setPageError(formatErrorMessage(error));
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void loadSnapshot();
+  }, [accessToken]);
+
+  const edgeNodeNameById = useMemo(
+    () =>
+      new Map(
+        edgeNodes.map((edgeNode) => [edgeNode.id, edgeNode.name] as const),
+      ),
+    [edgeNodes],
+  );
+
+  const currentSessionByCameraId = useMemo(() => {
+    const entries = new Map<number, StreamSession>();
+
+    for (const session of streamSessions) {
+      if (!entries.has(session.camera_id)) {
+        entries.set(session.camera_id, session);
+      }
+    }
+
+    return entries;
+  }, [streamSessions]);
+
+  const runningSessions = streamSessions.filter((session) => session.stopped_at === null);
+  const healthySessions = runningSessions.filter(
+    (session) => session.health_state === "healthy",
+  );
+  const degradedSessions = runningSessions.filter(
+    (session) => session.health_state !== "healthy",
+  );
+
+  async function handleCreateEdgeNode() {
+    setIsEdgeNodeSubmitting(true);
+    setActionFeedback(null);
+
+    try {
+      const createdEdgeNode = await createEdgeNode(edgeNodeDraft, { accessToken });
+      setEdgeNodes((current) => [...current, createdEdgeNode].sort(compareByName));
+      setEdgeNodeDraft({
+        slug: "",
+        name: "",
+        node_type: "single_machine",
+        description: "",
+      });
+      setActionFeedback(`Created edge node ${createdEdgeNode.name}.`);
+    } catch (error) {
+      setActionFeedback(formatErrorMessage(error));
+    } finally {
+      setIsEdgeNodeSubmitting(false);
+    }
+  }
+
+  async function handleCreateCamera() {
+    setIsCameraSubmitting(true);
+    setActionFeedback(null);
+
+    try {
+      const createdCamera = await createCamera(cameraDraft, { accessToken });
+      setCameras((current) => [...current, createdCamera].sort(compareByName));
+      setCameraDraft({
+        slug: "",
+        name: "",
+        edge_node_id: null,
+        source_type: "file",
+        source_uri: "",
+      });
+      setActionFeedback(`Created camera ${createdCamera.name}.`);
+    } catch (error) {
+      setActionFeedback(formatErrorMessage(error));
+    } finally {
+      setIsCameraSubmitting(false);
+    }
+  }
+
+  async function handleStartSession(camera: Camera) {
+    setActiveCameraActionId(camera.id);
+    setActionFeedback(null);
+
+    try {
+      const nextSession = await startCameraSession(camera.id, { accessToken });
+      setCameras((current) =>
+        current.map((item) =>
+          item.id === camera.id
+            ? {
+                ...item,
+                status: nextSession.status,
+                last_error: nextSession.last_error,
+              }
+            : item,
+        ),
+      );
+      setStreamSessions((current) => upsertStreamSession(current, nextSession));
+      setActionFeedback(`Started session for ${camera.name}.`);
+    } catch (error) {
+      setActionFeedback(formatErrorMessage(error));
+    } finally {
+      setActiveCameraActionId(null);
+    }
+  }
+
+  async function handleStopSession(camera: Camera) {
+    setActiveCameraActionId(camera.id);
+    setActionFeedback(null);
+
+    try {
+      const nextSession = await stopCameraSession(camera.id, { accessToken });
+      setCameras((current) =>
+        current.map((item) =>
+          item.id === camera.id
+            ? {
+                ...item,
+                status: nextSession.status,
+                last_error: nextSession.last_error,
+              }
+            : item,
+        ),
+      );
+      setStreamSessions((current) => upsertStreamSession(current, nextSession));
+      setActionFeedback(`Stopped session for ${camera.name}.`);
+    } catch (error) {
+      setActionFeedback(formatErrorMessage(error));
+    } finally {
+      setActiveCameraActionId(null);
+    }
+  }
+
+  return (
+    <section className="page devices-page">
+      <div className="page__lead">
+        <div>
+          <p className="page__eyebrow">Phase 3</p>
+          <h2 className="page__title">Device Management</h2>
+          <p className="page__description">Phase 3 device operations</p>
+        </div>
+        <code className="page__route">/devices</code>
+      </div>
+
+      <div className="devices-summary" aria-label="Device summary">
+        <div className="devices-summary__item">
+          <span className="devices-summary__label">Edge nodes</span>
+          <strong className="devices-summary__value">{edgeNodes.length}</strong>
+        </div>
+        <div className="devices-summary__item">
+          <span className="devices-summary__label">Cameras</span>
+          <strong className="devices-summary__value">{cameras.length}</strong>
+        </div>
+        <div className="devices-summary__item">
+          <span className="devices-summary__label">Running streams</span>
+          <strong className="devices-summary__value">{runningSessions.length}</strong>
+        </div>
+        <div className="devices-summary__item">
+          <span className="devices-summary__label">Healthy streams</span>
+          <strong className="devices-summary__value">{healthySessions.length}</strong>
+        </div>
+        <div className="devices-summary__item">
+          <span className="devices-summary__label">Needs attention</span>
+          <strong className="devices-summary__value">{degradedSessions.length}</strong>
+        </div>
+      </div>
+
+      {pageError ? <p className="devices-feedback devices-feedback--error">{pageError}</p> : null}
+      {actionFeedback ? (
+        <p className="devices-feedback devices-feedback--info">{actionFeedback}</p>
+      ) : null}
+
+      <div className="devices-layout">
+        <section className="devices-panel">
+          <div className="devices-panel__heading">
+            <div>
+              <p className="devices-panel__eyebrow">Registry</p>
+              <h3>Edge nodes</h3>
+            </div>
+            <span className="devices-panel__meta">Define ingest locations</span>
+          </div>
+
+          <div className="devices-form">
+            <label className="devices-field">
+              <span>Edge node slug</span>
+              <input
+                className="devices-input"
+                value={edgeNodeDraft.slug}
+                onChange={(event) =>
+                  setEdgeNodeDraft((current) => ({
+                    ...current,
+                    slug: event.target.value,
+                  }))
+                }
+              />
+            </label>
+            <label className="devices-field">
+              <span>Edge node name</span>
+              <input
+                className="devices-input"
+                value={edgeNodeDraft.name}
+                onChange={(event) =>
+                  setEdgeNodeDraft((current) => ({
+                    ...current,
+                    name: event.target.value,
+                  }))
+                }
+              />
+            </label>
+            <label className="devices-field">
+              <span>Node type</span>
+              <select
+                className="devices-input"
+                value={edgeNodeDraft.node_type}
+                onChange={(event) =>
+                  setEdgeNodeDraft((current) => ({
+                    ...current,
+                    node_type: event.target.value as EdgeNodeType,
+                  }))
+                }
+              >
+                {Object.entries(EDGE_NODE_TYPE_LABELS).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="devices-field">
+              <span>Edge node description</span>
+              <input
+                className="devices-input"
+                value={edgeNodeDraft.description ?? ""}
+                onChange={(event) =>
+                  setEdgeNodeDraft((current) => ({
+                    ...current,
+                    description: event.target.value,
+                  }))
+                }
+              />
+            </label>
+            <button
+              className="session-button"
+              type="button"
+              disabled={
+                isEdgeNodeSubmitting ||
+                edgeNodeDraft.slug.trim().length === 0 ||
+                edgeNodeDraft.name.trim().length === 0
+              }
+              onClick={() => {
+                void handleCreateEdgeNode();
+              }}
+            >
+              {isEdgeNodeSubmitting ? "Creating edge node..." : "Create edge node"}
+            </button>
+          </div>
+
+          <ul className="devices-list">
+            {edgeNodes.map((edgeNode) => (
+              <li key={edgeNode.id} className="devices-list__item">
+                <div>
+                  <strong>{edgeNode.name}</strong>
+                  <p className="devices-list__meta">{EDGE_NODE_TYPE_LABELS[edgeNode.node_type]}</p>
+                </div>
+                <span className="devices-chip devices-chip--neutral">{edgeNode.slug}</span>
+              </li>
+            ))}
+            {!isLoading && edgeNodes.length === 0 ? (
+              <li className="devices-list__empty">No edge nodes configured yet.</li>
+            ) : null}
+          </ul>
+        </section>
+
+        <section className="devices-panel">
+          <div className="devices-panel__heading">
+            <div>
+              <p className="devices-panel__eyebrow">Ingestion</p>
+              <h3>Cameras</h3>
+            </div>
+            <span className="devices-panel__meta">Map sources to sessions</span>
+          </div>
+
+          <div className="devices-form">
+            <label className="devices-field">
+              <span>Camera slug</span>
+              <input
+                className="devices-input"
+                value={cameraDraft.slug}
+                onChange={(event) =>
+                  setCameraDraft((current) => ({
+                    ...current,
+                    slug: event.target.value,
+                  }))
+                }
+              />
+            </label>
+            <label className="devices-field">
+              <span>Camera name</span>
+              <input
+                className="devices-input"
+                value={cameraDraft.name}
+                onChange={(event) =>
+                  setCameraDraft((current) => ({
+                    ...current,
+                    name: event.target.value,
+                  }))
+                }
+              />
+            </label>
+            <label className="devices-field">
+              <span>Assigned edge node</span>
+              <select
+                className="devices-input"
+                value={cameraDraft.edge_node_id === null ? "" : String(cameraDraft.edge_node_id)}
+                onChange={(event) =>
+                  setCameraDraft((current) => ({
+                    ...current,
+                    edge_node_id:
+                      event.target.value === "" ? null : Number(event.target.value),
+                  }))
+                }
+              >
+                <option value="">Unassigned</option>
+                {edgeNodes.map((edgeNode) => (
+                  <option key={edgeNode.id} value={edgeNode.id}>
+                    {edgeNode.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="devices-field">
+              <span>Source type</span>
+              <select
+                className="devices-input"
+                value={cameraDraft.source_type}
+                onChange={(event) =>
+                  setCameraDraft((current) => ({
+                    ...current,
+                    source_type: event.target.value as SourceType,
+                  }))
+                }
+              >
+                {Object.entries(SOURCE_TYPE_LABELS).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="devices-field">
+              <span>Source URI</span>
+              <input
+                className="devices-input"
+                value={cameraDraft.source_uri}
+                onChange={(event) =>
+                  setCameraDraft((current) => ({
+                    ...current,
+                    source_uri: event.target.value,
+                  }))
+                }
+              />
+            </label>
+            <button
+              className="session-button"
+              type="button"
+              disabled={
+                isCameraSubmitting ||
+                cameraDraft.slug.trim().length === 0 ||
+                cameraDraft.name.trim().length === 0 ||
+                cameraDraft.source_uri.trim().length === 0
+              }
+              onClick={() => {
+                void handleCreateCamera();
+              }}
+            >
+              {isCameraSubmitting ? "Creating camera..." : "Create camera"}
+            </button>
+          </div>
+
+          <ul className="devices-list">
+            {cameras.map((camera) => {
+              const currentSession = currentSessionByCameraId.get(camera.id);
+              const sessionStatus = currentSession?.status ?? camera.status;
+              const healthState = currentSession?.health_state ?? "idle";
+              const edgeNodeName =
+                camera.edge_node_id === null
+                  ? "Unassigned"
+                  : (edgeNodeNameById.get(camera.edge_node_id) ?? `Node ${camera.edge_node_id}`);
+              const isRunning = sessionStatus === "running" || sessionStatus === "degraded";
+              const isActionPending = activeCameraActionId === camera.id;
+
+              return (
+                <li key={camera.id} className="devices-camera">
+                  <div className="devices-camera__topline">
+                    <div>
+                      <strong>{camera.name}</strong>
+                      <p className="devices-list__meta">{edgeNodeName}</p>
+                    </div>
+                    <div className="devices-camera__chips">
+                      <span className="devices-chip devices-chip--neutral">{camera.source_type}</span>
+                      <span
+                        className={
+                          isRunning
+                            ? "devices-chip devices-chip--active"
+                            : "devices-chip devices-chip--neutral"
+                        }
+                      >
+                        {sessionStatus}
+                      </span>
+                    </div>
+                  </div>
+                  <dl className="devices-camera__details">
+                    <div>
+                      <dt>Source</dt>
+                      <dd>{camera.source_uri}</dd>
+                    </div>
+                    <div>
+                      <dt>Health</dt>
+                      <dd>{healthState}</dd>
+                    </div>
+                    <div>
+                      <dt>Reconnects</dt>
+                      <dd>{currentSession?.reconnect_attempts ?? 0}</dd>
+                    </div>
+                  </dl>
+                  {camera.last_error ? (
+                    <p className="devices-list__alert">{camera.last_error}</p>
+                  ) : null}
+                  <div className="devices-actions">
+                    <button
+                      className="session-button"
+                      type="button"
+                      disabled={isActionPending || isRunning}
+                      onClick={() => {
+                        void handleStartSession(camera);
+                      }}
+                    >
+                      {isActionPending && !isRunning
+                        ? "Starting..."
+                        : `Start session for ${camera.name}`}
+                    </button>
+                    <button
+                      className="session-button session-button--secondary"
+                      type="button"
+                      disabled={isActionPending || !isRunning}
+                      onClick={() => {
+                        void handleStopSession(camera);
+                      }}
+                    >
+                      {isActionPending && isRunning
+                        ? "Stopping..."
+                        : `Stop session for ${camera.name}`}
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+            {!isLoading && cameras.length === 0 ? (
+              <li className="devices-list__empty">No cameras configured yet.</li>
+            ) : null}
+          </ul>
+        </section>
+      </div>
+    </section>
+  );
+}

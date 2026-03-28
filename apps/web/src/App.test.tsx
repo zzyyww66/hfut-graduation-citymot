@@ -186,11 +186,28 @@ describe("frontend auth shell", () => {
     const session = createSession();
 
     const fetchMock = mockFetch((input, init) => {
-      expect(input.toString()).toContain("/auth/me");
-      expect(init?.headers).toMatchObject({
-        Authorization: `Bearer ${session.access_token}`,
-      });
-      return jsonResponse(session);
+      const url = input.toString();
+
+      if (url.includes("/auth/me")) {
+        expect(init?.headers).toMatchObject({
+          Authorization: `Bearer ${session.access_token}`,
+        });
+        return jsonResponse(session);
+      }
+
+      if (url.includes("/devices/edge-nodes")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/devices/cameras")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/devices/stream-sessions")) {
+        return jsonResponse([]);
+      }
+
+      throw new Error(`Unhandled request: ${url}`);
     });
 
     renderApp(["/devices"], { initialSession: session });
@@ -198,16 +215,18 @@ describe("frontend auth shell", () => {
     expect(
       await screen.findByRole("heading", {
         level: 1,
-        name: "Device & Rule Management",
+        name: "Device Management",
       }),
     ).toBeInTheDocument();
+    expect(screen.getByText("Phase 3 device operations")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/intentionally a placeholder in Phase 1/i),
+    ).not.toBeInTheDocument();
 
     const navigation = screen.getByRole("navigation");
 
     expect(within(navigation).getByText("Overview")).toBeInTheDocument();
-    expect(
-      within(navigation).getByText("Device & Rule Management"),
-    ).toBeInTheDocument();
+    expect(within(navigation).getByText("Device Management")).toBeInTheDocument();
     expect(
       within(navigation).queryByText("Realtime Monitoring"),
     ).not.toBeInTheDocument();
@@ -220,7 +239,7 @@ describe("frontend auth shell", () => {
     expect(
       within(navigation).queryByText("System Management"),
     ).not.toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
   test("falls back to the first allowed section when an authenticated user opens a blocked route", async () => {
@@ -268,25 +287,44 @@ describe("frontend auth shell", () => {
 
     window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
 
-    const fetchMock = mockFetch(() =>
-      jsonResponse(
-        { detail: "Service unavailable" },
-        { status: 503, statusText: "Service Unavailable" },
-      ),
-    );
+    const fetchMock = mockFetch((input) => {
+      const url = input.toString();
+
+      if (url.includes("/auth/me")) {
+        return jsonResponse(
+          { detail: "Service unavailable" },
+          { status: 503, statusText: "Service Unavailable" },
+        );
+      }
+
+      if (url.includes("/devices/edge-nodes")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/devices/cameras")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/devices/stream-sessions")) {
+        return jsonResponse([]);
+      }
+
+      throw new Error(`Unhandled request: ${url}`);
+    });
 
     renderApp(["/devices"]);
 
     expect(
       await screen.findByRole("heading", {
         level: 1,
-        name: "Device & Rule Management",
+        name: "Device Management",
       }),
     ).toBeInTheDocument();
+    expect(screen.getByText("Phase 3 device operations")).toBeInTheDocument();
     expect(
       screen.queryByRole("heading", { level: 1, name: /sign in/i }),
     ).not.toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
     expect(JSON.parse(window.localStorage.getItem(SESSION_STORAGE_KEY) ?? "null")).toEqual(
       session,
     );

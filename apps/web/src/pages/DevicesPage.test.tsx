@@ -1,0 +1,403 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import App from "../App";
+import type { SessionPayload } from "../auth/types";
+import { resetApiRuntimeConfigForTests } from "../lib/api";
+
+const DEFAULT_RUNTIME_CONFIG = {
+  app_name: "City MOT Platform",
+  api_prefix: "/api/v1",
+  api_base_url: "http://localhost:8000/api/v1",
+};
+
+type MockSession = {
+  access_token: string;
+  token_type: SessionPayload["token_type"];
+  expires_in: number;
+  user: SessionPayload["user"];
+  permissions: string[];
+  sections: SessionPayload["sections"];
+};
+
+type EdgeNode = {
+  id: number;
+  slug: string;
+  name: string;
+  node_type: "simulated_edge" | "single_machine" | "remote_edge";
+  description: string | null;
+  created_at: string;
+};
+
+type Camera = {
+  id: number;
+  slug: string;
+  name: string;
+  edge_node_id: number | null;
+  source_type: "file" | "simulated_edge" | "rtsp";
+  source_uri: string;
+  status: string;
+  last_error: string | null;
+  config: Record<string, unknown> | null;
+  created_at: string;
+};
+
+type StreamSession = {
+  id: number;
+  camera_id: number;
+  status: string;
+  health_state: string;
+  reconnect_attempts: number;
+  reconnect_backoff_seconds: number;
+  normalized_source: Record<string, unknown>;
+  last_error: string | null;
+  started_at: string;
+  stopped_at: string | null;
+};
+
+function createSession(overrides: Partial<MockSession> = {}): MockSession {
+  return {
+    access_token: "session-token",
+    token_type: "bearer",
+    expires_in: 3600,
+    user: {
+      id: 99,
+      email: "admin@citymot.io",
+      display_name: "System Admin",
+      roles: ["system_admin"],
+    },
+    permissions: ["overview:view", "devices:view"],
+    sections: ["overview", "devices"],
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, init: ResponseInit = {}) {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+    },
+    ...init,
+  });
+}
+
+function renderAppAtDevices(session: SessionPayload) {
+  render(
+    <MemoryRouter
+      future={{ v7_relativeSplatPath: true, v7_startTransition: true }}
+      initialEntries={["/devices"]}
+    >
+      <App initialSession={session} />
+    </MemoryRouter>,
+  );
+}
+
+function createDevicesFetchMock({
+  session = createSession(),
+  edgeNodes = [],
+  cameras = [],
+  streamSessions = [],
+}: {
+  session?: MockSession;
+  edgeNodes?: EdgeNode[];
+  cameras?: Camera[];
+  streamSessions?: StreamSession[];
+} = {}) {
+  const state = {
+    edgeNodes: [...edgeNodes],
+    cameras: [...cameras],
+    streamSessions: [...streamSessions],
+    nextEdgeNodeId:
+      edgeNodes.length === 0
+        ? 1
+        : Math.max(...edgeNodes.map((edgeNode) => edgeNode.id)) + 1,
+    nextCameraId:
+      cameras.length === 0 ? 1 : Math.max(...cameras.map((camera) => camera.id)) + 1,
+    nextStreamSessionId:
+      streamSessions.length === 0
+        ? 1
+        : Math.max(...streamSessions.map((streamSession) => streamSession.id)) + 1,
+  };
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+    const method = init?.method ?? "GET";
+    const path = new URL(url, "http://localhost").pathname;
+
+    if (path === "/citymot-runtime.json") {
+      return jsonResponse(DEFAULT_RUNTIME_CONFIG);
+    }
+
+    if (path === "/api/v1/auth/me") {
+      return jsonResponse(session);
+    }
+
+    if (path === "/api/v1/devices/edge-nodes" && method === "GET") {
+      return jsonResponse(state.edgeNodes);
+    }
+
+    if (path === "/api/v1/devices/edge-nodes" && method === "POST") {
+      const payload = JSON.parse(String(init?.body)) as {
+        slug: string;
+        name: string;
+        node_type: EdgeNode["node_type"];
+        description?: string;
+      };
+      const createdEdgeNode: EdgeNode = {
+        id: state.nextEdgeNodeId++,
+        slug: payload.slug,
+        name: payload.name,
+        node_type: payload.node_type,
+        description: payload.description ?? null,
+        created_at: "2026-03-28T09:00:00Z",
+      };
+      state.edgeNodes = [...state.edgeNodes, createdEdgeNode];
+      return jsonResponse(createdEdgeNode, { status: 201 });
+    }
+
+    if (path === "/api/v1/devices/cameras" && method === "GET") {
+      return jsonResponse(state.cameras);
+    }
+
+    if (path === "/api/v1/devices/cameras" && method === "POST") {
+      const payload = JSON.parse(String(init?.body)) as {
+        slug: string;
+        name: string;
+        edge_node_id?: number | null;
+        source_type: Camera["source_type"];
+        source_uri: string;
+      };
+      const createdCamera: Camera = {
+        id: state.nextCameraId++,
+        slug: payload.slug,
+        name: payload.name,
+        edge_node_id: payload.edge_node_id ?? null,
+        source_type: payload.source_type,
+        source_uri: payload.source_uri,
+        status: "idle",
+        last_error: null,
+        config: null,
+        created_at: "2026-03-28T09:10:00Z",
+      };
+      state.cameras = [...state.cameras, createdCamera];
+      return jsonResponse(createdCamera, { status: 201 });
+    }
+
+    if (path === "/api/v1/devices/stream-sessions" && method === "GET") {
+      return jsonResponse(state.streamSessions);
+    }
+
+    const startMatch = path.match(/^\/api\/v1\/devices\/cameras\/(\d+)\/start$/);
+    if (startMatch !== null && method === "POST") {
+      const cameraId = Number(startMatch[1]);
+      state.cameras = state.cameras.map((camera) =>
+        camera.id === cameraId
+          ? { ...camera, status: "running", last_error: null }
+          : camera,
+      );
+
+      const createdSession: StreamSession = {
+        id: state.nextStreamSessionId++,
+        camera_id: cameraId,
+        status: "running",
+        health_state: "healthy",
+        reconnect_attempts: 0,
+        reconnect_backoff_seconds: 15,
+        normalized_source: {
+          resolved_uri:
+            state.cameras.find((camera) => camera.id === cameraId)?.source_uri ?? "",
+        },
+        last_error: null,
+        started_at: "2026-03-28T09:30:00Z",
+        stopped_at: null,
+      };
+      state.streamSessions = [createdSession, ...state.streamSessions];
+      return jsonResponse(createdSession);
+    }
+
+    const stopMatch = path.match(/^\/api\/v1\/devices\/cameras\/(\d+)\/stop$/);
+    if (stopMatch !== null && method === "POST") {
+      const cameraId = Number(stopMatch[1]);
+      state.cameras = state.cameras.map((camera) =>
+        camera.id === cameraId
+          ? { ...camera, status: "stopped" }
+          : camera,
+      );
+
+      const stoppedSession = state.streamSessions.find(
+        (streamSession) =>
+          streamSession.camera_id === cameraId && streamSession.stopped_at === null,
+      );
+
+      if (stoppedSession === undefined) {
+        return jsonResponse({ detail: `Camera ${cameraId} has no active stream session` }, {
+          status: 400,
+          statusText: "Bad Request",
+        });
+      }
+
+      stoppedSession.status = "stopped";
+      stoppedSession.stopped_at = "2026-03-28T09:45:00Z";
+      return jsonResponse(stoppedSession);
+    }
+
+    throw new Error(`Unhandled request: ${method} ${path}`);
+  });
+
+  vi.stubGlobal("fetch", fetchMock);
+  return { fetchMock, state };
+}
+
+beforeEach(() => {
+  window.localStorage.clear();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  resetApiRuntimeConfigForTests();
+});
+
+describe("DevicesPage", () => {
+  test("loads edge nodes, cameras, and stream sessions with current operating state", async () => {
+    createDevicesFetchMock({
+      edgeNodes: [
+        {
+          id: 1,
+          slug: "lab-node",
+          name: "Lab Node",
+          node_type: "single_machine",
+          description: "Primary ingest",
+          created_at: "2026-03-28T08:00:00Z",
+        },
+      ],
+      cameras: [
+        {
+          id: 7,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: 1,
+          source_type: "rtsp",
+          source_uri: "rtsp://north-gate/live",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-28T08:05:00Z",
+        },
+        {
+          id: 8,
+          slug: "yard-overview",
+          name: "Yard Overview",
+          edge_node_id: null,
+          source_type: "file",
+          source_uri: "/videos/yard.mp4",
+          status: "idle",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-28T08:10:00Z",
+        },
+      ],
+      streamSessions: [
+        {
+          id: 21,
+          camera_id: 7,
+          status: "running",
+          health_state: "healthy",
+          reconnect_attempts: 0,
+          reconnect_backoff_seconds: 15,
+          normalized_source: { resolved_uri: "rtsp://north-gate/live" },
+          last_error: null,
+          started_at: "2026-03-28T08:15:00Z",
+          stopped_at: null,
+        },
+      ],
+    });
+
+    renderAppAtDevices(createSession());
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Phase 3 device operations")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("option", { name: "Lab Node" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("North Gate")).toBeInTheDocument();
+    expect(screen.getByText("Yard Overview")).toBeInTheDocument();
+    expect(screen.getByText("healthy")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Stop session for North Gate" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Start session for Yard Overview" }),
+    ).toBeInTheDocument();
+  });
+
+  test("creates devices and starts then stops a camera session", async () => {
+    createDevicesFetchMock();
+
+    renderAppAtDevices(createSession());
+
+    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+
+    fireEvent.change(screen.getByLabelText("Edge node slug"), {
+      target: { value: "dock-node" },
+    });
+    fireEvent.change(screen.getByLabelText("Edge node name"), {
+      target: { value: "Dock Node" },
+    });
+    fireEvent.change(screen.getByLabelText("Node type"), {
+      target: { value: "single_machine" },
+    });
+    fireEvent.change(screen.getByLabelText("Edge node description"), {
+      target: { value: "Dockside ingest" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create edge node" }));
+
+    expect(
+      await screen.findByRole("option", { name: "Dock Node" }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Camera slug"), {
+      target: { value: "dock-cam-01" },
+    });
+    fireEvent.change(screen.getByLabelText("Camera name"), {
+      target: { value: "Dock Camera 01" },
+    });
+    fireEvent.change(screen.getByLabelText("Assigned edge node"), {
+      target: { value: "1" },
+    });
+    fireEvent.change(screen.getByLabelText("Source type"), {
+      target: { value: "file" },
+    });
+    fireEvent.change(screen.getByLabelText("Source URI"), {
+      target: { value: "/videos/dock.mp4" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create camera" }));
+
+    expect(await screen.findByText("Dock Camera 01")).toBeInTheDocument();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Start session for Dock Camera 01" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Stop session for Dock Camera 01" }),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText("healthy")).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Stop session for Dock Camera 01" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Start session for Dock Camera 01" }),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText("stopped")).toBeInTheDocument();
+  });
+});
