@@ -26,6 +26,12 @@ export type EdgeNodeCreate = {
   description?: string;
 };
 
+export type EdgeNodeUpdate = {
+  name?: string;
+  node_type?: EdgeNodeType;
+  description?: string | null;
+};
+
 export type Camera = {
   id: number;
   slug: string;
@@ -48,6 +54,14 @@ export type CameraCreate = {
   config?: Record<string, unknown> | null;
 };
 
+export type CameraUpdate = {
+  name?: string;
+  edge_node_id?: number | null;
+  source_type?: SourceType;
+  source_uri?: string;
+  config?: Record<string, unknown> | null;
+};
+
 export type StreamSession = {
   id: number;
   camera_id: number;
@@ -58,5 +72,6 @@ export type StreamSession = {
   normalized_source: Record<string, unknown>;
   last_error: string | null;
   started_at: string;
+  last_heartbeat_at: string | null;
   stopped_at: string | null;
 };

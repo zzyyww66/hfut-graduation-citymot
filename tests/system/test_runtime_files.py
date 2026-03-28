@@ -78,7 +78,7 @@ def test_readme_freezes_phase_one_tracking_and_demo_conventions() -> None:
     assert (
         "- Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + "
         "`osnet_x0_25_msmt17` ReID + `bytetrack` with "
-        "`boxmot/configs/trackers/bytetrack_improved.yaml`."
+        "`boxmot/configs/trackers/bytetrack_dual_tuned.yaml`."
     ) in readme
     assert (
         "- Duke demo convention: 8 simulated-edge replay channels named "

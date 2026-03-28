@@ -3,12 +3,21 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from apps.api.devices import adapters as device_adapters
+from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from apps.api.db.session import SessionLocal
 from tests.system.test_auth_api import (
     bearer_headers,
     build_client_with_seeded_canonical_roles,
     seed_canonical_role_user,
 )
+
+
+@pytest.fixture(autouse=True)
+def reset_runtime_manager() -> None:
+    reset_ingestion_runtime_manager()
+    yield
+    reset_ingestion_runtime_manager()
 
 
 def create_system_admin_client(
@@ -28,6 +37,18 @@ def test_system_admin_can_manage_devices_and_stream_sessions(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield {"source": self.source}
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
     video_file = tmp_path / "cam-01.mp4"
     video_file.write_bytes(b"video")
     client, access_token = create_system_admin_client(monkeypatch, tmp_path)
@@ -86,12 +107,14 @@ def test_system_admin_can_manage_devices_and_stream_sessions(
     assert started_session.json()["camera_id"] == camera_id
     assert started_session.json()["status"] == "running"
     assert started_session.json()["health_state"] == "healthy"
+    assert started_session.json()["last_heartbeat_at"] is not None
 
     listed_stream_sessions = client.get("/api/v1/devices/stream-sessions", headers=headers)
     assert listed_stream_sessions.status_code == 200
     assert len(listed_stream_sessions.json()) == 1
     assert listed_stream_sessions.json()[0]["camera_id"] == camera_id
     assert listed_stream_sessions.json()[0]["status"] == "running"
+    assert listed_stream_sessions.json()[0]["last_heartbeat_at"] is not None
 
     stopped_session = client.post(f"/api/v1/devices/cameras/{camera_id}/stop", headers=headers)
     assert stopped_session.status_code == 200
@@ -249,3 +272,66 @@ def test_create_camera_rejects_duplicate_slug_with_conflict(
     )
 
     assert duplicate_response.status_code == 409
+
+
+def test_update_running_camera_rejects_source_changes_with_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield {"source": self.source}
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
+    original_video = tmp_path / "running-camera-original.mp4"
+    original_video.write_bytes(b"video")
+    replacement_video = tmp_path / "running-camera-replacement.mp4"
+    replacement_video.write_bytes(b"video")
+
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+    headers = bearer_headers(access_token)
+
+    created_camera = client.post(
+        "/api/v1/devices/cameras",
+        headers=headers,
+        json={
+            "slug": "running-camera",
+            "name": "Running Camera",
+            "source_type": "file",
+            "source_uri": str(original_video),
+        },
+    )
+    assert created_camera.status_code == 201
+    camera_id = created_camera.json()["id"]
+
+    started_session = client.post(f"/api/v1/devices/cameras/{camera_id}/start", headers=headers)
+    assert started_session.status_code == 200
+    assert started_session.json()["normalized_source"]["resolved_uri"] == str(original_video)
+
+    blocked_update = client.patch(
+        f"/api/v1/devices/cameras/{camera_id}",
+        headers=headers,
+        json={"source_uri": str(replacement_video)},
+    )
+
+    assert blocked_update.status_code == 409
+    assert (
+        blocked_update.json()["detail"]
+        == f"Camera {camera_id} has an active stream session; stop it before changing source settings"
+    )
+
+    listed_cameras = client.get("/api/v1/devices/cameras", headers=headers)
+    assert listed_cameras.status_code == 200
+    assert listed_cameras.json()[0]["source_uri"] == str(original_video)
+    assert listed_cameras.json()[0]["status"] == "running"
+
+    listed_stream_sessions = client.get("/api/v1/devices/stream-sessions", headers=headers)
+    assert listed_stream_sessions.status_code == 200
+    assert listed_stream_sessions.json()[0]["normalized_source"]["resolved_uri"] == str(
+        original_video
+    )

@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from threading import Event, Lock, Thread
+
+from sqlalchemy.orm import sessionmaker
+
+from apps.api.db.models.devices import Camera, StreamSession
+from apps.api.db.session import build_engine
+from apps.api.devices.adapters import NormalizedSource, SourceAdapter, SourceProbe
+
+
+@dataclass(frozen=True)
+class RuntimeSessionDescriptor:
+    camera_id: int
+    stream_session_id: int
+    normalized_source: NormalizedSource
+    adapter: SourceAdapter
+    reconnect_backoff_seconds: int
+    health_poll_interval_seconds: float
+    database_url: str
+
+
+class _SessionWorker:
+    def __init__(self, descriptor: RuntimeSessionDescriptor) -> None:
+        self.descriptor = descriptor
+        self._stop_event = Event()
+        self._initial_state_ready = Event()
+        self._thread = Thread(
+            target=self._run,
+            name=f"citymot-ingest-{descriptor.camera_id}",
+            daemon=True,
+        )
+        self._reconnect_attempts = 0
+        self._engine = build_engine(descriptor.database_url)
+        self._session_factory = sessionmaker(
+            bind=self._engine,
+            autoflush=False,
+            autocommit=False,
+            future=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def await_initial_state(self, timeout_seconds: float = 5.0) -> None:
+        if not self._initial_state_ready.wait(timeout=timeout_seconds):
+            raise TimeoutError(
+                f"Timed out waiting for runtime session {self.descriptor.stream_session_id} to start"
+            )
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._thread.join(timeout=5.0)
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def _persist_runtime_state(
+        self,
+        *,
+        status: str,
+        health_state: str,
+        last_error: str | None,
+        last_heartbeat_at: datetime,
+        stopped_at: datetime | None = None,
+    ) -> None:
+        with self._session_factory() as session:
+            stream_session = session.get(StreamSession, self.descriptor.stream_session_id)
+            camera = session.get(Camera, self.descriptor.camera_id)
+            if stream_session is None or camera is None:
+                return
+
+            stream_session.status = status
+            stream_session.health_state = health_state
+            stream_session.reconnect_attempts = self._reconnect_attempts
+            stream_session.last_error = last_error
+            stream_session.last_heartbeat_at = last_heartbeat_at
+            if stopped_at is not None:
+                stream_session.stopped_at = stopped_at
+
+            camera.status = status
+            camera.last_error = last_error
+            session.add_all([stream_session, camera])
+            session.commit()
+
+    def _mark_initial_state_ready(self) -> None:
+        if not self._initial_state_ready.is_set():
+            self._initial_state_ready.set()
+
+    def _retry_delay_seconds(self) -> float:
+        return self.descriptor.health_poll_interval_seconds
+
+    def _persist_probe(self, probe: SourceProbe, *, status: str) -> None:
+        self._persist_runtime_state(
+            status=status,
+            health_state=probe.health_state,
+            last_error=probe.last_error,
+            last_heartbeat_at=datetime.now(UTC),
+        )
+        self._mark_initial_state_ready()
+
+    def _run(self) -> None:
+        active_stream = None
+
+        try:
+            while not self._stop_event.is_set():
+                if active_stream is None:
+                    probe = self.descriptor.adapter.probe(self.descriptor.normalized_source)
+                    if probe.stream is None:
+                        self._reconnect_attempts += 1
+                        self._persist_probe(probe, status="degraded")
+                        if self._stop_event.wait(timeout=self._retry_delay_seconds()):
+                            break
+                        continue
+
+                    active_stream = iter(probe.stream)
+                    self._persist_probe(probe, status="running")
+                    if self._stop_event.wait(timeout=self.descriptor.health_poll_interval_seconds):
+                        break
+                    continue
+
+                try:
+                    next(active_stream)
+                except StopIteration:
+                    active_stream = None
+                    self._reconnect_attempts += 1
+                    self._persist_probe(
+                        self.descriptor.adapter.exhausted_probe(self.descriptor.normalized_source),
+                        status="degraded",
+                    )
+                    if self._stop_event.wait(timeout=self._retry_delay_seconds()):
+                        break
+                    continue
+                except Exception as error:  # pragma: no cover - defensive path
+                    active_stream = None
+                    self._reconnect_attempts += 1
+                    self._persist_runtime_state(
+                        status="degraded",
+                        health_state="source_unavailable",
+                        last_error=str(error),
+                        last_heartbeat_at=datetime.now(UTC),
+                    )
+                    self._mark_initial_state_ready()
+                    if self._stop_event.wait(timeout=self._retry_delay_seconds()):
+                        break
+                    continue
+
+                self._persist_runtime_state(
+                    status="running",
+                    health_state="healthy",
+                    last_error=None,
+                    last_heartbeat_at=datetime.now(UTC),
+                )
+                self._mark_initial_state_ready()
+                if self._stop_event.wait(timeout=self.descriptor.health_poll_interval_seconds):
+                    break
+        finally:
+            now = datetime.now(UTC)
+            self._persist_runtime_state(
+                status="stopped",
+                health_state="stopped",
+                last_error=None,
+                last_heartbeat_at=now,
+                stopped_at=now,
+            )
+            self._mark_initial_state_ready()
+            self._engine.dispose()
+
+
+class IngestionRuntimeManager:
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._workers: dict[int, _SessionWorker] = {}
+
+    def start_session(self, descriptor: RuntimeSessionDescriptor) -> None:
+        with self._lock:
+            existing_worker = self._workers.get(descriptor.camera_id)
+            if existing_worker is not None:
+                existing_worker.stop()
+            worker = _SessionWorker(descriptor)
+            self._workers[descriptor.camera_id] = worker
+            worker.start()
+
+        worker.await_initial_state()
+
+    def stop_session(self, camera_id: int) -> None:
+        with self._lock:
+            worker = self._workers.pop(camera_id, None)
+        if worker is not None:
+            worker.stop()
+
+    def has_active_session(self, camera_id: int) -> bool:
+        with self._lock:
+            worker = self._workers.get(camera_id)
+            if worker is None:
+                return False
+            if not worker.is_alive():
+                self._workers.pop(camera_id, None)
+                return False
+            return True
+
+    def stop_all(self) -> None:
+        with self._lock:
+            workers = list(self._workers.values())
+            self._workers.clear()
+
+        for worker in workers:
+            worker.stop()
+
+
+_runtime_manager_lock = Lock()
+_runtime_manager: IngestionRuntimeManager | None = None
+
+
+def get_ingestion_runtime_manager() -> IngestionRuntimeManager:
+    global _runtime_manager
+    with _runtime_manager_lock:
+        if _runtime_manager is None:
+            _runtime_manager = IngestionRuntimeManager()
+        return _runtime_manager
+
+
+def reset_ingestion_runtime_manager() -> IngestionRuntimeManager:
+    global _runtime_manager
+    with _runtime_manager_lock:
+        if _runtime_manager is not None:
+            _runtime_manager.stop_all()
+        _runtime_manager = IngestionRuntimeManager()
+        return _runtime_manager
+
+
+__all__ = [
+    "IngestionRuntimeManager",
+    "RuntimeSessionDescriptor",
+    "get_ingestion_runtime_manager",
+    "reset_ingestion_runtime_manager",
+]

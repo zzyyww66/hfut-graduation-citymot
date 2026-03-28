@@ -1,5 +1,12 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
+from itertools import chain
 from pathlib import Path
+
+from boxmot.utils.dataloaders.video import LazyDataLoader
 
 from apps.api.db.models.devices import Camera
 from apps.api.devices import SOURCE_TYPES
@@ -18,23 +25,77 @@ class NormalizedSource:
         return asdict(self)
 
 
-def normalize_camera_source(camera: Camera) -> NormalizedSource:
-    settings = get_settings()
+@dataclass(frozen=True)
+class SourceProbe:
+    health_state: str
+    last_error: str | None
+    stream: Iterator[object] | None = None
 
-    if camera.source_type not in SOURCE_TYPES:
-        raise ValueError(f"Unsupported source type: {camera.source_type}")
 
-    if camera.source_type == "file":
-        path = Path(camera.source_uri)
+class SourceAdapter(ABC):
+    source_type: str
+
+    @abstractmethod
+    def normalize(self, camera: Camera) -> NormalizedSource:
+        raise NotImplementedError
+
+    @abstractmethod
+    def exhausted_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        raise NotImplementedError
+
+    def probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        if normalized_source.health_state != "healthy":
+            return SourceProbe(
+                health_state=normalized_source.health_state,
+                last_error=normalized_source.last_error,
+            )
+
+        stream = iter(LazyDataLoader(normalized_source.resolved_uri))
+        first_frame = next(stream, None)
+        if first_frame is None:
+            return self._unavailable_probe(normalized_source)
+        return SourceProbe(
+            health_state="healthy",
+            last_error=None,
+            stream=iter(chain([first_frame], stream)),
+        )
+
+    @abstractmethod
+    def _unavailable_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        raise NotImplementedError
+
+
+class FileSourceAdapter(SourceAdapter):
+    source_type = "file"
+
+    def normalize(self, camera: Camera) -> NormalizedSource:
+        path = Path(camera.source_uri).expanduser().resolve(strict=False)
         exists = path.exists()
         return NormalizedSource(
-            source_type="file",
+            source_type=self.source_type,
             resolved_uri=str(path),
             health_state="healthy" if exists else "missing",
             last_error=None if exists else f"File source does not exist: {path}",
         )
 
-    if camera.source_type == "simulated_edge":
+    def exhausted_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        return SourceProbe(
+            health_state="stream_exhausted",
+            last_error=f"File replay reached the end of stream: {normalized_source.resolved_uri}",
+        )
+
+    def _unavailable_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        return SourceProbe(
+            health_state="source_unavailable",
+            last_error=f"File source could not be opened: {normalized_source.resolved_uri}",
+        )
+
+
+class SimulatedEdgeSourceAdapter(SourceAdapter):
+    source_type = "simulated_edge"
+
+    def normalize(self, camera: Camera) -> NormalizedSource:
+        settings = get_settings()
         root = settings.simulated_edge_root.expanduser().resolve(strict=False)
         requested_path = Path(camera.source_uri.strip())
         path = (root / requested_path).resolve(strict=False)
@@ -43,7 +104,7 @@ def normalize_camera_source(camera: Camera) -> NormalizedSource:
             path.relative_to(root)
         except ValueError:
             return NormalizedSource(
-                source_type="simulated_edge",
+                source_type=self.source_type,
                 resolved_uri=str(root),
                 health_state="invalid_source_path",
                 last_error=f"Simulated edge source must stay within {root}: {camera.source_uri}",
@@ -51,7 +112,7 @@ def normalize_camera_source(camera: Camera) -> NormalizedSource:
 
         if requested_path.is_absolute():
             return NormalizedSource(
-                source_type="simulated_edge",
+                source_type=self.source_type,
                 resolved_uri=str(root),
                 health_state="invalid_source_path",
                 last_error=f"Simulated edge source must stay within {root}: {camera.source_uri}",
@@ -59,18 +120,75 @@ def normalize_camera_source(camera: Camera) -> NormalizedSource:
 
         exists = path.exists()
         return NormalizedSource(
-            source_type="simulated_edge",
+            source_type=self.source_type,
             resolved_uri=str(path),
             health_state="healthy" if exists else "waiting_for_source",
             last_error=None if exists else f"Simulated edge source does not exist: {path}",
         )
 
-    resolved_uri = camera.source_uri.strip()
-    is_valid = resolved_uri.startswith("rtsp://")
-    return NormalizedSource(
-        source_type="rtsp",
-        resolved_uri=resolved_uri,
-        health_state="healthy" if is_valid else "invalid_rtsp_uri",
-        last_error=None if is_valid else f"RTSP source must start with rtsp://: {resolved_uri}",
-        connect_timeout_seconds=settings.rtsp_connect_timeout_seconds,
-    )
+    def exhausted_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        return SourceProbe(
+            health_state="stream_exhausted",
+            last_error=f"Simulated edge replay reached the end of stream: {normalized_source.resolved_uri}",
+        )
+
+    def _unavailable_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        return SourceProbe(
+            health_state="source_unavailable",
+            last_error=f"Simulated edge source could not be opened: {normalized_source.resolved_uri}",
+        )
+
+
+class RtspSourceAdapter(SourceAdapter):
+    source_type = "rtsp"
+
+    def normalize(self, camera: Camera) -> NormalizedSource:
+        settings = get_settings()
+        resolved_uri = camera.source_uri.strip()
+        is_valid = resolved_uri.startswith("rtsp://")
+        return NormalizedSource(
+            source_type=self.source_type,
+            resolved_uri=resolved_uri,
+            health_state="healthy" if is_valid else "invalid_rtsp_uri",
+            last_error=None if is_valid else f"RTSP source must start with rtsp://: {resolved_uri}",
+            connect_timeout_seconds=settings.rtsp_connect_timeout_seconds,
+        )
+
+    def exhausted_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        return SourceProbe(
+            health_state="rtsp_unavailable",
+            last_error=f"RTSP source stopped producing frames: {normalized_source.resolved_uri}",
+        )
+
+    def _unavailable_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        return SourceProbe(
+            health_state="rtsp_unavailable",
+            last_error=f"RTSP source could not be opened: {normalized_source.resolved_uri}",
+        )
+
+
+SOURCE_ADAPTERS: dict[str, SourceAdapter] = {
+    "file": FileSourceAdapter(),
+    "simulated_edge": SimulatedEdgeSourceAdapter(),
+    "rtsp": RtspSourceAdapter(),
+}
+
+
+def get_source_adapter(source_type: str) -> SourceAdapter:
+    if source_type not in SOURCE_TYPES:
+        raise ValueError(f"Unsupported source type: {source_type}")
+    return SOURCE_ADAPTERS[source_type]
+
+
+def normalize_camera_source(camera: Camera) -> NormalizedSource:
+    return get_source_adapter(camera.source_type).normalize(camera)
+
+
+__all__ = [
+    "LazyDataLoader",
+    "NormalizedSource",
+    "SourceAdapter",
+    "SourceProbe",
+    "get_source_adapter",
+    "normalize_camera_source",
+]

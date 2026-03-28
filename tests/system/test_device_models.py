@@ -61,6 +61,7 @@ def test_phase_three_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.simulated_edge_root == Path("runtime/demo/duke")
     assert settings.rtsp_connect_timeout_seconds == 10
     assert settings.stream_reconnect_backoff_seconds == 5
+    assert settings.stream_health_poll_interval_seconds == 1.0
 
 
 @pytest.mark.parametrize(
@@ -132,6 +133,7 @@ def test_phase_three_migration_creates_device_tables(
         assert stream_session_columns["normalized_source"]["nullable"] is False
         assert stream_session_columns["started_at"]["nullable"] is False
         assert stream_session_columns["started_at"]["default"] is not None
+        assert "last_heartbeat_at" in stream_session_columns
 
         assert any(
             foreign_key["constrained_columns"] == ["edge_node_id"]

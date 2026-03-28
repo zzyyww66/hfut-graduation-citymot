@@ -6,7 +6,7 @@ PHASE_ONE_TRACKING_BASELINE: Final[dict[str, str]] = {
     "detector": "yolov8m_pretrain_crowdhuman",
     "reid": "osnet_x0_25_msmt17",
     "tracker": "bytetrack",
-    "tracker_config": "boxmot/configs/trackers/bytetrack_improved.yaml",
+    "tracker_config": "boxmot/configs/trackers/bytetrack_dual_tuned.yaml",
 }
 
 DUKE_DEMO_CAMERA_IDS: Final[tuple[str, ...]] = tuple(

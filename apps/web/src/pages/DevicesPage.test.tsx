@@ -53,6 +53,7 @@ type StreamSession = {
   normalized_source: Record<string, unknown>;
   last_error: string | null;
   started_at: string;
+  last_heartbeat_at: string | null;
   stopped_at: string | null;
 };
 
@@ -121,6 +122,21 @@ function createDevicesFetchMock({
         : Math.max(...streamSessions.map((streamSession) => streamSession.id)) + 1,
   };
 
+  function findEdgeNode(edgeNodeId: number) {
+    return state.edgeNodes.find((edgeNode) => edgeNode.id === edgeNodeId);
+  }
+
+  function findCamera(cameraId: number) {
+    return state.cameras.find((camera) => camera.id === cameraId);
+  }
+
+  function findActiveSession(cameraId: number) {
+    return state.streamSessions.find(
+      (streamSession) =>
+        streamSession.camera_id === cameraId && streamSession.stopped_at === null,
+    );
+  }
+
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input.toString();
     const method = init?.method ?? "GET";
@@ -157,6 +173,42 @@ function createDevicesFetchMock({
       return jsonResponse(createdEdgeNode, { status: 201 });
     }
 
+    const edgeNodeMatch = path.match(/^\/api\/v1\/devices\/edge-nodes\/(\d+)$/);
+    if (edgeNodeMatch !== null && method === "PATCH") {
+      const edgeNodeId = Number(edgeNodeMatch[1]);
+      const edgeNode = findEdgeNode(edgeNodeId);
+
+      if (edgeNode === undefined) {
+        return jsonResponse({ detail: `Edge node ${edgeNodeId} does not exist` }, {
+          status: 404,
+          statusText: "Not Found",
+        });
+      }
+
+      const payload = JSON.parse(String(init?.body)) as Partial<{
+        name: string;
+        node_type: EdgeNode["node_type"];
+        description: string | null;
+      }>;
+      const updatedEdgeNode: EdgeNode = {
+        ...edgeNode,
+        ...payload,
+      };
+      state.edgeNodes = state.edgeNodes.map((item) =>
+        item.id === edgeNodeId ? updatedEdgeNode : item,
+      );
+      return jsonResponse(updatedEdgeNode);
+    }
+
+    if (edgeNodeMatch !== null && method === "DELETE") {
+      const edgeNodeId = Number(edgeNodeMatch[1]);
+      state.edgeNodes = state.edgeNodes.filter((edgeNode) => edgeNode.id !== edgeNodeId);
+      state.cameras = state.cameras.map((camera) =>
+        camera.edge_node_id === edgeNodeId ? { ...camera, edge_node_id: null } : camera,
+      );
+      return new Response(null, { status: 204 });
+    }
+
     if (path === "/api/v1/devices/cameras" && method === "GET") {
       return jsonResponse(state.cameras);
     }
@@ -185,6 +237,58 @@ function createDevicesFetchMock({
       return jsonResponse(createdCamera, { status: 201 });
     }
 
+    const cameraMatch = path.match(/^\/api\/v1\/devices\/cameras\/(\d+)$/);
+    if (cameraMatch !== null && method === "PATCH") {
+      const cameraId = Number(cameraMatch[1]);
+      const camera = findCamera(cameraId);
+
+      if (camera === undefined) {
+        return jsonResponse({ detail: `Camera ${cameraId} does not exist` }, {
+          status: 404,
+          statusText: "Not Found",
+        });
+      }
+
+      const payload = JSON.parse(String(init?.body)) as Partial<{
+        name: string;
+        edge_node_id: number | null;
+        source_type: Camera["source_type"];
+        source_uri: string;
+      }>;
+      const updatesSourceFields =
+        "edge_node_id" in payload || "source_type" in payload || "source_uri" in payload;
+
+      if (updatesSourceFields && findActiveSession(cameraId) !== undefined) {
+        return jsonResponse(
+          {
+            detail: `Camera ${cameraId} has an active stream session; stop it before changing source settings`,
+          },
+          {
+            status: 409,
+            statusText: "Conflict",
+          },
+        );
+      }
+
+      const updatedCamera: Camera = {
+        ...camera,
+        ...payload,
+      };
+      state.cameras = state.cameras.map((item) =>
+        item.id === cameraId ? updatedCamera : item,
+      );
+      return jsonResponse(updatedCamera);
+    }
+
+    if (cameraMatch !== null && method === "DELETE") {
+      const cameraId = Number(cameraMatch[1]);
+      state.cameras = state.cameras.filter((camera) => camera.id !== cameraId);
+      state.streamSessions = state.streamSessions.filter(
+        (streamSession) => streamSession.camera_id !== cameraId,
+      );
+      return new Response(null, { status: 204 });
+    }
+
     if (path === "/api/v1/devices/stream-sessions" && method === "GET") {
       return jsonResponse(state.streamSessions);
     }
@@ -211,6 +315,7 @@ function createDevicesFetchMock({
         },
         last_error: null,
         started_at: "2026-03-28T09:30:00Z",
+        last_heartbeat_at: "2026-03-28T09:30:01Z",
         stopped_at: null,
       };
       state.streamSessions = [createdSession, ...state.streamSessions];
@@ -239,6 +344,7 @@ function createDevicesFetchMock({
       }
 
       stoppedSession.status = "stopped";
+      stoppedSession.last_heartbeat_at = "2026-03-28T09:45:00Z";
       stoppedSession.stopped_at = "2026-03-28T09:45:00Z";
       return jsonResponse(stoppedSession);
     }
@@ -370,6 +476,7 @@ describe("DevicesPage", () => {
           normalized_source: { resolved_uri: "rtsp://north-gate/live" },
           last_error: null,
           started_at: "2026-03-28T08:15:00Z",
+          last_heartbeat_at: "2026-03-28T08:15:05Z",
           stopped_at: null,
         },
       ],
@@ -387,6 +494,7 @@ describe("DevicesPage", () => {
     expect(screen.getByText("North Gate")).toBeInTheDocument();
     expect(screen.getByText("Yard Overview")).toBeInTheDocument();
     expect(screen.getByText("healthy")).toBeInTheDocument();
+    expect(screen.getByText("2026-03-28T08:15:05Z")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Stop session for North Gate" }),
     ).toBeInTheDocument();
@@ -452,6 +560,7 @@ describe("DevicesPage", () => {
       ).toBeInTheDocument();
     });
     expect(screen.getByText("healthy")).toBeInTheDocument();
+    expect(screen.getByText("2026-03-28T09:30:01Z")).toBeInTheDocument();
 
     fireEvent.click(
       screen.getByRole("button", { name: "Stop session for Dock Camera 01" }),
@@ -467,5 +576,139 @@ describe("DevicesPage", () => {
     expect(within(dockCameraCard!).queryByText("healthy")).not.toBeInTheDocument();
     expect(within(dockCameraCard!).getAllByText("stopped")).not.toHaveLength(0);
     expect(within(dockCameraCard!).getByText("0")).toBeInTheDocument();
+  });
+
+  test("edits and deletes edge nodes and cameras through the management page", async () => {
+    createDevicesFetchMock({
+      edgeNodes: [
+        {
+          id: 1,
+          slug: "dock-node",
+          name: "Dock Node",
+          node_type: "single_machine",
+          description: "Dockside ingest",
+          created_at: "2026-03-28T09:00:00Z",
+        },
+      ],
+      cameras: [
+        {
+          id: 2,
+          slug: "dock-camera",
+          name: "Dock Camera",
+          edge_node_id: 1,
+          source_type: "file",
+          source_uri: "/videos/dock.mp4",
+          status: "idle",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-28T09:10:00Z",
+        },
+      ],
+    });
+
+    renderAppAtDevices(createSession());
+
+    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Edge node slug")).toBeEnabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit edge node Dock Node" }));
+    expect(screen.getByLabelText("Edge node slug")).toHaveValue("dock-node");
+
+    fireEvent.change(screen.getByLabelText("Edge node name"), {
+      target: { value: "Dock Node Updated" },
+    });
+    fireEvent.change(screen.getByLabelText("Edge node description"), {
+      target: { value: "Updated dockside ingest" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save edge node" }));
+
+    expect(
+      await screen.findByRole("button", { name: "Edit edge node Dock Node Updated" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Updated dockside ingest")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit camera Dock Camera" }));
+    expect(screen.getByLabelText("Camera slug")).toHaveValue("dock-camera");
+
+    fireEvent.change(screen.getByLabelText("Camera name"), {
+      target: { value: "Dock Camera Updated" },
+    });
+    fireEvent.change(screen.getByLabelText("Assigned edge node"), {
+      target: { value: "" },
+    });
+    fireEvent.change(screen.getByLabelText("Source URI"), {
+      target: { value: "/videos/dock-updated.mp4" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save camera" }));
+
+    expect(
+      await screen.findByRole("button", { name: "Edit camera Dock Camera Updated" }),
+    ).toBeInTheDocument();
+    const updatedCameraCard = screen.getByText("Dock Camera Updated").closest("li");
+    expect(updatedCameraCard).not.toBeNull();
+    expect(
+      within(updatedCameraCard!).getAllByText("/videos/dock-updated.mp4"),
+    ).toHaveLength(2);
+    expect(within(updatedCameraCard!).getByText("Unassigned")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete camera Dock Camera Updated" }));
+
+    await waitFor(() => {
+      expect(screen.queryByText("Dock Camera Updated")).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Delete edge node Dock Node Updated" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByText("Dock Node Updated")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("No edge nodes configured yet.")).toBeInTheDocument();
+    expect(screen.getByText("No cameras configured yet.")).toBeInTheDocument();
+  });
+
+  test("disables camera edit and delete controls while a session is running", async () => {
+    createDevicesFetchMock({
+      cameras: [
+        {
+          id: 3,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: null,
+          source_type: "rtsp",
+          source_uri: "rtsp://north-gate/live",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-28T08:05:00Z",
+        },
+      ],
+      streamSessions: [
+        {
+          id: 11,
+          camera_id: 3,
+          status: "running",
+          health_state: "healthy",
+          reconnect_attempts: 0,
+          reconnect_backoff_seconds: 15,
+          normalized_source: { resolved_uri: "rtsp://north-gate/live" },
+          last_error: null,
+          started_at: "2026-03-28T08:15:00Z",
+          last_heartbeat_at: "2026-03-28T08:15:05Z",
+          stopped_at: null,
+        },
+      ],
+    });
+
+    renderAppAtDevices(createSession());
+
+    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+
+    expect(screen.getByRole("button", { name: "Edit camera North Gate" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Delete camera North Gate" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Stop session for North Gate" })).toBeEnabled();
   });
 });

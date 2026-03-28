@@ -84,4 +84,5 @@ class StreamSessionRead(BaseModel):
     normalized_source: dict[str, object]
     last_error: str | None = None
     started_at: datetime
+    last_heartbeat_at: datetime | None = None
     stopped_at: datetime | None = None

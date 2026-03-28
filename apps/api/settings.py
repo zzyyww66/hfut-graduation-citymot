@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     timezone: str = "UTC"
     rtsp_connect_timeout_seconds: int = Field(default=10, gt=0)
     stream_reconnect_backoff_seconds: int = Field(default=5, gt=0)
+    stream_health_poll_interval_seconds: float = Field(default=1.0, gt=0)
     auth_secret_key: SecretStr | None = None
     auth_algorithm: str = "HS256"
     auth_access_token_ttl_minutes: int = 60

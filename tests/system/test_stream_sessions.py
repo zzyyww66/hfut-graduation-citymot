@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import time
 
 import pytest
 from alembic import command
@@ -9,7 +10,9 @@ from sqlalchemy import select
 
 from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.db.session import SessionLocal, configure_session_local
+from apps.api.devices import adapters as device_adapters
 from apps.api.devices import session_service
+from apps.api.devices.runtime import get_ingestion_runtime_manager, reset_ingestion_runtime_manager
 from apps.api.devices.session_service import start_stream_session, stop_stream_session
 from apps.api.settings import get_settings
 
@@ -28,6 +31,13 @@ def restore_session_local_bind() -> None:
     SessionLocal.configure(bind=original_bind)
 
 
+@pytest.fixture(autouse=True)
+def reset_runtime_manager() -> None:
+    reset_ingestion_runtime_manager()
+    yield
+    reset_ingestion_runtime_manager()
+
+
 @pytest.fixture
 def configured_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'phase3_sessions.db'}"
@@ -35,6 +45,27 @@ def configured_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
     command.upgrade(Config("alembic.ini"), "head")
     configure_session_local(database_url)
     return database_url
+
+
+def wait_for_stream_session(
+    stream_session_id: int,
+    predicate,
+    *,
+    timeout_seconds: float = 1.0,
+) -> StreamSession:
+    deadline = time.monotonic() + timeout_seconds
+    last_seen: StreamSession | None = None
+
+    while time.monotonic() < deadline:
+        with SessionLocal() as session:
+            current = session.scalar(select(StreamSession).where(StreamSession.id == stream_session_id))
+            if current is not None:
+                last_seen = current
+                if predicate(current):
+                    return current
+        time.sleep(0.01)
+
+    raise AssertionError(f"Timed out waiting for stream session {stream_session_id}: {last_seen!r}")
 
 
 @pytest.mark.parametrize(
@@ -65,56 +96,82 @@ def test_camera_mutation_selector_uses_parent_row_lock_when_supported(
 
 
 def test_file_camera_session_starts_running(configured_db: str, tmp_path: Path) -> None:
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield {"source": self.source}
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
     video_file = tmp_path / "duke-01.mp4"
     video_file.write_bytes(b"fake-video")
 
-    with SessionLocal() as session:
-        edge_node = EdgeNode(slug="lab-node", name="Lab Node", node_type="single_machine")
-        camera = Camera(
-            slug="lab-cam-01",
-            name="Lab Camera 01",
-            edge_node=edge_node,
-            source_type="file",
-            source_uri=str(video_file),
-        )
-        session.add_all([edge_node, camera])
-        session.commit()
+    try:
+        with SessionLocal() as session:
+            edge_node = EdgeNode(slug="lab-node", name="Lab Node", node_type="single_machine")
+            camera = Camera(
+                slug="lab-cam-01",
+                name="Lab Camera 01",
+                edge_node=edge_node,
+                source_type="file",
+                source_uri=str(video_file),
+            )
+            session.add_all([edge_node, camera])
+            session.commit()
 
-        stream_session = start_stream_session(session, camera.id)
+            stream_session = start_stream_session(session, camera.id)
 
-        assert stream_session.status == "running"
-        assert stream_session.health_state == "healthy"
-        assert stream_session.reconnect_attempts == 0
-        assert stream_session.reconnect_backoff_seconds == 5
-        assert stream_session.normalized_source["source_type"] == "file"
-        assert stream_session.normalized_source["resolved_uri"] == str(video_file)
-        assert stream_session.normalized_source["last_error"] is None
+            assert stream_session.status == "running"
+            assert stream_session.health_state == "healthy"
+            assert stream_session.reconnect_attempts == 0
+            assert stream_session.reconnect_backoff_seconds == 5
+            assert stream_session.normalized_source["source_type"] == "file"
+            assert stream_session.normalized_source["resolved_uri"] == str(video_file)
+            assert stream_session.normalized_source["last_error"] is None
+    finally:
+        monkeypatch.undo()
 
 
 def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_path: Path) -> None:
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield {"source": self.source}
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
     video_file = tmp_path / "duke-01-retry.mp4"
     video_file.write_bytes(b"fake-video")
 
-    with SessionLocal() as session:
-        edge_node = EdgeNode(slug="retry-node", name="Retry Node", node_type="single_machine")
-        camera = Camera(
-            slug="retry-cam-01",
-            name="Retry Camera 01",
-            edge_node=edge_node,
-            source_type="file",
-            source_uri=str(video_file),
-        )
-        session.add_all([edge_node, camera])
-        session.commit()
+    try:
+        with SessionLocal() as session:
+            edge_node = EdgeNode(slug="retry-node", name="Retry Node", node_type="single_machine")
+            camera = Camera(
+                slug="retry-cam-01",
+                name="Retry Camera 01",
+                edge_node=edge_node,
+                source_type="file",
+                source_uri=str(video_file),
+            )
+            session.add_all([edge_node, camera])
+            session.commit()
 
-        first = start_stream_session(session, camera.id)
-        second = start_stream_session(session, camera.id)
+            first = start_stream_session(session, camera.id)
+            second = start_stream_session(session, camera.id)
 
-        assert first.id == second.id
-        sessions = session.scalars(select(StreamSession).where(StreamSession.camera_id == camera.id)).all()
-        assert len(sessions) == 1
-        assert sessions[0].stopped_at is None
-        assert sessions[0].status == "running"
+            assert first.id == second.id
+            sessions = session.scalars(select(StreamSession).where(StreamSession.camera_id == camera.id)).all()
+            assert len(sessions) == 1
+            assert sessions[0].stopped_at is None
+            assert sessions[0].status == "running"
+    finally:
+        monkeypatch.undo()
 
 
 def test_start_repairs_duplicate_active_sessions(configured_db: str, tmp_path: Path) -> None:
@@ -245,6 +302,16 @@ def test_rtsp_camera_session_normalizes_uri_and_timeout_metadata(
     monkeypatch.setenv("CITYMOT_RTSP_CONNECT_TIMEOUT_SECONDS", "17")
     get_settings.cache_clear()
 
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield {"source": self.source}
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
     with SessionLocal() as session:
         edge_node = EdgeNode(slug="edge-rtsp", name="RTSP Node", node_type="remote_edge")
         camera = Camera(
@@ -265,6 +332,115 @@ def test_rtsp_camera_session_normalizes_uri_and_timeout_metadata(
         assert stream_session.normalized_source["source_type"] == "rtsp"
         assert stream_session.normalized_source["resolved_uri"] == "rtsp://camera.example/live/main"
         assert stream_session.normalized_source["connect_timeout_seconds"] == 17
+
+
+def test_start_stream_session_launches_runtime_and_records_heartbeat(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield {"source": self.source}
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
+    video_file = tmp_path / "runtime-heartbeat.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="runtime-node", name="Runtime Node", node_type="single_machine")
+        camera = Camera(
+            slug="runtime-cam-01",
+            name="Runtime Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+
+        first_heartbeat = wait_for_stream_session(
+            started.id,
+            lambda current: current.last_heartbeat_at is not None,
+        )
+        updated_heartbeat = wait_for_stream_session(
+            started.id,
+            lambda current: (
+                current.last_heartbeat_at is not None
+                and first_heartbeat.last_heartbeat_at is not None
+                and current.last_heartbeat_at > first_heartbeat.last_heartbeat_at
+            ),
+        )
+
+        assert started.id == first_heartbeat.id
+        assert first_heartbeat.status == "running"
+        assert first_heartbeat.health_state == "healthy"
+        assert first_heartbeat.reconnect_attempts == 0
+        assert first_heartbeat.last_error is None
+        assert updated_heartbeat.last_heartbeat_at is not None
+        assert get_ingestion_runtime_manager().has_active_session(camera.id)
+
+
+def test_runtime_updates_reconnect_state_when_a_started_source_runs_dry(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+
+    open_counts: dict[str, int] = {}
+
+    class FlakyLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            open_counts[self.source] = open_counts.get(self.source, 0) + 1
+            if open_counts[self.source] == 1:
+                yield {"frame": 1}
+                return
+            if False:
+                yield {"frame": "unreachable"}
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", FlakyLoader)
+
+    video_file = tmp_path / "runtime-flaky.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="flaky-node", name="Flaky Node", node_type="single_machine")
+        camera = Camera(
+            slug="flaky-cam-01",
+            name="Flaky Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+
+        degraded = wait_for_stream_session(
+            started.id,
+            lambda current: current.status == "degraded" and current.reconnect_attempts >= 1,
+            timeout_seconds=2.0,
+        )
+
+        assert degraded.health_state in {"stream_exhausted", "source_unavailable"}
+        assert degraded.last_error is not None
+        assert get_ingestion_runtime_manager().has_active_session(camera.id)
 
 
 def test_stop_stream_session_marks_latest_running_session_stopped(
@@ -352,3 +528,51 @@ def test_stop_stream_session_closes_all_duplicate_active_rows(configured_db: str
         assert all(stream_session.stopped_at is not None for stream_session in all_sessions)
         assert {stream_session.id for stream_session in all_sessions} == {older_session.id, newer_session.id}
         assert session.scalar(select(Camera.status).where(Camera.id == camera.id)) == "stopped"
+
+
+def test_stop_stream_session_stops_the_runtime_handle(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield {"source": self.source}
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
+    video_file = tmp_path / "runtime-stop.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="stop-node", name="Stop Node", node_type="single_machine")
+        camera = Camera(
+            slug="stop-cam-runtime",
+            name="Stop Runtime Camera",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        wait_for_stream_session(started.id, lambda current: current.last_heartbeat_at is not None)
+
+        stopped = stop_stream_session(session, camera.id)
+        persisted = wait_for_stream_session(
+            stopped.id,
+            lambda current: current.status == "stopped" and current.stopped_at is not None,
+        )
+
+        assert stopped.id == persisted.id
+        assert persisted.status == "stopped"
+        assert persisted.stopped_at is not None
+        assert not get_ingestion_runtime_manager().has_active_session(camera.id)

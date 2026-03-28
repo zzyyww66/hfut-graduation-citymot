@@ -9,8 +9,12 @@ def clear_citymot_env(monkeypatch):
     monkeypatch.delenv("CITYMOT_DATABASE_URL", raising=False)
     monkeypatch.delenv("CITYMOT_REDIS_URL", raising=False)
     monkeypatch.delenv("CITYMOT_RECORDINGS_ROOT", raising=False)
+    monkeypatch.delenv("CITYMOT_SIMULATED_EDGE_ROOT", raising=False)
     monkeypatch.delenv("CITYMOT_UI_ORIGIN", raising=False)
     monkeypatch.delenv("CITYMOT_TIMEZONE", raising=False)
+    monkeypatch.delenv("CITYMOT_RTSP_CONNECT_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_STREAM_RECONNECT_BACKOFF_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", raising=False)
 
 
 def test_settings_defaults_ignore_env_file(monkeypatch, tmp_path):
@@ -25,8 +29,12 @@ def test_settings_defaults_ignore_env_file(monkeypatch, tmp_path):
     assert settings.database_url.startswith("postgresql+psycopg://")
     assert settings.redis_url == "redis://localhost:6379/0"
     assert settings.recordings_root == Path("runtime/recordings")
+    assert settings.simulated_edge_root == Path("runtime/demo/duke")
     assert settings.ui_origin == "http://localhost:5173"
     assert settings.timezone == "UTC"
+    assert settings.rtsp_connect_timeout_seconds == 10
+    assert settings.stream_reconnect_backoff_seconds == 5
+    assert settings.stream_health_poll_interval_seconds == 1.0
 
 
 def test_settings_honor_citymot_env_overrides(monkeypatch, tmp_path):
@@ -37,8 +45,12 @@ def test_settings_honor_citymot_env_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("CITYMOT_DATABASE_URL", "postgresql+psycopg://override")
     monkeypatch.setenv("CITYMOT_REDIS_URL", "redis://cache:6379/9")
     monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", "runtime/custom-recordings")
+    monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", "runtime/custom-demo")
     monkeypatch.setenv("CITYMOT_UI_ORIGIN", "https://ui.example.test")
     monkeypatch.setenv("CITYMOT_TIMEZONE", "Asia/Shanghai")
+    monkeypatch.setenv("CITYMOT_RTSP_CONNECT_TIMEOUT_SECONDS", "21")
+    monkeypatch.setenv("CITYMOT_STREAM_RECONNECT_BACKOFF_SECONDS", "9")
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "2.5")
 
     settings = Settings(_env_file=None)
 
@@ -47,8 +59,12 @@ def test_settings_honor_citymot_env_overrides(monkeypatch, tmp_path):
     assert settings.database_url == "postgresql+psycopg://override"
     assert settings.redis_url == "redis://cache:6379/9"
     assert settings.recordings_root == Path("runtime/custom-recordings")
+    assert settings.simulated_edge_root == Path("runtime/custom-demo")
     assert settings.ui_origin == "https://ui.example.test"
     assert settings.timezone == "Asia/Shanghai"
+    assert settings.rtsp_connect_timeout_seconds == 21
+    assert settings.stream_reconnect_backoff_seconds == 9
+    assert settings.stream_health_poll_interval_seconds == 2.5
 
 
 def test_get_settings_caches_result(monkeypatch, tmp_path):

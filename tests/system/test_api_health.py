@@ -47,7 +47,7 @@ def test_meta_endpoint_returns_phase_one_navigation():
             "detector": "yolov8m_pretrain_crowdhuman",
             "reid": "osnet_x0_25_msmt17",
             "tracker": "bytetrack",
-            "tracker_config": "boxmot/configs/trackers/bytetrack_improved.yaml",
+            "tracker_config": "boxmot/configs/trackers/bytetrack_dual_tuned.yaml",
         },
         "demo_dataset": {
             "dataset": "DukeMTMC",

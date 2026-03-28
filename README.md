@@ -119,11 +119,12 @@ Phase 3 activates `/devices` as the first operational workspace in the web shell
 1. Sign in as the seeded Phase 2 system admin.
 2. Create an edge node and one or more cameras.
 3. Configure camera sources as `file`, `simulated_edge`, or `rtsp`.
-4. Start and stop stream sessions directly from the web UI.
+4. Start and stop unified ingestion sessions directly from the web UI.
+5. Inspect live runtime source resolution, reconnect attempts, and heartbeat freshness for each camera session.
 
 ## Phase 1 Frozen Defaults
 
-- Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_improved.yaml`.
+- Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_dual_tuned.yaml`.
 - Duke demo convention: 8 simulated-edge replay channels named `duke-01` through `duke-08`.
 - Duke demo video roots stay runtime-configured; Phase 1 does not hard-code dataset paths into platform boot code.
 - These defaults are also exposed through `GET /api/v1/meta` so later phases reuse one canonical platform contract.

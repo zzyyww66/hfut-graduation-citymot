@@ -1,6 +1,9 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.routes.auth import router as auth_router
 from apps.api.routes.devices import router as devices_router
 from apps.api.routes.shell import router as shell_router
@@ -8,9 +11,18 @@ from apps.api.routes.system import runtime_router, system_router
 from apps.api.settings import get_settings
 
 
+@asynccontextmanager
+async def app_lifespan(_: FastAPI):
+    get_ingestion_runtime_manager()
+    try:
+        yield
+    finally:
+        get_ingestion_runtime_manager().stop_all()
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title=settings.app_name)
+    app = FastAPI(title=settings.app_name, lifespan=app_lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[settings.ui_origin],
