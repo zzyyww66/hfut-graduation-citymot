@@ -1,9 +1,49 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { API_BASE_URL } from "./api";
+import { apiRequest, resetApiRuntimeConfigForTests } from "./api";
 
-describe("API base URL", () => {
-  test("defaults to the Phase 1 local backend origin", () => {
-    expect(API_BASE_URL).toBe("http://localhost:8000/api/v1");
+function jsonResponse(body: unknown, init: ResponseInit = {}) {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+    },
+    ...init,
+  });
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  resetApiRuntimeConfigForTests();
+});
+
+describe("API runtime config", () => {
+  test("loads API base URL from the runtime config endpoint before issuing requests", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+
+      if (url === "/citymot-runtime.json") {
+        return Promise.resolve(
+          jsonResponse({
+            app_name: "Configured City MOT",
+            api_prefix: "/api/internal",
+            api_base_url: "http://localhost:9000/api/internal",
+          }),
+        );
+      }
+
+      expect(url).toBe("http://localhost:9000/api/internal/auth/me");
+      expect(init?.headers).toMatchObject({
+        Accept: "application/json",
+      });
+      return Promise.resolve(jsonResponse({ status: "ok" }));
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const payload = await apiRequest<{ status: string }>("/auth/me");
+
+    expect(payload).toEqual({ status: "ok" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

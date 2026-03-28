@@ -1,5 +1,5 @@
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import AuthenticatedSession, get_current_auth_session, get_db
@@ -71,3 +71,8 @@ def me(session: AuthenticatedSession = Depends(get_current_auth_session)) -> Ses
         access_token=session.access_token,
         expires_in=session.expires_in,
     )
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+def logout(_: AuthenticatedSession = Depends(get_current_auth_session)) -> Response:
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

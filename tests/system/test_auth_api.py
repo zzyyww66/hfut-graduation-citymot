@@ -420,6 +420,18 @@ def test_auth_me_returns_session_payload_without_refreshing_token(
     }
 
 
+def test_logout_returns_no_content_for_authenticated_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = build_client(monkeypatch, tmp_path)
+    access_token = str(login(client, "admin@citymot.io", "super-secret-pass")["access_token"])
+
+    response = client.post("/api/v1/auth/logout", headers=bearer_headers(access_token))
+
+    assert response.status_code == 204
+    assert response.content == b""
+
+
 def test_existing_token_keeps_resolving_original_user_after_email_change_and_reuse(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

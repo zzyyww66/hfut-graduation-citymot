@@ -66,3 +66,17 @@ def test_meta_endpoint_returns_phase_one_navigation():
             "video_root_policy": "runtime-configured",
         },
     }
+
+
+def test_runtime_config_endpoint_uses_configured_api_prefix(monkeypatch):
+    monkeypatch.setenv("CITYMOT_API_PREFIX", "/api/internal")
+    client, settings = build_client()
+
+    response = client.get("/citymot-runtime.json")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "app_name": settings.app_name,
+        "api_prefix": settings.api_prefix,
+        "api_base_url": f"http://testserver{settings.api_prefix}",
+    }

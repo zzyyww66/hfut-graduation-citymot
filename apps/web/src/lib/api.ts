@@ -1,5 +1,10 @@
-export const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000/api/v1";
+export const RUNTIME_CONFIG_PATH = "/citymot-runtime.json";
+
+type RuntimeConfig = {
+  app_name: string;
+  api_prefix: string;
+  api_base_url: string;
+};
 
 type ApiRequestOptions = {
   method?: string;
@@ -25,12 +30,73 @@ export class ApiError extends Error {
   }
 }
 
-function buildApiUrl(path: string): string {
+let runtimeConfigPromise: Promise<RuntimeConfig> | null = null;
+
+function isRuntimeConfig(value: unknown): value is RuntimeConfig {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+
+  const candidate = value as Partial<RuntimeConfig>;
+  return (
+    typeof candidate.app_name === "string" &&
+    typeof candidate.api_prefix === "string" &&
+    typeof candidate.api_base_url === "string"
+  );
+}
+
+function parseJsonBody(rawBody: string): unknown {
+  return rawBody.length === 0 ? null : (JSON.parse(rawBody) as unknown);
+}
+
+async function loadRuntimeConfig(): Promise<RuntimeConfig> {
+  const response = await fetch(RUNTIME_CONFIG_PATH, {
+    headers: {
+      Accept: "application/json",
+    },
+  });
+
+  const rawBody = await response.text();
+  const parsedBody = parseJsonBody(rawBody);
+
+  if (!response.ok) {
+    const detail =
+      typeof (parsedBody as ErrorPayload | null)?.detail === "string"
+        ? (parsedBody as ErrorPayload).detail!
+        : response.statusText || "Request failed";
+
+    throw new ApiError(response.status, detail);
+  }
+
+  if (!isRuntimeConfig(parsedBody)) {
+    throw new Error("Invalid runtime config payload.");
+  }
+
+  return parsedBody;
+}
+
+async function getRuntimeConfig(): Promise<RuntimeConfig> {
+  if (runtimeConfigPromise === null) {
+    runtimeConfigPromise = loadRuntimeConfig().catch((error: unknown) => {
+      runtimeConfigPromise = null;
+      throw error;
+    });
+  }
+
+  return runtimeConfigPromise;
+}
+
+async function buildApiUrl(path: string): Promise<string> {
   if (path.startsWith("http://") || path.startsWith("https://")) {
     return path;
   }
 
-  return `${API_BASE_URL}${path.startsWith("/") ? path : `/${path}`}`;
+  const runtimeConfig = await getRuntimeConfig();
+  return `${runtimeConfig.api_base_url}${path.startsWith("/") ? path : `/${path}`}`;
+}
+
+export function resetApiRuntimeConfigForTests(): void {
+  runtimeConfigPromise = null;
 }
 
 export async function apiRequest<T>(
@@ -50,7 +116,7 @@ export async function apiRequest<T>(
     headers.Authorization = `Bearer ${options.accessToken}`;
   }
 
-  const response = await fetch(buildApiUrl(path), {
+  const response = await fetch(await buildApiUrl(path), {
     method: options.method ?? (options.body === undefined ? "GET" : "POST"),
     headers,
     body:
@@ -59,8 +125,7 @@ export async function apiRequest<T>(
   });
 
   const rawBody = await response.text();
-  const parsedBody =
-    rawBody.length === 0 ? null : (JSON.parse(rawBody) as unknown);
+  const parsedBody = parseJsonBody(rawBody);
 
   if (!response.ok) {
     const detail =

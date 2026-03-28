@@ -4,8 +4,14 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import App from "./App";
 import type { SessionPayload } from "./auth/types";
+import { resetApiRuntimeConfigForTests } from "./lib/api";
 
 const SESSION_STORAGE_KEY = "citymot.auth.session";
+const DEFAULT_RUNTIME_CONFIG = {
+  app_name: "City MOT Platform",
+  api_prefix: "/api/v1",
+  api_base_url: "http://localhost:8000/api/v1",
+};
 
 type MockSession = {
   access_token: string;
@@ -51,7 +57,13 @@ function jsonResponse(body: unknown, init: ResponseInit = {}) {
 function mockFetch(
   handler: (input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response>,
 ) {
-  const fetchMock = vi.fn(handler);
+  const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    if (input.toString() === "/citymot-runtime.json") {
+      return jsonResponse(DEFAULT_RUNTIME_CONFIG);
+    }
+
+    return handler(input, init);
+  });
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
@@ -76,6 +88,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  resetApiRuntimeConfigForTests();
 });
 
 describe("frontend auth shell", () => {
@@ -124,7 +137,7 @@ describe("frontend auth shell", () => {
     ).not.toBeInTheDocument();
     expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
     expect(screen.getByText("monitoring_operator")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   test("shows only analyst sections in the shell navigation", async () => {
@@ -166,7 +179,7 @@ describe("frontend auth shell", () => {
     ).not.toBeInTheDocument();
     expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
     expect(screen.getByText("analyst")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   test("restores an authenticated session and filters navigation to allowed sections", async () => {
@@ -207,7 +220,7 @@ describe("frontend auth shell", () => {
     expect(
       within(navigation).queryByText("System Management"),
     ).not.toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   test("falls back to the first allowed section when an authenticated user opens a blocked route", async () => {
@@ -247,7 +260,7 @@ describe("frontend auth shell", () => {
     expect(
       screen.queryByRole("heading", { level: 1, name: /sign in/i }),
     ).not.toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   test("preserves the cached session when auth restore fails transiently", async () => {
@@ -273,7 +286,7 @@ describe("frontend auth shell", () => {
     expect(
       screen.queryByRole("heading", { level: 1, name: /sign in/i }),
     ).not.toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(JSON.parse(window.localStorage.getItem(SESSION_STORAGE_KEY) ?? "null")).toEqual(
       session,
     );
@@ -291,7 +304,7 @@ describe("frontend auth shell", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: /sign in/i }),
     ).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(window.localStorage.getItem(SESSION_STORAGE_KEY)).toBeNull();
   });
 
@@ -326,7 +339,7 @@ describe("frontend auth shell", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "System Management" }),
     ).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
     await waitFor(() => {
       expect(window.localStorage.getItem(SESSION_STORAGE_KEY)).toContain(
