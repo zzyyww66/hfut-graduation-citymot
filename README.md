@@ -85,6 +85,7 @@ cp .env.system.example .env
 ./scripts/dev/start_system.sh
 uv sync --all-extras --all-groups
 uv run alembic upgrade head
+uv run python -m apps.api.bootstrap.seed_rbac
 uv run uvicorn apps.api.main:app --reload --host 0.0.0.0 --port 8000
 npm --prefix apps/web install
 npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173
@@ -95,6 +96,19 @@ Backend health check:
 ```bash
 curl http://localhost:8000/api/v1/healthz
 ```
+
+## Phase 2 Authentication Bootstrap
+
+After migrating the database, seed the canonical Phase 2 roles and the bootstrap admin user:
+
+```bash
+uv run python -m apps.api.bootstrap.seed_rbac
+```
+
+Then sign in with the values from `.env`:
+
+- email: `CITYMOT_BOOTSTRAP_ADMIN_EMAIL`
+- password: `CITYMOT_BOOTSTRAP_ADMIN_PASSWORD`
 
 ## Phase 1 Frozen Defaults
 

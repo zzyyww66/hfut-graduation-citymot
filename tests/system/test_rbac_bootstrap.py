@@ -1,0 +1,101 @@
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import func, select
+
+from apps.api.bootstrap.seed_rbac import ROLE_PERMISSION_MAP, seed_rbac
+from apps.api.auth.security import verify_password
+from apps.api.db.models.auth import Permission, Role, User
+from apps.api.db.session import SessionLocal, configure_session_local
+from apps.api.settings import get_settings
+
+
+@pytest.fixture(autouse=True)
+def clear_settings_cache() -> None:
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def restore_session_local_bind() -> None:
+    original_bind = SessionLocal.kw.get("bind")
+    yield
+    SessionLocal.configure(bind=original_bind)
+
+
+def build_alembic_config() -> Config:
+    return Config("alembic.ini")
+
+
+def test_seed_rbac_creates_roles_permissions_and_admin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase2_seed.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_EMAIL", "admin@citymot.io")
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_PASSWORD", "super-secret-pass")
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_NAME", "Phase 2 Admin")
+
+    command.upgrade(build_alembic_config(), "head")
+    configure_session_local(database_url)
+
+    summary = seed_rbac()
+
+    assert summary == {
+        "created_admin": True,
+        "role_count": 3,
+        "roles": ["analyst", "monitoring_operator", "system_admin"],
+        "sections": [
+            "algorithm-lab",
+            "devices",
+            "history",
+            "overview",
+            "realtime",
+            "system",
+        ],
+    }
+
+    with SessionLocal() as session:
+        roles = session.scalars(select(Role).order_by(Role.slug)).all()
+        permissions = session.scalars(select(Permission).order_by(Permission.slug)).all()
+        admin = session.scalar(select(User).where(User.email == "admin@citymot.io"))
+
+        assert [role.slug for role in roles] == sorted(ROLE_PERMISSION_MAP)
+        assert {permission.slug for permission in permissions} == {
+            slug for permission_slugs in ROLE_PERMISSION_MAP.values() for slug in permission_slugs
+        }
+        assert admin is not None
+        assert admin.display_name == "Phase 2 Admin"
+        assert admin.is_active is True
+        assert verify_password("super-secret-pass", admin.password_hash) is True
+        assert [role.slug for role in admin.roles] == ["system_admin"]
+        assert {permission.slug for permission in admin.roles[0].permissions} == ROLE_PERMISSION_MAP["system_admin"]
+
+
+def test_seed_rbac_is_idempotent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase2_seed.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_EMAIL", "admin@citymot.io")
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_PASSWORD", "super-secret-pass")
+
+    command.upgrade(build_alembic_config(), "head")
+    configure_session_local(database_url)
+
+    first = seed_rbac()
+    second = seed_rbac()
+
+    assert first["created_admin"] is True
+    assert second["created_admin"] is False
+    assert first["role_count"] == second["role_count"] == len(ROLE_PERMISSION_MAP)
+    assert first["roles"] == second["roles"] == sorted(ROLE_PERMISSION_MAP)
+
+    with SessionLocal() as session:
+        assert session.scalar(select(func.count()).select_from(Role)) == len(ROLE_PERMISSION_MAP)
+        assert session.scalar(select(func.count()).select_from(User)) == 1
+        admin = session.scalar(select(User).where(User.email == "admin@citymot.io"))
+
+        assert admin is not None
+        assert [role.slug for role in admin.roles] == ["system_admin"]
