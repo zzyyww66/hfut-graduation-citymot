@@ -1,98 +1,195 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import App from "./App";
+import type { SessionPayload } from "./auth/types";
 
-const REQUIRED_SECTIONS = [
-  { path: "/", label: "Overview", futureBullet: "Online device count" },
-  {
-    path: "/realtime",
-    label: "Realtime Monitoring",
-    futureBullet: "Main analysis channel selection",
-  },
-  {
-    path: "/history",
-    label: "Historical Analysis",
-    futureBullet: "Synchronized multi-camera playback",
-  },
-  {
-    path: "/algorithm-lab",
-    label: "Algorithm Lab",
-    futureBullet: "Baseline-vs-improved comparison",
-  },
-  {
-    path: "/devices",
-    label: "Device & Rule Management",
-    futureBullet: "Region rules and retention settings",
-  },
-  {
-    path: "/system",
-    label: "System Management",
-    futureBullet: "Analysis jobs and system settings",
-  },
-] as const;
+const SESSION_STORAGE_KEY = "citymot.auth.session";
 
-function renderApp(initialEntries: string[]) {
+type MockSession = {
+  access_token: string;
+  token_type: SessionPayload["token_type"];
+  expires_in: number;
+  user: {
+    id: number;
+    email: string;
+    display_name: string;
+    roles: string[];
+  };
+  permissions: string[];
+  sections: SessionPayload["sections"];
+};
+
+function createSession(overrides: Partial<MockSession> = {}): MockSession {
+  return {
+    access_token: "session-token",
+    token_type: "bearer",
+    expires_in: 3600,
+    user: {
+      id: 7,
+      email: "operator@citymot.io",
+      display_name: "River Operator",
+      roles: ["operator"],
+    },
+    permissions: ["overview:view", "devices:view"],
+    sections: ["overview", "devices"] as SessionPayload["sections"],
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, init: ResponseInit = {}) {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+    },
+    ...init,
+  });
+}
+
+function mockFetch(
+  handler: (input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response>,
+) {
+  const fetchMock = vi.fn(handler);
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+function renderApp(
+  initialEntries: string[],
+  options: { initialSession?: SessionPayload | null } = {},
+) {
   render(
     <MemoryRouter
       future={{ v7_relativeSplatPath: true, v7_startTransition: true }}
       initialEntries={initialEntries}
     >
-      <App />
+      <App initialSession={options.initialSession} />
     </MemoryRouter>,
   );
 }
 
-describe("frontend shell routes", () => {
-  test("renders the six approved top-level sections in navigation", () => {
-    renderApp(["/"]);
+beforeEach(() => {
+  window.localStorage.clear();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("frontend auth shell", () => {
+  test("redirects unauthenticated shell routes to the login page", async () => {
+    renderApp(["/system"], { initialSession: null });
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /sign in/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/email/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/password/i)).toBeInTheDocument();
+    expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
+  });
+
+  test("restores an authenticated session and filters navigation to allowed sections", async () => {
+    const session = createSession();
+
+    const fetchMock = mockFetch((input, init) => {
+      expect(input.toString()).toContain("/auth/me");
+      expect(init?.headers).toMatchObject({
+        Authorization: `Bearer ${session.access_token}`,
+      });
+      return jsonResponse(session);
+    });
+
+    renderApp(["/devices"], { initialSession: session });
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Device & Rule Management",
+      }),
+    ).toBeInTheDocument();
 
     const navigation = screen.getByRole("navigation");
 
     expect(within(navigation).getByText("Overview")).toBeInTheDocument();
     expect(
-      within(navigation).getByText("Realtime Monitoring"),
-    ).toBeInTheDocument();
-    expect(
-      within(navigation).getByText("Historical Analysis"),
-    ).toBeInTheDocument();
-    expect(within(navigation).getByText("Algorithm Lab")).toBeInTheDocument();
-    expect(
       within(navigation).getByText("Device & Rule Management"),
     ).toBeInTheDocument();
-    expect(within(navigation).getByText("System Management")).toBeInTheDocument();
+    expect(
+      within(navigation).queryByText("Realtime Monitoring"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(navigation).queryByText("Historical Analysis"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(navigation).queryByText("Algorithm Lab"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(navigation).queryByText("System Management"),
+    ).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  test.each(REQUIRED_SECTIONS)(
-    "resolves $path to the $label placeholder page",
-    ({ path, label, futureBullet }) => {
-      renderApp([path]);
+  test("falls back to the first allowed section when an authenticated user opens a blocked route", async () => {
+    const session = createSession();
 
-      expect(
-        screen.getByRole("heading", { level: 1, name: label }),
-      ).toBeInTheDocument();
-      expect(
-        screen.getByRole("heading", { level: 2, name: label }),
-      ).toBeInTheDocument();
-      expect(screen.getByText(path, { selector: "code" })).toBeInTheDocument();
-      expect(
-        screen.getByText("This section is intentionally a placeholder in Phase 1."),
-      ).toBeInTheDocument();
-      expect(screen.getByText("What lands here later")).toBeInTheDocument();
-      expect(screen.getByText(futureBullet)).toBeInTheDocument();
-    },
-  );
+    mockFetch(() => jsonResponse(session));
 
-  test("falls back to the overview placeholder on unknown URLs", () => {
-    renderApp(["/unknown-route"]);
+    renderApp(["/system"], { initialSession: session });
 
     expect(
-      screen.getByRole("heading", { level: 1, name: "Overview" }),
+      await screen.findByRole("heading", { level: 1, name: "Overview" }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("This section is intentionally a placeholder in Phase 1."),
+      await screen.findByText("/", { selector: "code" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("/", { selector: "code" })).toBeInTheDocument();
+  });
+
+  test("logs in against the auth API and supports logout", async () => {
+    const session = createSession({
+      permissions: ["system:view"],
+      sections: ["system"],
+      user: {
+        id: 1,
+        email: "admin@citymot.io",
+        display_name: "Admin User",
+        roles: ["admin"],
+      },
+    });
+
+    const fetchMock = mockFetch((input, init) => {
+      expect(input.toString()).toContain("/auth/login");
+      expect(init?.method).toBe("POST");
+      return jsonResponse(session);
+    });
+
+    renderApp(["/login"]);
+
+    fireEvent.change(screen.getByLabelText(/email/i), {
+      target: { value: "admin@citymot.io" },
+    });
+    fireEvent.change(screen.getByLabelText(/password/i), {
+      target: { value: "super-secret-pass" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "System Management" }),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => {
+      expect(window.localStorage.getItem(SESSION_STORAGE_KEY)).toContain(
+        '"sections":["system"]',
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /log out/i }));
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: /sign in/i }),
+    ).toBeInTheDocument();
+    expect(window.localStorage.getItem(SESSION_STORAGE_KEY)).toBeNull();
   });
 });

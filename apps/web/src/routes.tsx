@@ -1,6 +1,13 @@
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 
-import { AppShell, SHELL_SECTIONS, type ShellSection } from "./layout/AppShell";
+import { useAuth } from "./auth/AuthProvider";
+import {
+  AppShell,
+  getDefaultShellPath,
+  getVisibleShellSections,
+  type ShellSection,
+} from "./layout/AppShell";
+import { LoginPage } from "./pages/LoginPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 
 function renderPlaceholderPage(section: ShellSection) {
@@ -15,11 +22,44 @@ function renderPlaceholderPage(section: ShellSection) {
   );
 }
 
+function ProtectedShell() {
+  const location = useLocation();
+  const { status, session } = useAuth();
+
+  if (status === "loading") {
+    return (
+      <main className="auth-page auth-page--loading">
+        <section className="auth-card auth-card--compact">
+          <p className="auth-card__eyebrow">Restoring session</p>
+          <h1 className="auth-card__title">Checking shell access</h1>
+          <p className="auth-card__copy">
+            Reconnecting to the role-aware workspace without changing the Phase 1
+            shell.
+          </p>
+        </section>
+      </main>
+    );
+  }
+
+  if (status === "unauthenticated" || session === null) {
+    return <Navigate replace state={{ from: location }} to="/login" />;
+  }
+
+  return <AppShell />;
+}
+
 export function AppRoutes() {
+  const { session } = useAuth();
+  const visibleSections =
+    session === null ? [] : getVisibleShellSections(session.sections);
+  const defaultPath = getDefaultShellPath(session?.sections ?? []);
+
   return (
     <Routes>
-      <Route element={<AppShell />}>
-        {SHELL_SECTIONS.map((section) =>
+      <Route path="/login" element={<LoginPage />} />
+
+      <Route element={<ProtectedShell />}>
+        {visibleSections.map((section) =>
           section.path === "/" ? (
             <Route
               key={section.path}
@@ -34,7 +74,7 @@ export function AppRoutes() {
             />
           ),
         )}
-        <Route path="*" element={<Navigate replace to="/" />} />
+        <Route path="*" element={<Navigate replace to={defaultPath} />} />
       </Route>
     </Routes>
   );

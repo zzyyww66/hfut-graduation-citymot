@@ -1,6 +1,10 @@
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 
+import { useAuth } from "../auth/AuthProvider";
+import type { AppSectionKey } from "../auth/types";
+
 export type ShellSection = {
+  key: AppSectionKey;
   path: string;
   label: string;
   navPhase: string;
@@ -11,6 +15,7 @@ export type ShellSection = {
 
 export const SHELL_SECTIONS: ShellSection[] = [
   {
+    key: "overview",
     path: "/",
     label: "Overview",
     navPhase: "Foundation",
@@ -24,6 +29,7 @@ export const SHELL_SECTIONS: ShellSection[] = [
     ],
   },
   {
+    key: "realtime",
     path: "/realtime",
     label: "Realtime Monitoring",
     navPhase: "Phase 6",
@@ -37,6 +43,7 @@ export const SHELL_SECTIONS: ShellSection[] = [
     ],
   },
   {
+    key: "history",
     path: "/history",
     label: "Historical Analysis",
     navPhase: "Phases 7-8",
@@ -50,6 +57,7 @@ export const SHELL_SECTIONS: ShellSection[] = [
     ],
   },
   {
+    key: "algorithm-lab",
     path: "/algorithm-lab",
     label: "Algorithm Lab",
     navPhase: "Phase 10",
@@ -63,6 +71,7 @@ export const SHELL_SECTIONS: ShellSection[] = [
     ],
   },
   {
+    key: "devices",
     path: "/devices",
     label: "Device & Rule Management",
     navPhase: "Phases 3 and 9",
@@ -76,6 +85,7 @@ export const SHELL_SECTIONS: ShellSection[] = [
     ],
   },
   {
+    key: "system",
     path: "/system",
     label: "System Management",
     navPhase: "Phase 2+",
@@ -90,14 +100,54 @@ export const SHELL_SECTIONS: ShellSection[] = [
   },
 ];
 
+export function getVisibleShellSections(sectionKeys: AppSectionKey[]): ShellSection[] {
+  const allowedKeys = new Set(sectionKeys);
+
+  return SHELL_SECTIONS.filter((section) => allowedKeys.has(section.key));
+}
+
+export function getDefaultShellPath(sectionKeys: AppSectionKey[]): string {
+  return getVisibleShellSections(sectionKeys)[0]?.path ?? "/login";
+}
+
 export function AppShell() {
   const location = useLocation();
+  const { logout, session } = useAuth();
+
+  if (session === null) {
+    return null;
+  }
+
+  const visibleSections = getVisibleShellSections(session.sections);
+
+  if (visibleSections.length === 0) {
+    return (
+      <div className="shell">
+        <main className="workspace">
+          <section className="page">
+            <div>
+              <p className="page__eyebrow">Access required</p>
+              <h1 className="page__title">No shell sections assigned</h1>
+            </div>
+            <p className="page__description">
+              This account authenticated successfully, but it does not currently
+              map to any frontend section.
+            </p>
+            <button className="session-button" onClick={logout} type="button">
+              Log out
+            </button>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
   const activeItem =
-    SHELL_SECTIONS.find((item) =>
+    visibleSections.find((item) =>
       item.path === "/"
         ? location.pathname === "/"
         : location.pathname.startsWith(item.path),
-    ) ?? SHELL_SECTIONS[0];
+    ) ?? visibleSections[0];
 
   return (
     <div className="shell">
@@ -107,13 +157,13 @@ export function AppShell() {
             <p className="brand-block__eyebrow">City operations console</p>
             <div className="brand">City MOT Platform</div>
             <p className="brand-block__copy">
-              Phase 1 installs the navigation frame future platform phases will
-              fill rather than redesign.
+              The Phase 1 shell stays intact while Phase 2 starts enforcing
+              backend-driven section access.
             </p>
           </div>
 
           <nav className="nav">
-            {SHELL_SECTIONS.map((item) => (
+            {visibleSections.map((item) => (
               <NavLink
                 key={item.path}
                 to={item.path}
@@ -127,6 +177,18 @@ export function AppShell() {
               </NavLink>
             ))}
           </nav>
+
+          <div className="sidebar__session">
+            <p className="sidebar__session-eyebrow">Signed in as</p>
+            <div className="sidebar__session-name">{session.user.display_name}</div>
+            <p className="sidebar__session-copy">{session.user.email}</p>
+            <p className="sidebar__session-copy">
+              Roles: {session.user.roles.join(", ")}
+            </p>
+            <button className="session-button" onClick={logout} type="button">
+              Log out
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -136,9 +198,20 @@ export function AppShell() {
             <p className="workspace__eyebrow">Current workspace</p>
             <h1 className="workspace__title">{activeItem.label}</h1>
           </div>
-          <div className="workspace__status">
-            <span className="status-dot" aria-hidden="true" />
-            Phase 1 placeholder shell
+
+          <div className="workspace__header-actions">
+            <div className="workspace__identity">
+              <span className="workspace__identity-name">
+                {session.user.display_name}
+              </span>
+              <span className="workspace__identity-meta">
+                {session.user.roles.join(" · ")}
+              </span>
+            </div>
+            <div className="workspace__status">
+              <span className="status-dot" aria-hidden="true" />
+              Role-aware shell
+            </div>
           </div>
         </header>
 
