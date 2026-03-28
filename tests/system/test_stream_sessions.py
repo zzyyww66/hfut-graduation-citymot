@@ -1,0 +1,147 @@
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import select
+
+from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
+from apps.api.db.session import SessionLocal, configure_session_local
+from apps.api.devices.session_service import start_stream_session, stop_stream_session
+from apps.api.settings import get_settings
+
+
+@pytest.fixture(autouse=True)
+def clear_settings_cache() -> None:
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def restore_session_local_bind() -> None:
+    original_bind = SessionLocal.kw.get("bind")
+    yield
+    SessionLocal.configure(bind=original_bind)
+
+
+@pytest.fixture
+def configured_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase3_sessions.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    command.upgrade(Config("alembic.ini"), "head")
+    configure_session_local(database_url)
+    return database_url
+
+
+def test_file_camera_session_starts_running(configured_db: str, tmp_path: Path) -> None:
+    video_file = tmp_path / "duke-01.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="lab-node", name="Lab Node", node_type="single_machine")
+        camera = Camera(
+            slug="lab-cam-01",
+            name="Lab Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+
+        assert stream_session.status == "running"
+        assert stream_session.health_state == "healthy"
+        assert stream_session.reconnect_attempts == 0
+        assert stream_session.reconnect_backoff_seconds == 5
+        assert stream_session.normalized_source["source_type"] == "file"
+        assert stream_session.normalized_source["resolved_uri"] == str(video_file)
+        assert stream_session.normalized_source["last_error"] is None
+
+
+def test_missing_simulated_edge_source_starts_degraded(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(tmp_path / "demo"))
+    get_settings.cache_clear()
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="duke-node", name="Duke Node", node_type="simulated_edge")
+        camera = Camera(
+            slug="duke-01",
+            name="Duke 01",
+            edge_node=edge_node,
+            source_type="simulated_edge",
+            source_uri="duke-01.mp4",
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+
+        assert stream_session.status == "degraded"
+        assert stream_session.health_state == "waiting_for_source"
+        assert stream_session.reconnect_attempts == 1
+        assert stream_session.reconnect_backoff_seconds == 5
+        assert "duke-01.mp4" in stream_session.last_error
+        assert stream_session.normalized_source["source_type"] == "simulated_edge"
+
+
+def test_rtsp_camera_session_normalizes_uri_and_timeout_metadata(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CITYMOT_RTSP_CONNECT_TIMEOUT_SECONDS", "17")
+    get_settings.cache_clear()
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="edge-rtsp", name="RTSP Node", node_type="remote_edge")
+        camera = Camera(
+            slug="rtsp-cam-01",
+            name="RTSP Camera 01",
+            edge_node=edge_node,
+            source_type="rtsp",
+            source_uri="  rtsp://camera.example/live/main  ",
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+
+        assert stream_session.status == "running"
+        assert stream_session.health_state == "healthy"
+        assert stream_session.reconnect_attempts == 0
+        assert stream_session.normalized_source["source_type"] == "rtsp"
+        assert stream_session.normalized_source["resolved_uri"] == "rtsp://camera.example/live/main"
+        assert stream_session.normalized_source["connect_timeout_seconds"] == 17
+
+
+def test_stop_stream_session_marks_latest_running_session_stopped(
+    configured_db: str, tmp_path: Path
+) -> None:
+    video_file = tmp_path / "duke-02.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="lab-node-stop", name="Lab Node Stop", node_type="single_machine")
+        camera = Camera(
+            slug="lab-cam-02",
+            name="Lab Camera 02",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        stopped = stop_stream_session(session, camera.id)
+
+        assert started.id == stopped.id
+        assert stopped.status == "stopped"
+        assert stopped.stopped_at is not None
+        persisted = session.scalar(select(StreamSession).where(StreamSession.id == stopped.id))
+        assert persisted is not None
+        assert persisted.status == "stopped"
+        assert session.scalar(select(Camera.status).where(Camera.id == camera.id)) == "stopped"
