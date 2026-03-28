@@ -17,8 +17,11 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://citymot:citymot@localhost:5432/citymot"
     redis_url: str = "redis://localhost:6379/0"
     recordings_root: Path = Field(default_factory=lambda: Path("runtime/recordings"))
+    simulated_edge_root: Path = Field(default_factory=lambda: Path("runtime/demo/duke"))
     ui_origin: str = "http://localhost:5173"
     timezone: str = "UTC"
+    rtsp_connect_timeout_seconds: int = 10
+    stream_reconnect_backoff_seconds: int = 5
     auth_secret_key: SecretStr | None = None
     auth_algorithm: str = "HS256"
     auth_access_token_ttl_minutes: int = 60
