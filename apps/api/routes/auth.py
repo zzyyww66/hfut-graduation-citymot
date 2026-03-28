@@ -5,9 +5,9 @@ from sqlalchemy.orm import Session
 from apps.api.auth.dependencies import AuthenticatedSession, get_current_auth_session, get_db
 from apps.api.auth.schemas import LoginRequest, SessionContext, SessionPayload, SessionUser
 from apps.api.auth.security import (
-    DUMMY_PASSWORD_HASH,
     AuthConfigurationError,
     create_access_token,
+    get_dummy_password_hash,
     verify_password,
 )
 from apps.api.auth.service import allowed_sections, collect_permissions, get_user_by_email
@@ -48,13 +48,13 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> SessionPayloa
     user = get_user_by_email(db, str(payload.email))
     password_matches = verify_password(
         payload.password,
-        user.password_hash if user is not None else DUMMY_PASSWORD_HASH,
+        user.password_hash if user is not None else get_dummy_password_hash(),
     )
     if user is None or not user.is_active or not password_matches:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
 
     try:
-        access_token, expires_in = create_access_token(user.email)
+        access_token, expires_in = create_access_token(str(user.id))
     except (AuthConfigurationError, jwt.PyJWTError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

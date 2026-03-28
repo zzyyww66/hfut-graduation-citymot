@@ -24,6 +24,17 @@ def get_user_by_email(db: Session, email: str) -> User | None:
     return db.scalar(statement)
 
 
+def get_user_by_id(db: Session, user_id: int) -> User | None:
+    """Fetch a user by immutable identifier with auth relationships eager loaded."""
+
+    statement = (
+        select(User)
+        .options(selectinload(User.roles).selectinload(Role.permissions))
+        .where(User.id == user_id)
+    )
+    return db.scalar(statement)
+
+
 def collect_permissions(user: User) -> list[str]:
     """Return the deduplicated permission slugs granted to the user."""
 

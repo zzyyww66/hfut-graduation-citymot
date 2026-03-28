@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from apps.api.auth import dependencies as auth_dependencies
+from apps.api.auth import security as auth_security
 from apps.api.auth.security import decode_access_token, hash_password
 from apps.api.db.models.auth import Permission, Role, User
 from apps.api.db.session import SessionLocal, configure_session_local
@@ -209,6 +210,27 @@ def test_missing_user_still_verifies_password_before_401(
     assert verification_calls[0][1].startswith("$argon2")
 
 
+def test_dummy_password_hash_is_generated_once_from_active_hasher(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakePasswordHash:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def hash(self, password: str) -> str:
+            self.calls.append(password)
+            return "$argon2id$fake"
+
+    fake_hasher = FakePasswordHash()
+    monkeypatch.setattr(auth_security, "password_hash", fake_hasher)
+    auth_security.get_dummy_password_hash.cache_clear()
+    try:
+        assert auth_security.get_dummy_password_hash() == "$argon2id$fake"
+        assert auth_security.get_dummy_password_hash() == "$argon2id$fake"
+    finally:
+        auth_security.get_dummy_password_hash.cache_clear()
+
+    assert fake_hasher.calls == [auth_security.DUMMY_PASSWORD_VALUE]
+
+
 def test_inactive_user_still_verifies_password_before_401(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -301,6 +323,55 @@ def test_auth_me_returns_session_payload_without_refreshing_token(
         "user": session_payload["user"],
         "permissions": session_payload["permissions"],
         "sections": session_payload["sections"],
+    }
+
+
+def test_existing_token_keeps_resolving_original_user_after_email_change_and_reuse(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seeded_users: dict[str, User] = {}
+
+    def seed(session: Session) -> None:
+        seeded_users["original"] = seed_user(
+            session,
+            email="operator@citymot.io",
+            password="operator-pass",
+            display_name="Original Operator",
+            permission_slugs=ADMIN_PERMISSION_SLUGS,
+            role_slug="original_operator",
+            role_name="Original Operator",
+        )
+
+    client = build_client(monkeypatch, tmp_path, seed=seed)
+    session_payload = login(client, "operator@citymot.io", "operator-pass")
+    access_token = str(session_payload["access_token"])
+
+    with SessionLocal() as session:
+        original = session.get(User, seeded_users["original"].id)
+        assert original is not None
+        original.email = "operator-renamed@citymot.io"
+        session.add(original)
+        session.commit()
+
+        seed_user(
+            session,
+            email="operator@citymot.io",
+            password="replacement-pass",
+            display_name="Replacement Operator",
+            permission_slugs=["overview:view"],
+            role_slug="replacement_operator",
+            role_name="Replacement Operator",
+        )
+
+    response = client.get("/api/v1/auth/me", headers=bearer_headers(access_token))
+
+    assert response.status_code == 200
+    assert decode_access_token(access_token)["sub"] == str(seeded_users["original"].id)
+    assert response.json()["user"] == {
+        "id": seeded_users["original"].id,
+        "email": "operator-renamed@citymot.io",
+        "display_name": "Original Operator",
+        "roles": ["original_operator"],
     }
 
 

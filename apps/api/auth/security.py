@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 
 import jwt
 from pwdlib import PasswordHash
@@ -7,9 +8,7 @@ from pwdlib.exceptions import UnknownHashError
 from apps.api.settings import get_settings
 
 password_hash = PasswordHash.recommended()
-DUMMY_PASSWORD_HASH = (
-    "$argon2id$v=19$m=65536,t=3,p=4$DEx95BVJcuUUaUb8gjR0TQ$am1dCs5PsvtJCT5Pydr+LWeoWgcMfJvlUebppbCK8Nk"
-)
+DUMMY_PASSWORD_VALUE = "citymot-auth-dummy-password"
 
 
 class AuthConfigurationError(RuntimeError):
@@ -40,6 +39,13 @@ def verify_password(password: str, password_hash_value: str) -> bool:
         return password_hash.verify(password, password_hash_value)
     except UnknownHashError:
         return False
+
+
+@lru_cache(maxsize=1)
+def get_dummy_password_hash() -> str:
+    """Return a cached dummy password hash aligned with the active hasher."""
+
+    return password_hash.hash(DUMMY_PASSWORD_VALUE)
 
 
 def create_access_token(subject: str) -> tuple[str, int]:

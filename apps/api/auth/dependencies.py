@@ -9,7 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from apps.api.auth.security import AuthConfigurationError, decode_access_token
-from apps.api.auth.service import collect_permissions, get_user_by_email
+from apps.api.auth.service import collect_permissions, get_user_by_id
 from apps.api.db.models.auth import User
 from apps.api.db.session import SessionLocal
 
@@ -45,6 +45,17 @@ def _expires_in_from_payload(payload: dict[str, object]) -> int:
     return max(int(exp) - _current_timestamp(), 0)
 
 
+def _user_id_from_payload(payload: dict[str, object]) -> int:
+    subject = payload.get("sub")
+    try:
+        user_id = int(str(subject))
+    except (TypeError, ValueError) as exc:
+        raise _unauthorized() from exc
+    if user_id <= 0:
+        raise _unauthorized()
+    return user_id
+
+
 def get_db() -> Generator[Session, None, None]:
     """Yield a database session for the lifetime of the request."""
 
@@ -71,7 +82,7 @@ def get_current_auth_session(
     except jwt.PyJWTError as exc:
         raise _unauthorized() from exc
 
-    user = get_user_by_email(db, str(payload["sub"]))
+    user = get_user_by_id(db, _user_id_from_payload(payload))
     if user is None or not user.is_active:
         raise _unauthorized()
 
