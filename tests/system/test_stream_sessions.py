@@ -4,10 +4,12 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy import select
 
 from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.db.session import SessionLocal, configure_session_local
+from apps.api.devices import session_service
 from apps.api.devices.session_service import start_stream_session, stop_stream_session
 from apps.api.settings import get_settings
 
@@ -33,6 +35,33 @@ def configured_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
     command.upgrade(Config("alembic.ini"), "head")
     configure_session_local(database_url)
     return database_url
+
+
+@pytest.mark.parametrize(
+    ("dialect_name", "dialect", "expects_for_update"),
+    [
+        ("postgresql", postgresql.dialect(), True),
+        ("sqlite", sqlite.dialect(), False),
+    ],
+)
+def test_camera_mutation_selector_uses_parent_row_lock_when_supported(
+    dialect_name: str, dialect: object, expects_for_update: bool
+) -> None:
+    class FakeBind:
+        class FakeDialect:
+            name = dialect_name
+
+        dialect = FakeDialect()
+
+    class FakeSession:
+        @staticmethod
+        def get_bind() -> FakeBind:
+            return FakeBind()
+
+    statement = session_service._select_camera_for_mutation(123, FakeSession())
+    compiled_sql = str(statement.compile(dialect=dialect))
+
+    assert ("FOR UPDATE" in compiled_sql) is expects_for_update
 
 
 def test_file_camera_session_starts_running(configured_db: str, tmp_path: Path) -> None:

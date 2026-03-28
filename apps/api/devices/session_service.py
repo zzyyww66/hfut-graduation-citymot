@@ -25,6 +25,13 @@ def _select_active_stream_sessions(camera_id: int, db: Session):
     return statement
 
 
+def _select_camera_for_mutation(camera_id: int, db: Session):
+    statement = select(Camera).where(Camera.id == camera_id)
+    if _supports_row_locking(db):
+        statement = statement.with_for_update()
+    return statement
+
+
 def _collapse_active_stream_sessions(
     db: Session,
     camera: Camera,
@@ -53,7 +60,7 @@ def _collapse_active_stream_sessions(
 
 
 def start_stream_session(db: Session, camera_id: int) -> StreamSession:
-    camera = db.scalar(select(Camera).where(Camera.id == camera_id))
+    camera = db.scalar(_select_camera_for_mutation(camera_id, db))
     if camera is None:
         raise ValueError(f"Camera {camera_id} does not exist")
 
@@ -87,13 +94,13 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
 
 
 def stop_stream_session(db: Session, camera_id: int) -> StreamSession:
+    camera = db.scalar(_select_camera_for_mutation(camera_id, db))
+    if camera is None:
+        raise ValueError(f"Camera {camera_id} does not exist")
+
     stream_session = db.scalars(_select_active_stream_sessions(camera_id, db)).first()
     if stream_session is None:
         raise ValueError(f"Camera {camera_id} has no active stream session")
-
-    camera = db.scalar(select(Camera).where(Camera.id == camera_id))
-    if camera is None:
-        raise ValueError(f"Camera {camera_id} does not exist")
 
     _collapse_active_stream_sessions(db, camera, keep_active=False)
     camera.status = "stopped"
