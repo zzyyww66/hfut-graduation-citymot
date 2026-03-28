@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -250,6 +250,14 @@ function createDevicesFetchMock({
   return { fetchMock, state };
 }
 
+function deferredResponse() {
+  let resolve!: (value: Response) => void;
+  const promise = new Promise<Response>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
 beforeEach(() => {
   window.localStorage.clear();
 });
@@ -260,6 +268,59 @@ afterEach(() => {
 });
 
 describe("DevicesPage", () => {
+  test("keeps mutation controls disabled until the initial snapshot resolves", async () => {
+    const session = createSession();
+    const edgeNodesResponse = deferredResponse();
+    const camerasResponse = deferredResponse();
+    const streamSessionsResponse = deferredResponse();
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(input.toString(), "http://localhost").pathname;
+
+      if (path === "/citymot-runtime.json") {
+        return Promise.resolve(jsonResponse(DEFAULT_RUNTIME_CONFIG));
+      }
+
+      if (path === "/api/v1/auth/me") {
+        return Promise.resolve(jsonResponse(session));
+      }
+
+      if (path === "/api/v1/devices/edge-nodes") {
+        return edgeNodesResponse.promise;
+      }
+
+      if (path === "/api/v1/devices/cameras") {
+        return camerasResponse.promise;
+      }
+
+      if (path === "/api/v1/devices/stream-sessions") {
+        return streamSessionsResponse.promise;
+      }
+
+      throw new Error(`Unhandled request: GET ${path}`);
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderAppAtDevices(session);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Edge node slug")).toBeDisabled();
+    expect(screen.getByLabelText("Camera slug")).toBeDisabled();
+
+    edgeNodesResponse.resolve(jsonResponse([]));
+    camerasResponse.resolve(jsonResponse([]));
+    streamSessionsResponse.resolve(jsonResponse([]));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Edge node slug")).toBeEnabled();
+      expect(screen.getByLabelText("Camera slug")).toBeEnabled();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
   test("loads edge nodes, cameras, and stream sessions with current operating state", async () => {
     createDevicesFetchMock({
       edgeNodes: [
@@ -340,6 +401,9 @@ describe("DevicesPage", () => {
     renderAppAtDevices(createSession());
 
     await screen.findByRole("heading", { level: 1, name: "Device Management" });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Edge node slug")).toBeEnabled();
+    });
 
     fireEvent.change(screen.getByLabelText("Edge node slug"), {
       target: { value: "dock-node" },
@@ -398,6 +462,10 @@ describe("DevicesPage", () => {
         screen.getByRole("button", { name: "Start session for Dock Camera 01" }),
       ).toBeInTheDocument();
     });
-    expect(screen.getByText("stopped")).toBeInTheDocument();
+    const dockCameraCard = screen.getByText("Dock Camera 01").closest("li");
+    expect(dockCameraCard).not.toBeNull();
+    expect(within(dockCameraCard!).queryByText("healthy")).not.toBeInTheDocument();
+    expect(within(dockCameraCard!).getAllByText("stopped")).not.toHaveLength(0);
+    expect(within(dockCameraCard!).getByText("0")).toBeInTheDocument();
   });
 });

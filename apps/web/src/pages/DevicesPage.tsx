@@ -74,6 +74,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
     source_type: "file",
     source_uri: "",
   });
+  const controlsDisabled = isLoading;
 
   async function loadSnapshot() {
     setPageError(null);
@@ -275,6 +276,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Edge node slug</span>
               <input
                 className="devices-input"
+                disabled={controlsDisabled || isEdgeNodeSubmitting}
                 value={edgeNodeDraft.slug}
                 onChange={(event) =>
                   setEdgeNodeDraft((current) => ({
@@ -288,6 +290,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Edge node name</span>
               <input
                 className="devices-input"
+                disabled={controlsDisabled || isEdgeNodeSubmitting}
                 value={edgeNodeDraft.name}
                 onChange={(event) =>
                   setEdgeNodeDraft((current) => ({
@@ -301,6 +304,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Node type</span>
               <select
                 className="devices-input"
+                disabled={controlsDisabled || isEdgeNodeSubmitting}
                 value={edgeNodeDraft.node_type}
                 onChange={(event) =>
                   setEdgeNodeDraft((current) => ({
@@ -320,6 +324,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Edge node description</span>
               <input
                 className="devices-input"
+                disabled={controlsDisabled || isEdgeNodeSubmitting}
                 value={edgeNodeDraft.description ?? ""}
                 onChange={(event) =>
                   setEdgeNodeDraft((current) => ({
@@ -333,6 +338,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               className="session-button"
               type="button"
               disabled={
+                controlsDisabled ||
                 isEdgeNodeSubmitting ||
                 edgeNodeDraft.slug.trim().length === 0 ||
                 edgeNodeDraft.name.trim().length === 0
@@ -375,6 +381,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Camera slug</span>
               <input
                 className="devices-input"
+                disabled={controlsDisabled || isCameraSubmitting}
                 value={cameraDraft.slug}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -388,6 +395,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Camera name</span>
               <input
                 className="devices-input"
+                disabled={controlsDisabled || isCameraSubmitting}
                 value={cameraDraft.name}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -401,6 +409,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Assigned edge node</span>
               <select
                 className="devices-input"
+                disabled={controlsDisabled || isCameraSubmitting}
                 value={cameraDraft.edge_node_id === null ? "" : String(cameraDraft.edge_node_id)}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -422,6 +431,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Source type</span>
               <select
                 className="devices-input"
+                disabled={controlsDisabled || isCameraSubmitting}
                 value={cameraDraft.source_type}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -441,6 +451,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Source URI</span>
               <input
                 className="devices-input"
+                disabled={controlsDisabled || isCameraSubmitting}
                 value={cameraDraft.source_uri}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -454,6 +465,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               className="session-button"
               type="button"
               disabled={
+                controlsDisabled ||
                 isCameraSubmitting ||
                 cameraDraft.slug.trim().length === 0 ||
                 cameraDraft.name.trim().length === 0 ||
@@ -470,8 +482,11 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
           <ul className="devices-list">
             {cameras.map((camera) => {
               const currentSession = currentSessionByCameraId.get(camera.id);
-              const sessionStatus = currentSession?.status ?? camera.status;
-              const healthState = currentSession?.health_state ?? "idle";
+              const operationalSession =
+                currentSession?.stopped_at === null ? currentSession : undefined;
+              const sessionStatus = operationalSession?.status ?? camera.status;
+              const healthState = operationalSession?.health_state ?? camera.status;
+              const reconnectAttempts = operationalSession?.reconnect_attempts ?? 0;
               const edgeNodeName =
                 camera.edge_node_id === null
                   ? "Unassigned"
@@ -510,7 +525,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                     </div>
                     <div>
                       <dt>Reconnects</dt>
-                      <dd>{currentSession?.reconnect_attempts ?? 0}</dd>
+                      <dd>{reconnectAttempts}</dd>
                     </div>
                   </dl>
                   {camera.last_error ? (
@@ -520,7 +535,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                     <button
                       className="session-button"
                       type="button"
-                      disabled={isActionPending || isRunning}
+                      disabled={controlsDisabled || isActionPending || isRunning}
                       onClick={() => {
                         void handleStartSession(camera);
                       }}
@@ -532,7 +547,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                     <button
                       className="session-button session-button--secondary"
                       type="button"
-                      disabled={isActionPending || !isRunning}
+                      disabled={controlsDisabled || isActionPending || !isRunning}
                       onClick={() => {
                         void handleStopSession(camera);
                       }}
