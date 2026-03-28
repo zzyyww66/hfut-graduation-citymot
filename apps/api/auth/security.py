@@ -17,7 +17,10 @@ def _auth_secret_key() -> str:
     secret = settings.auth_secret_key
     if secret is None:
         raise AuthConfigurationError("CITYMOT_AUTH_SECRET_KEY is not configured")
-    return secret.get_secret_value()
+    secret_value = secret.get_secret_value()
+    if not secret_value.strip():
+        raise AuthConfigurationError("CITYMOT_AUTH_SECRET_KEY is blank")
+    return secret_value
 
 
 def hash_password(password: str) -> str:
@@ -50,7 +53,12 @@ def decode_access_token(token: str) -> dict[str, object]:
     """Decode and validate a signed access token."""
 
     settings = get_settings()
-    payload = jwt.decode(token, _auth_secret_key(), algorithms=[settings.auth_algorithm])
-    if payload.get("type") != "access" or "sub" not in payload:
+    payload = jwt.decode(
+        token,
+        _auth_secret_key(),
+        algorithms=[settings.auth_algorithm],
+        options={"require": ["exp", "sub", "type"]},
+    )
+    if payload.get("type") != "access" or not payload.get("sub"):
         raise jwt.InvalidTokenError("Invalid access token payload")
     return payload

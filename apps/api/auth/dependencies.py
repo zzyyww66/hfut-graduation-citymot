@@ -11,7 +11,16 @@ from apps.api.auth.service import collect_permissions, get_user_by_email
 from apps.api.db.models.auth import User
 from apps.api.db.session import SessionLocal
 
-bearer = HTTPBearer(auto_error=True)
+bearer = HTTPBearer(auto_error=False)
+BEARER_CHALLENGE = "Bearer"
+
+
+def _unauthorized(detail: str = "Invalid credentials") -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": BEARER_CHALLENGE},
+    )
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -22,10 +31,13 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     db: Session = Depends(get_db),
 ) -> User:
     """Resolve the active user from a bearer token."""
+
+    if credentials is None:
+        raise _unauthorized("Not authenticated")
 
     try:
         payload = decode_access_token(credentials.credentials)
@@ -35,11 +47,11 @@ def get_current_user(
             detail="Authentication is not configured",
         ) from exc
     except jwt.PyJWTError as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials") from exc
+        raise _unauthorized() from exc
 
     user = get_user_by_email(db, str(payload["sub"]))
     if user is None or not user.is_active:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+        raise _unauthorized()
     return user
 
 

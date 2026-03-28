@@ -17,12 +17,17 @@ class SessionUser(BaseModel):
     roles: list[str]
 
 
-class SessionPayload(BaseModel):
-    """Session metadata and access control state for the current user."""
+class SessionContext(BaseModel):
+    """Identity and access control state for the current user."""
+
+    user: SessionUser
+    permissions: list[str]
+    sections: list[str]
+
+
+class SessionPayload(SessionContext):
+    """Session metadata returned when a client logs in."""
 
     access_token: str
     token_type: str
     expires_in: int
-    user: SessionUser
-    permissions: list[str]
-    sections: list[str]

@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_current_user, get_db
-from apps.api.auth.schemas import LoginRequest, SessionPayload, SessionUser
+from apps.api.auth.schemas import LoginRequest, SessionContext, SessionPayload, SessionUser
 from apps.api.auth.security import AuthConfigurationError, create_access_token, verify_password
 from apps.api.auth.service import allowed_sections, collect_permissions, get_user_by_email
 from apps.api.db.models.auth import User
@@ -11,8 +11,22 @@ from apps.api.db.models.auth import User
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-def _build_session_payload(user: User) -> SessionPayload:
+def _build_session_context(user: User) -> SessionContext:
     permissions = collect_permissions(user)
+    return SessionContext(
+        user=SessionUser(
+            id=user.id,
+            email=user.email,
+            display_name=user.display_name,
+            roles=sorted(role.slug for role in user.roles),
+        ),
+        permissions=permissions,
+        sections=allowed_sections(permissions),
+    )
+
+
+def _build_session_payload(user: User) -> SessionPayload:
+    session_context = _build_session_context(user)
     try:
         access_token, expires_in = create_access_token(user.email)
     except (AuthConfigurationError, jwt.PyJWTError) as exc:
@@ -25,14 +39,9 @@ def _build_session_payload(user: User) -> SessionPayload:
         access_token=access_token,
         token_type="bearer",
         expires_in=expires_in,
-        user=SessionUser(
-            id=user.id,
-            email=user.email,
-            display_name=user.display_name,
-            roles=sorted(role.slug for role in user.roles),
-        ),
-        permissions=permissions,
-        sections=allowed_sections(permissions),
+        user=session_context.user,
+        permissions=session_context.permissions,
+        sections=session_context.sections,
     )
 
 
@@ -45,6 +54,6 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> SessionPayloa
     return _build_session_payload(user)
 
 
-@router.get("/me", response_model=SessionPayload)
-def me(user: User = Depends(get_current_user)) -> SessionPayload:
-    return _build_session_payload(user)
+@router.get("/me", response_model=SessionContext)
+def me(user: User = Depends(get_current_user)) -> SessionContext:
+    return _build_session_context(user)
