@@ -43,7 +43,10 @@ class Camera(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     edge_node: Mapped[EdgeNode | None] = relationship(back_populates="cameras")
     groups: Mapped[list["CameraGroup"]] = relationship(secondary=camera_group_members, back_populates="cameras")
-    stream_sessions: Mapped[list["StreamSession"]] = relationship(back_populates="camera")
+    stream_sessions: Mapped[list["StreamSession"]] = relationship(
+        back_populates="camera",
+        cascade="all, delete-orphan",
+    )
 
 
 class CameraGroup(Base):
