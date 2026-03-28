@@ -10,6 +10,9 @@ depends_on = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    dialect_name = bind.dialect.name
+
     op.create_table(
         "users",
         sa.Column("id", sa.Integer(), primary_key=True),
@@ -19,7 +22,13 @@ def upgrade() -> None:
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
         sa.Column("last_login_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+            onupdate=sa.func.now(),
+        ),
     )
     op.create_table(
         "roles",
@@ -55,8 +64,52 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
     )
 
+    if dialect_name == "postgresql":
+        op.execute(
+            """
+            CREATE FUNCTION set_users_updated_at()
+            RETURNS TRIGGER AS $$
+            BEGIN
+                NEW.updated_at = NOW();
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql;
+            """
+        )
+        op.execute(
+            """
+            CREATE TRIGGER trg_users_updated_at
+            BEFORE UPDATE ON users
+            FOR EACH ROW
+            EXECUTE FUNCTION set_users_updated_at();
+            """
+        )
+    elif dialect_name == "sqlite":
+        op.execute(
+            """
+            CREATE TRIGGER trg_users_updated_at
+            AFTER UPDATE ON users
+            FOR EACH ROW
+            WHEN NEW.updated_at = OLD.updated_at
+            BEGIN
+                UPDATE users
+                SET updated_at = CURRENT_TIMESTAMP
+                WHERE id = NEW.id;
+            END;
+            """
+        )
+
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    dialect_name = bind.dialect.name
+
+    if dialect_name == "postgresql":
+        op.execute("DROP TRIGGER IF EXISTS trg_users_updated_at ON users")
+        op.execute("DROP FUNCTION IF EXISTS set_users_updated_at()")
+    elif dialect_name == "sqlite":
+        op.execute("DROP TRIGGER IF EXISTS trg_users_updated_at")
+
     op.drop_table("audit_logs")
     op.drop_table("role_permissions")
     op.drop_table("user_roles")

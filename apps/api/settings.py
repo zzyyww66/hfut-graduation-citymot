@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import EmailStr, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,11 +19,11 @@ class Settings(BaseSettings):
     recordings_root: Path = Field(default_factory=lambda: Path("runtime/recordings"))
     ui_origin: str = "http://localhost:5173"
     timezone: str = "UTC"
-    auth_secret_key: str = "change-me-phase2"
+    auth_secret_key: SecretStr | None = None
     auth_algorithm: str = "HS256"
     auth_access_token_ttl_minutes: int = 60
-    bootstrap_admin_email: str = "admin@citymot.local"
-    bootstrap_admin_password: str = "change-me-now"
+    bootstrap_admin_email: EmailStr | None = None
+    bootstrap_admin_password: SecretStr | None = None
     bootstrap_admin_name: str = "System Administrator"
 
 
