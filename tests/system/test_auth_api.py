@@ -14,6 +14,7 @@ from apps.api.auth.security import decode_access_token, hash_password
 from apps.api.db.models.auth import Permission, Role, User
 from apps.api.db.session import SessionLocal, configure_session_local
 from apps.api.main import create_app
+from apps.api.routes import auth as auth_routes
 from apps.api.settings import get_settings
 
 DEFAULT_AUTH_SECRET = "phase2-secret-key-with-32-bytes!!"
@@ -184,6 +185,86 @@ def test_bad_password_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert response.status_code == 401
 
 
+def test_missing_user_still_verifies_password_before_401(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = build_client(monkeypatch, tmp_path)
+    verification_calls: list[tuple[str, str]] = []
+
+    def fake_verify_password(password: str, password_hash_value: str) -> bool:
+        verification_calls.append((password, password_hash_value))
+        return False
+
+    monkeypatch.setattr(auth_routes, "verify_password", fake_verify_password)
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "missing@citymot.io", "password": "missing-pass"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid email or password"
+    assert len(verification_calls) == 1
+    assert verification_calls[0][0] == "missing-pass"
+    assert verification_calls[0][1].startswith("$argon2")
+
+
+def test_inactive_user_still_verifies_password_before_401(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seeded_users: dict[str, User] = {}
+
+    def seed(session: Session) -> None:
+        seed_admin_user(session)
+        seeded_users["inactive"] = seed_inactive_user(session)
+
+    client = build_client(monkeypatch, tmp_path, seed=seed)
+    verification_calls: list[tuple[str, str]] = []
+
+    def fake_verify_password(password: str, password_hash_value: str) -> bool:
+        verification_calls.append((password, password_hash_value))
+        return True
+
+    monkeypatch.setattr(auth_routes, "verify_password", fake_verify_password)
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "inactive@citymot.io", "password": "inactive-pass"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid email or password"
+    assert verification_calls == [("inactive-pass", seeded_users["inactive"].password_hash)]
+
+
+def test_malformed_stored_password_hash_is_rejected_as_invalid_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def seed(session: Session) -> None:
+        user = seed_user(
+            session,
+            email="broken-hash@citymot.io",
+            password="super-secret-pass",
+            display_name="Broken Hash User",
+            permission_slugs=ADMIN_PERMISSION_SLUGS,
+            role_slug="broken_hash_user",
+            role_name="Broken Hash User",
+        )
+        user.password_hash = "not-a-valid-password-hash"
+        session.add(user)
+        session.commit()
+
+    client = build_client(monkeypatch, tmp_path, seed=seed)
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "broken-hash@citymot.io", "password": "super-secret-pass"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid email or password"
+
+
 def test_system_shell_route_requires_system_permission(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -252,6 +333,27 @@ def test_access_token_without_exp_is_rejected(
     response = client.get("/api/v1/auth/me", headers=bearer_headers(token_without_exp))
 
     assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize(
+    ("payload", "case"),
+    [
+        ({"type": "access", "exp": 4102444800}, "missing sub"),
+        ({"sub": "", "type": "access", "exp": 4102444800}, "blank sub"),
+        ({"sub": "admin@citymot.io", "type": "refresh", "exp": 4102444800}, "wrong type"),
+        ({"sub": "admin@citymot.io", "exp": 4102444800}, "missing type"),
+    ],
+)
+def test_access_token_with_invalid_subject_or_type_claim_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, payload: dict[str, object], case: str
+) -> None:
+    client = build_client(monkeypatch, tmp_path)
+    token = encode_access_token(payload)
+
+    response = client.get("/api/v1/auth/me", headers=bearer_headers(token))
+
+    assert response.status_code == 401, case
     assert response.headers["WWW-Authenticate"] == "Bearer"
 
 

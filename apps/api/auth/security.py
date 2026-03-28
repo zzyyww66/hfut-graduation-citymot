@@ -2,10 +2,14 @@ from datetime import UTC, datetime, timedelta
 
 import jwt
 from pwdlib import PasswordHash
+from pwdlib.exceptions import UnknownHashError
 
 from apps.api.settings import get_settings
 
 password_hash = PasswordHash.recommended()
+DUMMY_PASSWORD_HASH = (
+    "$argon2id$v=19$m=65536,t=3,p=4$DEx95BVJcuUUaUb8gjR0TQ$am1dCs5PsvtJCT5Pydr+LWeoWgcMfJvlUebppbCK8Nk"
+)
 
 
 class AuthConfigurationError(RuntimeError):
@@ -32,7 +36,10 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, password_hash_value: str) -> bool:
     """Verify a plain-text password against a stored password hash."""
 
-    return password_hash.verify(password, password_hash_value)
+    try:
+        return password_hash.verify(password, password_hash_value)
+    except UnknownHashError:
+        return False
 
 
 def create_access_token(subject: str) -> tuple[str, int]:

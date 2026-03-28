@@ -4,7 +4,12 @@ from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import AuthenticatedSession, get_current_auth_session, get_db
 from apps.api.auth.schemas import LoginRequest, SessionContext, SessionPayload, SessionUser
-from apps.api.auth.security import AuthConfigurationError, create_access_token, verify_password
+from apps.api.auth.security import (
+    DUMMY_PASSWORD_HASH,
+    AuthConfigurationError,
+    create_access_token,
+    verify_password,
+)
 from apps.api.auth.service import allowed_sections, collect_permissions, get_user_by_email
 from apps.api.db.models.auth import User
 
@@ -41,7 +46,11 @@ def _build_session_payload(user: User, *, access_token: str, expires_in: int) ->
 @router.post("/login", response_model=SessionPayload)
 def login(payload: LoginRequest, db: Session = Depends(get_db)) -> SessionPayload:
     user = get_user_by_email(db, str(payload.email))
-    if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
+    password_matches = verify_password(
+        payload.password,
+        user.password_hash if user is not None else DUMMY_PASSWORD_HASH,
+    )
+    if user is None or not user.is_active or not password_matches:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
 
     try:
