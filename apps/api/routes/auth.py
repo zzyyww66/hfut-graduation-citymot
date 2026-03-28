@@ -2,7 +2,7 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from apps.api.auth.dependencies import get_current_user, get_db
+from apps.api.auth.dependencies import AuthenticatedSession, get_current_auth_session, get_db
 from apps.api.auth.schemas import LoginRequest, SessionContext, SessionPayload, SessionUser
 from apps.api.auth.security import AuthConfigurationError, create_access_token, verify_password
 from apps.api.auth.service import allowed_sections, collect_permissions, get_user_by_email
@@ -25,15 +25,8 @@ def _build_session_context(user: User) -> SessionContext:
     )
 
 
-def _build_session_payload(user: User) -> SessionPayload:
+def _build_session_payload(user: User, *, access_token: str, expires_in: int) -> SessionPayload:
     session_context = _build_session_context(user)
-    try:
-        access_token, expires_in = create_access_token(user.email)
-    except (AuthConfigurationError, jwt.PyJWTError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Authentication is not configured",
-        ) from exc
 
     return SessionPayload(
         access_token=access_token,
@@ -51,9 +44,21 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> SessionPayloa
     if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
 
-    return _build_session_payload(user)
+    try:
+        access_token, expires_in = create_access_token(user.email)
+    except (AuthConfigurationError, jwt.PyJWTError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication is not configured",
+        ) from exc
+
+    return _build_session_payload(user, access_token=access_token, expires_in=expires_in)
 
 
-@router.get("/me", response_model=SessionContext)
-def me(user: User = Depends(get_current_user)) -> SessionContext:
-    return _build_session_context(user)
+@router.get("/me", response_model=SessionPayload)
+def me(session: AuthenticatedSession = Depends(get_current_auth_session)) -> SessionPayload:
+    return _build_session_payload(
+        session.user,
+        access_token=session.access_token,
+        expires_in=session.expires_in,
+    )

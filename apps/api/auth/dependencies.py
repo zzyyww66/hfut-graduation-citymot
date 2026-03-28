@@ -1,4 +1,6 @@
 from collections.abc import Generator
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import jwt
@@ -15,12 +17,32 @@ bearer = HTTPBearer(auto_error=False)
 BEARER_CHALLENGE = "Bearer"
 
 
+@dataclass(frozen=True)
+class AuthenticatedSession:
+    """Authenticated request context derived from the presented bearer token."""
+
+    user: User
+    access_token: str
+    expires_in: int
+
+
 def _unauthorized(detail: str = "Invalid credentials") -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
         headers={"WWW-Authenticate": BEARER_CHALLENGE},
     )
+
+
+def _current_timestamp() -> int:
+    return int(datetime.now(UTC).timestamp())
+
+
+def _expires_in_from_payload(payload: dict[str, object]) -> int:
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)):
+        raise _unauthorized()
+    return max(int(exp) - _current_timestamp(), 0)
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -30,11 +52,11 @@ def get_db() -> Generator[Session, None, None]:
         yield session
 
 
-def get_current_user(
+def get_current_auth_session(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     db: Session = Depends(get_db),
-) -> User:
-    """Resolve the active user from a bearer token."""
+) -> AuthenticatedSession:
+    """Resolve the active authenticated session from a bearer token."""
 
     if credentials is None:
         raise _unauthorized("Not authenticated")
@@ -52,7 +74,18 @@ def get_current_user(
     user = get_user_by_email(db, str(payload["sub"]))
     if user is None or not user.is_active:
         raise _unauthorized()
-    return user
+
+    return AuthenticatedSession(
+        user=user,
+        access_token=credentials.credentials,
+        expires_in=_expires_in_from_payload(payload),
+    )
+
+
+def get_current_user(session: AuthenticatedSession = Depends(get_current_auth_session)) -> User:
+    """Resolve the active user from a bearer token."""
+
+    return session.user
 
 
 def require_permission(permission_slug: str):

@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from apps.api.auth.security import hash_password
+from apps.api.auth import dependencies as auth_dependencies
+from apps.api.auth.security import decode_access_token, hash_password
 from apps.api.db.models.auth import Permission, Role, User
 from apps.api.db.session import SessionLocal, configure_session_local
 from apps.api.main import create_app
@@ -195,16 +196,27 @@ def test_system_shell_route_requires_system_permission(
     assert response.json()["section"] == "system"
 
 
-def test_auth_me_returns_identity_without_refreshing_token(
+def test_auth_me_returns_session_payload_without_refreshing_token(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     client = build_client(monkeypatch, tmp_path)
     session_payload = login(client, "admin@citymot.io", "super-secret-pass")
+    access_token = str(session_payload["access_token"])
+    token_payload = decode_access_token(access_token)
+    monkeypatch.setattr(
+        auth_dependencies,
+        "_current_timestamp",
+        lambda: int(token_payload["exp"]) - 123,
+        raising=False,
+    )
 
-    response = client.get("/api/v1/auth/me", headers=bearer_headers(str(session_payload["access_token"])))
+    response = client.get("/api/v1/auth/me", headers=bearer_headers(access_token))
 
     assert response.status_code == 200
     assert response.json() == {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "expires_in": 123,
         "user": session_payload["user"],
         "permissions": session_payload["permissions"],
         "sections": session_payload["sections"],
