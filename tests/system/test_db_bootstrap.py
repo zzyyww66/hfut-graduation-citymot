@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy import inspect
 
 from apps.api.db.base import Base
@@ -94,7 +95,7 @@ def test_configure_session_local_rebinds_factory_from_current_settings(
         engine.dispose()
 
 
-def test_alembic_upgrade_uses_settings_database_url_and_allows_multiple_inserts(
+def test_alembic_upgrade_uses_settings_database_url_and_bootstraps_system_info(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     database_url = sqlite_url(tmp_path / "phase1.db")
@@ -108,16 +109,38 @@ def test_alembic_upgrade_uses_settings_database_url_and_allows_multiple_inserts(
         assert "system_info" in inspect(engine).get_table_names()
 
         with SessionLocal() as session:
-            first = SystemInfo(app_name="City MOT Platform", phase_label="phase-1-foundation")
-            second = SystemInfo(app_name="City MOT Platform Second", phase_label="phase-1-foundation")
+            row = SystemInfo(app_name="City MOT Platform", phase_label="phase-1-foundation")
 
-            session.add_all([first, second])
+            session.add(row)
             session.commit()
-            session.refresh(first)
-            session.refresh(second)
+            session.refresh(row)
 
-            assert first.id == 1
-            assert second.id == 2
+            assert row.id == 1
+    finally:
+        engine.dispose()
+
+
+def test_system_info_rejects_second_bootstrap_insert(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = sqlite_url(tmp_path / "phase1.db")
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    command.upgrade(build_alembic_config(), "head")
+
+    engine = configure_session_local()
+
+    try:
+        with SessionLocal() as session:
+            session.add(SystemInfo(app_name="City MOT Platform", phase_label="phase-1-foundation"))
+            session.commit()
+
+            session.add(SystemInfo(app_name="City MOT Platform Second", phase_label="phase-1-foundation"))
+
+            with pytest.raises(IntegrityError):
+                session.commit()
+
+            session.rollback()
     finally:
         engine.dispose()
 

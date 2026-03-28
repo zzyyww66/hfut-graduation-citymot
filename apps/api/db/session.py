@@ -16,6 +16,8 @@ SessionLocal = sessionmaker(bind=get_engine(), autoflush=False, autocommit=False
 
 
 def configure_session_local(database_url: str | None = None) -> Engine:
+    """Rebind the global session factory to an explicit database URL."""
+
     engine = build_engine(database_url or get_settings().database_url)
     SessionLocal.configure(bind=engine)
     return engine
