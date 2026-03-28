@@ -21,6 +21,8 @@ from apps.api.settings import Settings, get_settings
 
 AUTH_ENV_KEYS = (
     "CITYMOT_AUTH_SECRET_KEY",
+    "CITYMOT_AUTH_ALGORITHM",
+    "CITYMOT_AUTH_ACCESS_TOKEN_TTL_MINUTES",
     "CITYMOT_BOOTSTRAP_ADMIN_EMAIL",
     "CITYMOT_BOOTSTRAP_ADMIN_PASSWORD",
     "CITYMOT_BOOTSTRAP_ADMIN_NAME",
@@ -70,6 +72,8 @@ def test_phase_two_auth_dependency_matches_supported_python_metadata() -> None:
 
 
 def test_phase_two_auth_settings_default_to_safe_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CITYMOT_AUTH_ALGORITHM", "HS512")
+    monkeypatch.setenv("CITYMOT_AUTH_ACCESS_TOKEN_TTL_MINUTES", "5")
     clear_auth_env(monkeypatch)
 
     settings = Settings(_env_file=None)
