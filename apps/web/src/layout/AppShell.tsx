@@ -1,46 +1,103 @@
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 
-const NAV_ITEMS = [
+export type ShellSection = {
+  path: string;
+  label: string;
+  navPhase: string;
+  description: string;
+  phaseTag: string;
+  futurePhases: string[];
+};
+
+export const SHELL_SECTIONS: ShellSection[] = [
   {
-    to: "/",
+    path: "/",
     label: "Overview",
-    phase: "Foundation",
+    navPhase: "Foundation",
+    description:
+      "Phase 1 establishes the platform shell, API boundary, and navigation structure.",
+    phaseTag: "Phase 1",
+    futurePhases: [
+      "Shared command center orientation",
+      "System-wide health snapshot",
+      "Landing workflow for operators",
+    ],
   },
   {
-    to: "/realtime",
+    path: "/realtime",
     label: "Realtime Monitoring",
-    phase: "Phase 6",
+    navPhase: "Phase 6",
+    description:
+      "Reserved for live camera operations, alert context, and active event coordination.",
+    phaseTag: "Reserved for Phase 6",
+    futurePhases: [
+      "Live stream wall and focus view",
+      "Realtime incident panels",
+      "Operator escalation controls",
+    ],
   },
   {
-    to: "/history",
+    path: "/history",
     label: "Historical Analysis",
-    phase: "Phases 7-8",
+    navPhase: "Phases 7-8",
+    description:
+      "Reserved for timeline review, retrieval workflows, and offline evidence handling.",
+    phaseTag: "Reserved for Phases 7 and 8",
+    futurePhases: [
+      "Playback and scrubbing workspace",
+      "Track search and filtering",
+      "Export-oriented review tooling",
+    ],
   },
   {
-    to: "/algorithm-lab",
+    path: "/algorithm-lab",
     label: "Algorithm Lab",
-    phase: "Phase 10",
+    navPhase: "Phase 10",
+    description:
+      "Reserved for experiment-facing algorithm evaluation once the platform data loop exists.",
+    phaseTag: "Reserved for Phase 10",
+    futurePhases: [
+      "Model and tracker comparisons",
+      "Run summaries and diagnostics",
+      "Research-facing validation surfaces",
+    ],
   },
   {
-    to: "/devices",
+    path: "/devices",
     label: "Device & Rule Management",
-    phase: "Phases 3 and 9",
+    navPhase: "Phases 3 and 9",
+    description:
+      "Reserved for edge inventory, stream configuration, and rule lifecycle management.",
+    phaseTag: "Reserved for Phases 3 and 9",
+    futurePhases: [
+      "Device registry and status",
+      "Zone and rule configuration",
+      "Deployment-oriented configuration review",
+    ],
   },
   {
-    to: "/system",
+    path: "/system",
     label: "System Management",
-    phase: "Phase 2+",
+    navPhase: "Phase 2+",
+    description:
+      "Reserved for platform settings, operational controls, and later administration tasks.",
+    phaseTag: "Reserved for Phase 2 and later",
+    futurePhases: [
+      "Platform configuration surfaces",
+      "Background job and service status",
+      "Administrative controls and auditing",
+    ],
   },
-] as const;
+];
 
 export function AppShell() {
   const location = useLocation();
   const activeItem =
-    NAV_ITEMS.find((item) =>
-      item.to === "/"
+    SHELL_SECTIONS.find((item) =>
+      item.path === "/"
         ? location.pathname === "/"
-        : location.pathname.startsWith(item.to),
-    ) ?? NAV_ITEMS[0];
+        : location.pathname.startsWith(item.path),
+    ) ?? SHELL_SECTIONS[0];
 
   return (
     <div className="shell">
@@ -56,17 +113,17 @@ export function AppShell() {
           </div>
 
           <nav className="nav">
-            {NAV_ITEMS.map((item) => (
+            {SHELL_SECTIONS.map((item) => (
               <NavLink
-                key={item.to}
-                to={item.to}
-                end={item.to === "/"}
+                key={item.path}
+                to={item.path}
+                end={item.path === "/"}
                 className={({ isActive }) =>
                   isActive ? "nav-link nav-link--active" : "nav-link"
                 }
               >
                 <span className="nav-link__label">{item.label}</span>
-                <span className="nav-link__phase">{item.phase}</span>
+                <span className="nav-link__phase">{item.navPhase}</span>
               </NavLink>
             ))}
           </nav>
