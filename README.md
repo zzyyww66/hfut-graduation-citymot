@@ -76,6 +76,24 @@ pip install boxmot
 
 If you want to contribute to this package check how to contribute [here](https://github.com/mikel-brostrom/boxmot/blob/master/CONTRIBUTING.md)
 
+## System Apps
+
+Phase 1 adds a minimal center-platform shell beside the existing BoxMOT algorithm code.
+
+```bash
+cp .env.system.example .env
+./scripts/dev/start_system.sh
+uv run uvicorn apps.api.main:app --reload --host 0.0.0.0 --port 8000
+npm --prefix apps/web install
+npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173
+```
+
+Backend health check:
+
+```bash
+curl http://localhost:8000/api/v1/healthz
+```
+
 ## 💻 CLI
 
 BoxMOT provides a unified CLI with a simple syntax:

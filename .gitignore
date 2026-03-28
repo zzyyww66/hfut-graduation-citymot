@@ -79,3 +79,9 @@ sompt22/
 测试结果/
 .superpowers/
 .worktrees/
+apps/web/node_modules/
+apps/web/dist/
+.env
+.env.*
+!.env.system.example
+runtime/

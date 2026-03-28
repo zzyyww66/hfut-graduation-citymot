@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: citymot
+      POSTGRES_USER: citymot
+      POSTGRES_PASSWORD: citymot
+    ports:
+      - "5432:5432"
+    volumes:
+      - citymot-postgres:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+    volumes:
+      - citymot-redis:/data
+
+volumes:
+  citymot-postgres:
+  citymot-redis:
