@@ -8,7 +8,7 @@ from sqlalchemy import inspect
 
 from apps.api.db.base import Base
 from apps.api.db.models import SystemInfo
-from apps.api.db.session import SessionLocal, build_engine
+from apps.api.db.session import SessionLocal, build_engine, configure_session_local
 from apps.api.settings import get_settings
 
 
@@ -17,6 +17,13 @@ def clear_settings_cache() -> None:
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def restore_session_local_bind() -> None:
+    original_bind = SessionLocal.kw.get("bind")
+    yield
+    SessionLocal.configure(bind=original_bind)
 
 
 def sqlite_url(db_path: Path) -> str:
@@ -34,7 +41,8 @@ def test_system_info_table_is_registered() -> None:
     table = Base.metadata.tables["system_info"]
 
     assert list(table.primary_key.columns.keys()) == ["id"]
-    assert table.c.id.default is None
+    assert table.c.id.default is not None
+    assert table.c.id.default.arg == 1
     assert table.c.app_name.nullable is False
     assert table.c.app_name.unique is True
     assert table.c.app_name.type.length == 128
@@ -53,16 +61,35 @@ def test_build_engine_accepts_sqlite_for_local_smoke() -> None:
         engine.dispose()
 
 
-def test_sessionlocal_starts_unbound_for_late_configuration() -> None:
-    assert SessionLocal.kw.get("bind") is None
-
-    engine = build_engine("sqlite+pysqlite:///:memory:")
+def test_sessionlocal_starts_bound_to_settings_database_url() -> None:
+    bind = SessionLocal.kw.get("bind")
 
     try:
-        with SessionLocal(bind=engine) as session:
+        assert bind is not None
+        assert bind.url.render_as_string(hide_password=False) == get_settings().database_url
+        with SessionLocal() as session:
             bind = session.get_bind()
             assert bind is not None
-            assert bind.url.render_as_string(hide_password=False) == "sqlite+pysqlite:///:memory:"
+            assert bind.url.render_as_string(hide_password=False) == get_settings().database_url
+    finally:
+        if bind is not None:
+            bind.dispose()
+
+
+def test_configure_session_local_rebinds_factory_from_current_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = sqlite_url(tmp_path / "rebind.db")
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    engine = configure_session_local()
+
+    try:
+        assert SessionLocal.kw.get("bind") is engine
+        with SessionLocal() as session:
+            bind = session.get_bind()
+            assert bind is not None
+            assert bind.url.render_as_string(hide_password=False) == database_url
     finally:
         engine.dispose()
 
@@ -75,12 +102,12 @@ def test_alembic_upgrade_uses_settings_database_url_and_allows_multiple_inserts(
 
     command.upgrade(build_alembic_config(), "head")
 
-    engine = build_engine(database_url)
+    engine = configure_session_local()
 
     try:
         assert "system_info" in inspect(engine).get_table_names()
 
-        with SessionLocal(bind=engine) as session:
+        with SessionLocal() as session:
             first = SystemInfo(app_name="City MOT Platform", phase_label="phase-1-foundation")
             second = SystemInfo(app_name="City MOT Platform Second", phase_label="phase-1-foundation")
 
@@ -115,4 +142,4 @@ def test_alembic_logger_does_not_propagate_to_root() -> None:
     parser = configparser.ConfigParser()
     parser.read("alembic.ini")
 
-    assert parser.get("logger_alembic", "propagate") == "0"
+    assert parser.has_option("logger_alembic", "propagate") is False

@@ -12,11 +12,13 @@ def get_engine() -> Engine:
     return build_engine(get_settings().database_url)
 
 
-SessionLocal = sessionmaker(
-    autoflush=False,
-    autocommit=False,
-    future=True,
-)
+SessionLocal = sessionmaker(bind=get_engine(), autoflush=False, autocommit=False, future=True)
 
 
-__all__ = ["SessionLocal", "build_engine", "get_engine"]
+def configure_session_local(database_url: str | None = None) -> Engine:
+    engine = build_engine(database_url or get_settings().database_url)
+    SessionLocal.configure(bind=engine)
+    return engine
+
+
+__all__ = ["SessionLocal", "build_engine", "configure_session_local", "get_engine"]
