@@ -61,6 +61,32 @@ def test_file_camera_session_starts_running(configured_db: str, tmp_path: Path) 
         assert stream_session.normalized_source["last_error"] is None
 
 
+def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_path: Path) -> None:
+    video_file = tmp_path / "duke-01-retry.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="retry-node", name="Retry Node", node_type="single_machine")
+        camera = Camera(
+            slug="retry-cam-01",
+            name="Retry Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        first = start_stream_session(session, camera.id)
+        second = start_stream_session(session, camera.id)
+
+        assert first.id == second.id
+        sessions = session.scalars(select(StreamSession).where(StreamSession.camera_id == camera.id)).all()
+        assert len(sessions) == 1
+        assert sessions[0].stopped_at is None
+        assert sessions[0].status == "running"
+
+
 def test_missing_simulated_edge_source_starts_degraded(
     configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -87,6 +113,40 @@ def test_missing_simulated_edge_source_starts_degraded(
         assert stream_session.reconnect_backoff_seconds == 5
         assert "duke-01.mp4" in stream_session.last_error
         assert stream_session.normalized_source["source_type"] == "simulated_edge"
+
+
+@pytest.mark.parametrize("unsafe_source_uri", ["/tmp/duke-unsafe.mp4", "../outside/duke-unsafe.mp4"])
+def test_unsafe_simulated_edge_source_stays_within_configured_root(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unsafe_source_uri: str
+) -> None:
+    simulated_root = tmp_path / "demo"
+    simulated_root.mkdir()
+    monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(simulated_root))
+    get_settings.cache_clear()
+    case_slug = unsafe_source_uri.replace("/", "-").replace("..", "parent").strip("-")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(
+            slug=f"unsafe-node-{case_slug}",
+            name=f"Unsafe Node {case_slug}",
+            node_type="simulated_edge",
+        )
+        camera = Camera(
+            slug=f"unsafe-cam-{case_slug}",
+            name="Unsafe Camera",
+            edge_node=edge_node,
+            source_type="simulated_edge",
+            source_uri=unsafe_source_uri,
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+
+        assert stream_session.status == "degraded"
+        assert stream_session.health_state == "invalid_source_path"
+        assert str(stream_session.normalized_source["resolved_uri"]).startswith(str(simulated_root))
+        assert unsafe_source_uri in stream_session.last_error
 
 
 def test_rtsp_camera_session_normalizes_uri_and_timeout_metadata(

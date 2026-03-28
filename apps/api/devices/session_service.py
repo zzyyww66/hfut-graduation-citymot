@@ -14,6 +14,14 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
     if camera is None:
         raise ValueError(f"Camera {camera_id} does not exist")
 
+    existing_stream_session = db.scalars(
+        select(StreamSession)
+        .where(StreamSession.camera_id == camera_id, StreamSession.stopped_at.is_(None))
+        .order_by(StreamSession.started_at.desc(), StreamSession.id.desc())
+    ).first()
+    if existing_stream_session is not None:
+        return existing_stream_session
+
     normalized_source = normalize_camera_source(camera)
     status = "running" if normalized_source.health_state == "healthy" else "degraded"
     if status not in SESSION_STATUSES:
@@ -41,7 +49,7 @@ def stop_stream_session(db: Session, camera_id: int) -> StreamSession:
     stream_session = db.scalars(
         select(StreamSession)
         .where(StreamSession.camera_id == camera_id, StreamSession.stopped_at.is_(None))
-        .order_by(StreamSession.started_at.desc())
+        .order_by(StreamSession.started_at.desc(), StreamSession.id.desc())
     ).first()
     if stream_session is None:
         raise ValueError(f"Camera {camera_id} has no active stream session")

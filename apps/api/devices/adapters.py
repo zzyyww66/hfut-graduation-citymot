@@ -35,7 +35,28 @@ def normalize_camera_source(camera: Camera) -> NormalizedSource:
         )
 
     if camera.source_type == "simulated_edge":
-        path = settings.simulated_edge_root / camera.source_uri
+        root = settings.simulated_edge_root.expanduser().resolve(strict=False)
+        requested_path = Path(camera.source_uri.strip())
+        path = (root / requested_path).resolve(strict=False)
+
+        try:
+            path.relative_to(root)
+        except ValueError:
+            return NormalizedSource(
+                source_type="simulated_edge",
+                resolved_uri=str(root),
+                health_state="invalid_source_path",
+                last_error=f"Simulated edge source must stay within {root}: {camera.source_uri}",
+            )
+
+        if requested_path.is_absolute():
+            return NormalizedSource(
+                source_type="simulated_edge",
+                resolved_uri=str(root),
+                health_state="invalid_source_path",
+                last_error=f"Simulated edge source must stay within {root}: {camera.source_uri}",
+            )
+
         exists = path.exists()
         return NormalizedSource(
             source_type="simulated_edge",
