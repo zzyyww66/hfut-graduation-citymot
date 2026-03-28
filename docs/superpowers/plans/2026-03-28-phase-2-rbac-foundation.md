@@ -242,7 +242,7 @@ class Settings(BaseSettings):
     auth_secret_key: str = "change-me-phase2"
     auth_algorithm: str = "HS256"
     auth_access_token_ttl_minutes: int = 60
-    bootstrap_admin_email: str = "admin@citymot.local"
+    bootstrap_admin_email: str = "admin@citymot.io"
     bootstrap_admin_password: str = "change-me-now"
     bootstrap_admin_name: str = "System Administrator"
 ```
@@ -465,7 +465,7 @@ def seed_admin_user(session: Session) -> None:
     permissions = [Permission(slug=slug, description=slug) for slug in permission_slugs]
     role = Role(slug="system_admin", name="System Admin", description="Admin role", permissions=permissions)
     user = User(
-        email="admin@citymot.local",
+        email="admin@citymot.io",
         display_name="System Admin",
         password_hash=hash_password("super-secret-pass"),
         is_active=True,
@@ -495,10 +495,10 @@ def login(client: TestClient, email: str, password: str) -> dict[str, object]:
 def test_login_returns_token_and_allowed_sections(monkeypatch, tmp_path: Path) -> None:
     client = build_client(monkeypatch, tmp_path)
 
-    payload = login(client, "admin@citymot.local", "super-secret-pass")
+    payload = login(client, "admin@citymot.io", "super-secret-pass")
 
     assert payload["token_type"] == "bearer"
-    assert payload["user"]["email"] == "admin@citymot.local"
+    assert payload["user"]["email"] == "admin@citymot.io"
     assert payload["sections"] == [
         "overview",
         "realtime",
@@ -512,14 +512,14 @@ def test_login_returns_token_and_allowed_sections(monkeypatch, tmp_path: Path) -
 def test_bad_password_is_rejected(monkeypatch, tmp_path: Path) -> None:
     client = build_client(monkeypatch, tmp_path)
 
-    response = client.post("/api/v1/auth/login", json={"email": "admin@citymot.local", "password": "wrong"})
+    response = client.post("/api/v1/auth/login", json={"email": "admin@citymot.io", "password": "wrong"})
 
     assert response.status_code == 401
 
 
 def test_system_shell_route_requires_system_permission(monkeypatch, tmp_path: Path) -> None:
     client = build_client(monkeypatch, tmp_path)
-    token = login(client, "admin@citymot.local", "super-secret-pass")["access_token"]
+    token = login(client, "admin@citymot.io", "super-secret-pass")["access_token"]
 
     response = client.get("/api/v1/shell/system", headers={"Authorization": f"Bearer {token}"})
 
@@ -806,7 +806,7 @@ from apps.api.db.session import SessionLocal, configure_session_local
 def test_seed_rbac_creates_roles_permissions_and_admin(monkeypatch, tmp_path: Path) -> None:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'phase2_seed.db'}"
     monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
-    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_EMAIL", "admin@citymot.local")
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_EMAIL", "admin@citymot.io")
     monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_PASSWORD", "super-secret-pass")
     command.upgrade(Config("alembic.ini"), "head")
     configure_session_local(database_url)
@@ -815,7 +815,7 @@ def test_seed_rbac_creates_roles_permissions_and_admin(monkeypatch, tmp_path: Pa
 
     assert summary["roles"] == sorted(ROLE_PERMISSION_MAP)
     with SessionLocal() as session:
-        assert session.scalar(select(User).where(User.email == "admin@citymot.local")) is not None
+        assert session.scalar(select(User).where(User.email == "admin@citymot.io")) is not None
         assert session.scalar(select(Role).where(Role.slug == "system_admin")) is not None
         assert session.scalar(select(Permission).where(Permission.slug == "history:view")) is not None
 
@@ -823,7 +823,7 @@ def test_seed_rbac_creates_roles_permissions_and_admin(monkeypatch, tmp_path: Pa
 def test_seed_rbac_is_idempotent(monkeypatch, tmp_path: Path) -> None:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'phase2_seed.db'}"
     monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
-    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_EMAIL", "admin@citymot.local")
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_EMAIL", "admin@citymot.io")
     monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_PASSWORD", "super-secret-pass")
     command.upgrade(Config("alembic.ini"), "head")
     configure_session_local(database_url)
@@ -935,7 +935,7 @@ if __name__ == "__main__":
 CITYMOT_AUTH_SECRET_KEY=change-me-phase2
 CITYMOT_AUTH_ALGORITHM=HS256
 CITYMOT_AUTH_ACCESS_TOKEN_TTL_MINUTES=60
-CITYMOT_BOOTSTRAP_ADMIN_EMAIL=admin@citymot.local
+CITYMOT_BOOTSTRAP_ADMIN_EMAIL=admin@citymot.io
 CITYMOT_BOOTSTRAP_ADMIN_PASSWORD=change-me-now
 CITYMOT_BOOTSTRAP_ADMIN_NAME=System Administrator
 ```
@@ -1168,7 +1168,7 @@ import { useAuth } from "../auth/AuthProvider";
 export function LoginPage() {
   const { login } = useAuth();
   const navigate = useNavigate();
-  const [email, setEmail] = useState("admin@citymot.local");
+  const [email, setEmail] = useState("admin@citymot.io");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
 
