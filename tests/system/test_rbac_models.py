@@ -1,4 +1,5 @@
 from pathlib import Path
+import tomllib
 
 import pytest
 from alembic import command
@@ -34,6 +35,17 @@ def test_phase_two_security_tables_are_registered() -> None:
     assert AuditLog.__tablename__ == "audit_logs"
     assert user_roles.name == "user_roles"
     assert role_permissions.name == "role_permissions"
+
+
+def test_phase_two_auth_dependency_matches_supported_python_metadata() -> None:
+    pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    project = pyproject["project"]
+    classifiers = set(project["classifiers"])
+    system_extra = set(project["optional-dependencies"]["system"])
+
+    assert project["requires-python"] == ">=3.10,<3.13"
+    assert "Programming Language :: Python :: 3.9" not in classifiers
+    assert "pwdlib[argon2]>=0.3.0" in system_extra
 
 
 def test_phase_two_migration_creates_security_tables(monkeypatch, tmp_path: Path) -> None:
