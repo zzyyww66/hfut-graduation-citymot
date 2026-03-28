@@ -3,8 +3,10 @@ import { apiRequest } from "../lib/api";
 import type {
   Camera,
   CameraCreate,
+  CameraUpdate,
   EdgeNode,
   EdgeNodeCreate,
+  EdgeNodeUpdate,
   StreamSession,
 } from "./types";
 
@@ -27,6 +29,25 @@ export function createEdgeNode(
   });
 }
 
+export function updateEdgeNode(
+  edgeNodeId: number,
+  payload: EdgeNodeUpdate,
+  { accessToken }: DeviceRequestOptions,
+) {
+  return apiRequest<EdgeNode>(`/devices/edge-nodes/${edgeNodeId}`, {
+    method: "PATCH",
+    accessToken,
+    body: payload,
+  });
+}
+
+export function deleteEdgeNode(edgeNodeId: number, { accessToken }: DeviceRequestOptions) {
+  return apiRequest<null>(`/devices/edge-nodes/${edgeNodeId}`, {
+    method: "DELETE",
+    accessToken,
+  });
+}
+
 export function listCameras({ accessToken }: DeviceRequestOptions) {
   return apiRequest<Camera[]>("/devices/cameras", { accessToken });
 }
@@ -36,6 +57,25 @@ export function createCamera(payload: CameraCreate, { accessToken }: DeviceReque
     method: "POST",
     accessToken,
     body: payload,
+  });
+}
+
+export function updateCamera(
+  cameraId: number,
+  payload: CameraUpdate,
+  { accessToken }: DeviceRequestOptions,
+) {
+  return apiRequest<Camera>(`/devices/cameras/${cameraId}`, {
+    method: "PATCH",
+    accessToken,
+    body: payload,
+  });
+}
+
+export function deleteCamera(cameraId: number, { accessToken }: DeviceRequestOptions) {
+  return apiRequest<null>(`/devices/cameras/${cameraId}`, {
+    method: "DELETE",
+    accessToken,
   });
 }
 

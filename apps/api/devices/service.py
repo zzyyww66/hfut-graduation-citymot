@@ -1,9 +1,11 @@
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.devices.schemas import CameraCreate, CameraUpdate, EdgeNodeCreate, EdgeNodeUpdate
+
+CAMERA_SOURCE_FIELDS = frozenset({"edge_node_id", "source_type", "source_uri"})
 
 
 class DeviceNotFoundError(ValueError):
@@ -66,6 +68,15 @@ def _commit_or_raise_conflict(db: Session, detail: str) -> None:
     except IntegrityError as error:
         db.rollback()
         raise DeviceConflictError(detail) from error
+
+
+def _camera_has_active_stream_session(db: Session, camera_id: int) -> bool:
+    statement = (
+        select(StreamSession.id)
+        .where(StreamSession.camera_id == camera_id, StreamSession.stopped_at.is_(None))
+        .limit(1)
+    )
+    return db.scalar(statement) is not None
 
 
 def list_edge_nodes(db: Session) -> list[EdgeNode]:
@@ -132,6 +143,12 @@ def update_camera(db: Session, camera_id: int, payload: CameraUpdate) -> Camera:
         raise DeviceNotFoundError(f"Camera {camera_id} does not exist")
 
     updated_values = payload.model_dump(exclude_unset=True)
+    if CAMERA_SOURCE_FIELDS.intersection(updated_values) and _camera_has_active_stream_session(
+        db, camera.id
+    ):
+        raise DeviceConflictError(
+            f"Camera {camera_id} has an active stream session; stop it before changing source settings"
+        )
     if "edge_node_id" in updated_values:
         _ensure_edge_node_exists(db, updated_values["edge_node_id"])
     _raise_camera_conflict_if_needed(
