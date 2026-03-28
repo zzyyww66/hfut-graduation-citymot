@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,66 @@ def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_
         assert len(sessions) == 1
         assert sessions[0].stopped_at is None
         assert sessions[0].status == "running"
+
+
+def test_start_repairs_duplicate_active_sessions(configured_db: str, tmp_path: Path) -> None:
+    video_file = tmp_path / "duke-01-duplicate-start.mp4"
+    video_file.write_bytes(b"fake-video")
+    older_started_at = datetime.now(UTC) - timedelta(minutes=2)
+    newer_started_at = older_started_at + timedelta(minutes=1)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="repair-node", name="Repair Node", node_type="single_machine")
+        camera = Camera(
+            slug="repair-cam-01",
+            name="Repair Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+            status="running",
+        )
+        session.add_all([edge_node, camera])
+        session.flush()
+        older_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_backoff_seconds=5,
+            normalized_source={"source_type": "file", "resolved_uri": str(video_file)},
+            started_at=older_started_at,
+        )
+        newer_session = StreamSession(
+            camera_id=camera.id,
+            status="degraded",
+            health_state="waiting_for_source",
+            reconnect_attempts=1,
+            reconnect_backoff_seconds=5,
+            normalized_source={"source_type": "file", "resolved_uri": str(video_file)},
+            last_error="stale duplicate",
+            started_at=newer_started_at,
+        )
+        session.add_all([older_session, newer_session])
+        session.commit()
+
+        repaired = start_stream_session(session, camera.id)
+
+        active_sessions = session.scalars(
+            select(StreamSession)
+            .where(StreamSession.camera_id == camera.id, StreamSession.stopped_at.is_(None))
+            .order_by(StreamSession.id.asc())
+        ).all()
+        stopped_sessions = session.scalars(
+            select(StreamSession)
+            .where(StreamSession.camera_id == camera.id, StreamSession.stopped_at.is_not(None))
+            .order_by(StreamSession.id.asc())
+        ).all()
+
+        assert repaired.id == newer_session.id
+        assert repaired.id == active_sessions[0].id
+        assert len(active_sessions) == 1
+        assert active_sessions[0].id == newer_session.id
+        assert len(stopped_sessions) == 1
+        assert stopped_sessions[0].id == older_session.id
 
 
 def test_missing_simulated_edge_source_starts_degraded(
@@ -204,4 +265,61 @@ def test_stop_stream_session_marks_latest_running_session_stopped(
         persisted = session.scalar(select(StreamSession).where(StreamSession.id == stopped.id))
         assert persisted is not None
         assert persisted.status == "stopped"
+        assert session.scalar(select(Camera.status).where(Camera.id == camera.id)) == "stopped"
+
+
+def test_stop_stream_session_closes_all_duplicate_active_rows(configured_db: str, tmp_path: Path) -> None:
+    video_file = tmp_path / "duke-02-duplicate-stop.mp4"
+    video_file.write_bytes(b"fake-video")
+    older_started_at = datetime.now(UTC) - timedelta(minutes=2)
+    newer_started_at = older_started_at + timedelta(minutes=1)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="stop-repair-node", name="Stop Repair Node", node_type="single_machine")
+        camera = Camera(
+            slug="stop-repair-cam-01",
+            name="Stop Repair Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+            status="running",
+        )
+        session.add_all([edge_node, camera])
+        session.flush()
+        older_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_backoff_seconds=5,
+            normalized_source={"source_type": "file", "resolved_uri": str(video_file)},
+            started_at=older_started_at,
+        )
+        newer_session = StreamSession(
+            camera_id=camera.id,
+            status="degraded",
+            health_state="waiting_for_source",
+            reconnect_attempts=1,
+            reconnect_backoff_seconds=5,
+            normalized_source={"source_type": "file", "resolved_uri": str(video_file)},
+            last_error="stale duplicate",
+            started_at=newer_started_at,
+        )
+        session.add_all([older_session, newer_session])
+        session.commit()
+
+        stopped = stop_stream_session(session, camera.id)
+
+        active_sessions = session.scalars(
+            select(StreamSession).where(StreamSession.camera_id == camera.id, StreamSession.stopped_at.is_(None))
+        ).all()
+        all_sessions = session.scalars(
+            select(StreamSession).where(StreamSession.camera_id == camera.id).order_by(StreamSession.id.asc())
+        ).all()
+
+        assert stopped.id == newer_session.id
+        assert active_sessions == []
+        assert len(all_sessions) == 2
+        assert all(stream_session.status == "stopped" for stream_session in all_sessions)
+        assert all(stream_session.stopped_at is not None for stream_session in all_sessions)
+        assert {stream_session.id for stream_session in all_sessions} == {older_session.id, newer_session.id}
         assert session.scalar(select(Camera.status).where(Camera.id == camera.id)) == "stopped"
