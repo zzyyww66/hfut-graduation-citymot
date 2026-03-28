@@ -136,3 +136,116 @@ def test_devices_routes_require_devices_view_permission(
     response = client.get("/api/v1/devices/edge-nodes", headers=bearer_headers(access_token))
 
     assert response.status_code == 403
+
+
+def test_create_camera_rejects_missing_edge_node(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    video_file = tmp_path / "missing-node.mp4"
+    video_file.write_bytes(b"video")
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+
+    response = client.post(
+        "/api/v1/devices/cameras",
+        headers=bearer_headers(access_token),
+        json={
+            "slug": "cam-missing-node",
+            "name": "Camera Missing Node",
+            "edge_node_id": 999,
+            "source_type": "file",
+            "source_uri": str(video_file),
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Edge node 999 does not exist"
+
+
+def test_update_camera_rejects_missing_edge_node(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    video_file = tmp_path / "update-missing-node.mp4"
+    video_file.write_bytes(b"video")
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+    headers = bearer_headers(access_token)
+
+    created_camera = client.post(
+        "/api/v1/devices/cameras",
+        headers=headers,
+        json={
+            "slug": "cam-update-missing-node",
+            "name": "Camera Update Missing Node",
+            "source_type": "file",
+            "source_uri": str(video_file),
+        },
+    )
+    assert created_camera.status_code == 201
+
+    response = client.patch(
+        f"/api/v1/devices/cameras/{created_camera.json()['id']}",
+        headers=headers,
+        json={"edge_node_id": 999},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Edge node 999 does not exist"
+
+
+def test_create_edge_node_rejects_duplicate_slug_with_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+    headers = bearer_headers(access_token)
+
+    first_response = client.post(
+        "/api/v1/devices/edge-nodes",
+        headers=headers,
+        json={"slug": "duplicate-node", "name": "Duplicate Node", "node_type": "single_machine"},
+    )
+    assert first_response.status_code == 201
+
+    duplicate_response = client.post(
+        "/api/v1/devices/edge-nodes",
+        headers=headers,
+        json={"slug": "duplicate-node", "name": "Duplicate Node 2", "node_type": "single_machine"},
+    )
+
+    assert duplicate_response.status_code == 409
+
+
+def test_create_camera_rejects_duplicate_slug_with_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    video_file = tmp_path / "duplicate-camera.mp4"
+    video_file.write_bytes(b"video")
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+    headers = bearer_headers(access_token)
+
+    first_response = client.post(
+        "/api/v1/devices/cameras",
+        headers=headers,
+        json={
+            "slug": "duplicate-camera",
+            "name": "Duplicate Camera",
+            "source_type": "file",
+            "source_uri": str(video_file),
+        },
+    )
+    assert first_response.status_code == 201
+
+    duplicate_response = client.post(
+        "/api/v1/devices/cameras",
+        headers=headers,
+        json={
+            "slug": "duplicate-camera",
+            "name": "Duplicate Camera 2",
+            "source_type": "file",
+            "source_uri": str(video_file),
+        },
+    )
+
+    assert duplicate_response.status_code == 409

@@ -12,6 +12,8 @@ from apps.api.devices.schemas import (
     StreamSessionRead,
 )
 from apps.api.devices.service import (
+    DeviceConflictError,
+    DeviceNotFoundError,
     create_camera,
     create_edge_node,
     delete_camera,
@@ -31,6 +33,10 @@ def _not_found(error: ValueError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
 
 
+def _conflict(error: ValueError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+
+
 @router.get("/edge-nodes", response_model=list[EdgeNodeRead])
 def get_edge_nodes(
     db: Session = Depends(get_db),
@@ -45,7 +51,11 @@ def post_edge_node(
     db: Session = Depends(get_db),
     _: object = Depends(require_permission("devices:view")),
 ) -> EdgeNodeRead:
-    return EdgeNodeRead.model_validate(create_edge_node(db, payload))
+    try:
+        edge_node = create_edge_node(db, payload)
+    except DeviceConflictError as error:
+        raise _conflict(error) from error
+    return EdgeNodeRead.model_validate(edge_node)
 
 
 @router.patch("/edge-nodes/{edge_node_id}", response_model=EdgeNodeRead)
@@ -57,8 +67,10 @@ def patch_edge_node(
 ) -> EdgeNodeRead:
     try:
         edge_node = update_edge_node(db, edge_node_id, payload)
-    except ValueError as error:
+    except DeviceNotFoundError as error:
         raise _not_found(error) from error
+    except DeviceConflictError as error:
+        raise _conflict(error) from error
     return EdgeNodeRead.model_validate(edge_node)
 
 
@@ -70,7 +82,7 @@ def remove_edge_node(
 ) -> Response:
     try:
         delete_edge_node(db, edge_node_id)
-    except ValueError as error:
+    except DeviceNotFoundError as error:
         raise _not_found(error) from error
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -89,7 +101,13 @@ def post_camera(
     db: Session = Depends(get_db),
     _: object = Depends(require_permission("devices:view")),
 ) -> CameraRead:
-    return CameraRead.model_validate(create_camera(db, payload))
+    try:
+        camera = create_camera(db, payload)
+    except DeviceNotFoundError as error:
+        raise _not_found(error) from error
+    except DeviceConflictError as error:
+        raise _conflict(error) from error
+    return CameraRead.model_validate(camera)
 
 
 @router.patch("/cameras/{camera_id}", response_model=CameraRead)
@@ -101,8 +119,10 @@ def patch_camera(
 ) -> CameraRead:
     try:
         camera = update_camera(db, camera_id, payload)
-    except ValueError as error:
+    except DeviceNotFoundError as error:
         raise _not_found(error) from error
+    except DeviceConflictError as error:
+        raise _conflict(error) from error
     return CameraRead.model_validate(camera)
 
 
@@ -114,7 +134,7 @@ def remove_camera(
 ) -> Response:
     try:
         delete_camera(db, camera_id)
-    except ValueError as error:
+    except DeviceNotFoundError as error:
         raise _not_found(error) from error
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

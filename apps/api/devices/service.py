@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -5,14 +6,77 @@ from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.devices.schemas import CameraCreate, CameraUpdate, EdgeNodeCreate, EdgeNodeUpdate
 
 
+class DeviceNotFoundError(ValueError):
+    """Raised when a referenced device resource does not exist."""
+
+
+class DeviceConflictError(ValueError):
+    """Raised when a write would violate a unique device constraint."""
+
+
+def _get_edge_node(db: Session, edge_node_id: int) -> EdgeNode | None:
+    return db.scalar(select(EdgeNode).where(EdgeNode.id == edge_node_id))
+
+
+def _ensure_edge_node_exists(db: Session, edge_node_id: int | None) -> None:
+    if edge_node_id is None:
+        return
+    if _get_edge_node(db, edge_node_id) is None:
+        raise DeviceNotFoundError(f"Edge node {edge_node_id} does not exist")
+
+
+def _raise_edge_node_conflict_if_needed(
+    db: Session,
+    *,
+    slug: str | None = None,
+    name: str | None = None,
+    exclude_id: int | None = None,
+) -> None:
+    if slug is not None:
+        statement = select(EdgeNode).where(EdgeNode.slug == slug)
+        existing = db.scalar(statement)
+        if existing is not None and existing.id != exclude_id:
+            raise DeviceConflictError(f"Edge node slug '{slug}' already exists")
+
+    if name is not None:
+        statement = select(EdgeNode).where(EdgeNode.name == name)
+        existing = db.scalar(statement)
+        if existing is not None and existing.id != exclude_id:
+            raise DeviceConflictError(f"Edge node name '{name}' already exists")
+
+
+def _raise_camera_conflict_if_needed(
+    db: Session,
+    *,
+    slug: str | None = None,
+    exclude_id: int | None = None,
+) -> None:
+    if slug is None:
+        return
+
+    statement = select(Camera).where(Camera.slug == slug)
+    existing = db.scalar(statement)
+    if existing is not None and existing.id != exclude_id:
+        raise DeviceConflictError(f"Camera slug '{slug}' already exists")
+
+
+def _commit_or_raise_conflict(db: Session, detail: str) -> None:
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise DeviceConflictError(detail) from error
+
+
 def list_edge_nodes(db: Session) -> list[EdgeNode]:
     return list(db.scalars(select(EdgeNode).order_by(EdgeNode.name.asc(), EdgeNode.id.asc())))
 
 
 def create_edge_node(db: Session, payload: EdgeNodeCreate) -> EdgeNode:
+    _raise_edge_node_conflict_if_needed(db, slug=payload.slug, name=payload.name)
     edge_node = EdgeNode(**payload.model_dump())
     db.add(edge_node)
-    db.commit()
+    _commit_or_raise_conflict(db, "Edge node already exists")
     db.refresh(edge_node)
     return edge_node
 
@@ -20,13 +84,21 @@ def create_edge_node(db: Session, payload: EdgeNodeCreate) -> EdgeNode:
 def update_edge_node(db: Session, edge_node_id: int, payload: EdgeNodeUpdate) -> EdgeNode:
     edge_node = db.scalar(select(EdgeNode).where(EdgeNode.id == edge_node_id))
     if edge_node is None:
-        raise ValueError(f"Edge node {edge_node_id} does not exist")
+        raise DeviceNotFoundError(f"Edge node {edge_node_id} does not exist")
 
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    updated_values = payload.model_dump(exclude_unset=True)
+    _raise_edge_node_conflict_if_needed(
+        db,
+        slug=updated_values.get("slug"),
+        name=updated_values.get("name"),
+        exclude_id=edge_node.id,
+    )
+
+    for field, value in updated_values.items():
         setattr(edge_node, field, value)
 
     db.add(edge_node)
-    db.commit()
+    _commit_or_raise_conflict(db, f"Edge node {edge_node_id} conflicts with an existing edge node")
     db.refresh(edge_node)
     return edge_node
 
@@ -34,7 +106,7 @@ def update_edge_node(db: Session, edge_node_id: int, payload: EdgeNodeUpdate) ->
 def delete_edge_node(db: Session, edge_node_id: int) -> None:
     edge_node = db.scalar(select(EdgeNode).where(EdgeNode.id == edge_node_id))
     if edge_node is None:
-        raise ValueError(f"Edge node {edge_node_id} does not exist")
+        raise DeviceNotFoundError(f"Edge node {edge_node_id} does not exist")
 
     db.delete(edge_node)
     db.commit()
@@ -45,9 +117,11 @@ def list_cameras(db: Session) -> list[Camera]:
 
 
 def create_camera(db: Session, payload: CameraCreate) -> Camera:
+    _ensure_edge_node_exists(db, payload.edge_node_id)
+    _raise_camera_conflict_if_needed(db, slug=payload.slug)
     camera = Camera(**payload.model_dump())
     db.add(camera)
-    db.commit()
+    _commit_or_raise_conflict(db, "Camera already exists")
     db.refresh(camera)
     return camera
 
@@ -55,13 +129,22 @@ def create_camera(db: Session, payload: CameraCreate) -> Camera:
 def update_camera(db: Session, camera_id: int, payload: CameraUpdate) -> Camera:
     camera = db.scalar(select(Camera).where(Camera.id == camera_id))
     if camera is None:
-        raise ValueError(f"Camera {camera_id} does not exist")
+        raise DeviceNotFoundError(f"Camera {camera_id} does not exist")
 
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    updated_values = payload.model_dump(exclude_unset=True)
+    if "edge_node_id" in updated_values:
+        _ensure_edge_node_exists(db, updated_values["edge_node_id"])
+    _raise_camera_conflict_if_needed(
+        db,
+        slug=updated_values.get("slug"),
+        exclude_id=camera.id,
+    )
+
+    for field, value in updated_values.items():
         setattr(camera, field, value)
 
     db.add(camera)
-    db.commit()
+    _commit_or_raise_conflict(db, f"Camera {camera_id} conflicts with an existing camera")
     db.refresh(camera)
     return camera
 
@@ -69,7 +152,7 @@ def update_camera(db: Session, camera_id: int, payload: CameraUpdate) -> Camera:
 def delete_camera(db: Session, camera_id: int) -> None:
     camera = db.scalar(select(Camera).where(Camera.id == camera_id))
     if camera is None:
-        raise ValueError(f"Camera {camera_id} does not exist")
+        raise DeviceNotFoundError(f"Camera {camera_id} does not exist")
 
     db.delete(camera)
     db.commit()
