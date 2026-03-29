@@ -5,7 +5,8 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from pydantic import ValidationError
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.exc import IntegrityError
 
 from apps.api.db.base import Base
 from apps.api.db.models import RecordingSegment
@@ -22,6 +23,19 @@ def clear_settings_cache() -> None:
 
 def build_alembic_config() -> Config:
     return Config("alembic.ini")
+
+
+def build_sqlite_engine_with_foreign_keys(database_url: str):
+    engine = create_engine(database_url)
+
+    @event.listens_for(engine, "connect")
+    def set_sqlite_pragma(dbapi_connection, connection_record) -> None:
+        del connection_record
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    return engine
 
 
 def clear_phase_four_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -141,3 +155,200 @@ def test_recording_segment_read_rejects_unknown_integrity_flag() -> None:
 
     with pytest.raises(ValidationError):
         RecordingSegmentRead.model_validate(payload)
+
+
+def test_phase_four_migration_rejects_recording_segment_with_mismatched_camera_and_stream_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase4_recordings_pair_integrity.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    command.upgrade(build_alembic_config(), "head")
+
+    engine = build_sqlite_engine_with_foreign_keys(database_url)
+    try:
+        with engine.begin() as connection:
+            assert connection.scalar(text("PRAGMA foreign_keys")) == 1
+
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO cameras (id, slug, name, source_type, source_uri, status)
+                    VALUES
+                        (1, 'cam-01', 'Camera 01', 'file', 'runtime/demo/streams/cam-01.mp4', 'idle'),
+                        (2, 'cam-02', 'Camera 02', 'file', 'runtime/demo/streams/cam-02.mp4', 'idle')
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO stream_sessions (
+                        id,
+                        camera_id,
+                        status,
+                        health_state,
+                        reconnect_attempts,
+                        reconnect_backoff_seconds,
+                        normalized_source
+                    )
+                    VALUES (
+                        10,
+                        1,
+                        'running',
+                        'healthy',
+                        0,
+                        5,
+                        '{"source_type":"file"}'
+                    )
+                    """
+                )
+            )
+
+            with pytest.raises(IntegrityError):
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO recording_segments (
+                            id,
+                            camera_id,
+                            stream_session_id,
+                            segment_index,
+                            start_timestamp,
+                            end_timestamp,
+                            local_path,
+                            container,
+                            codec,
+                            fps,
+                            frame_count,
+                            duration_seconds,
+                            status,
+                            integrity_flag
+                        )
+                        VALUES (
+                            1,
+                            2,
+                            10,
+                            0,
+                            '2026-03-29 08:00:00+00:00',
+                            '2026-03-29 08:00:15+00:00',
+                            'runtime/recordings/cam-02/segment-0000',
+                            'jpeg_sequence',
+                            'jpeg',
+                            12.5,
+                            188,
+                            15.0,
+                            'finalized',
+                            'ok'
+                        )
+                        """
+                    )
+                )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("column_name", "invalid_value"),
+    [
+        ("status", "typo"),
+        ("integrity_flag", "broken"),
+    ],
+)
+def test_phase_four_migration_rejects_invalid_recording_segment_enum_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, column_name: str, invalid_value: str
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / f'phase4_recordings_invalid_{column_name}.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    command.upgrade(build_alembic_config(), "head")
+
+    engine = build_sqlite_engine_with_foreign_keys(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO cameras (id, slug, name, source_type, source_uri, status)
+                    VALUES (1, 'cam-01', 'Camera 01', 'file', 'runtime/demo/streams/cam-01.mp4', 'idle')
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO stream_sessions (
+                        id,
+                        camera_id,
+                        status,
+                        health_state,
+                        reconnect_attempts,
+                        reconnect_backoff_seconds,
+                        normalized_source
+                    )
+                    VALUES (
+                        10,
+                        1,
+                        'running',
+                        'healthy',
+                        0,
+                        5,
+                        '{"source_type":"file"}'
+                    )
+                    """
+                )
+            )
+
+            insert_values = recording_segment_payload()
+            insert_values["stream_session_id"] = 10
+            insert_values[column_name] = invalid_value
+            insert_values["start_timestamp"] = "2026-03-29 08:00:00+00:00"
+            insert_values["end_timestamp"] = "2026-03-29 08:00:15+00:00"
+            insert_values["retention_expires_at"] = "2026-04-05 08:00:15+00:00"
+
+            with pytest.raises(IntegrityError):
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO recording_segments (
+                            id,
+                            camera_id,
+                            stream_session_id,
+                            segment_index,
+                            start_timestamp,
+                            end_timestamp,
+                            local_path,
+                            container,
+                            codec,
+                            fps,
+                            frame_count,
+                            duration_seconds,
+                            status,
+                            integrity_flag,
+                            last_error,
+                            retention_expires_at
+                        )
+                        VALUES (
+                            :id,
+                            :camera_id,
+                            :stream_session_id,
+                            :segment_index,
+                            :start_timestamp,
+                            :end_timestamp,
+                            :local_path,
+                            :container,
+                            :codec,
+                            :fps,
+                            :frame_count,
+                            :duration_seconds,
+                            :status,
+                            :integrity_flag,
+                            :last_error,
+                            :retention_expires_at
+                        )
+                        """
+                    ),
+                    insert_values,
+                )
+    finally:
+        engine.dispose()

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, JSON, String, Table, Text, func
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, JSON, String, Table, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from apps.api.db.base import Base
@@ -65,6 +65,7 @@ class CameraGroup(Base):
 
 class StreamSession(Base):
     __tablename__ = "stream_sessions"
+    __table_args__ = (UniqueConstraint("camera_id", "id", name="uq_stream_sessions_camera_id_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False)
@@ -81,6 +82,7 @@ class StreamSession(Base):
     recording_segments: Mapped[list["RecordingSegment"]] = relationship(
         back_populates="stream_session",
         cascade="all, delete-orphan",
+        foreign_keys="RecordingSegment.stream_session_id",
     )
 
 
