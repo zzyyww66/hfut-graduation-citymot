@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from sqlalchemy.exc import IntegrityError
 
 from apps.api.recordings import DEFAULT_RECORDING_CODEC, DEFAULT_RECORDING_CONTAINER
 from apps.api.recordings.service import (
@@ -56,6 +57,16 @@ class SegmentRecorder:
     def latest_finalized_at(self) -> datetime | None:
         return self._latest_finalized_at
 
+    def _merge_error_messages(self, *parts: str | None) -> str | None:
+        messages: list[str] = []
+        for part in parts:
+            if part is None:
+                continue
+            normalized = part.strip()
+            if normalized and normalized not in messages:
+                messages.append(normalized)
+        return "; ".join(messages) if messages else None
+
     def append_frame(self, frame: np.ndarray, *, captured_at: datetime) -> None:
         if self.descriptor.source_type == "rtsp":
             return
@@ -87,6 +98,8 @@ class SegmentRecorder:
             return
 
         completed_at = finished_at or datetime.now(UTC)
+        metadata_error: Exception | None = None
+        final_error = last_error
         metadata = {
             "camera_id": self.descriptor.camera_id,
             "stream_session_id": self.descriptor.stream_session_id,
@@ -99,10 +112,15 @@ class SegmentRecorder:
             "status": status,
             "integrity_flag": integrity_flag,
         }
-        (self._segment_dir / "metadata.json").write_text(
-            json.dumps(metadata, indent=2),
-            encoding="utf-8",
-        )
+        try:
+            (self._segment_dir / "metadata.json").write_text(
+                json.dumps(metadata, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as error:
+            metadata_error = error
+            final_error = self._merge_error_messages(last_error, f"metadata write failed: {error}")
+
         finalize_recording_segment(
             self.descriptor.database_url,
             self._current_segment_id,
@@ -110,7 +128,7 @@ class SegmentRecorder:
             status=status,
             integrity_flag=integrity_flag,
             frame_count=self._frame_count,
-            last_error=last_error,
+            last_error=final_error,
         )
         self._current_segment_id = None
         self._segment_started_at = None
@@ -118,26 +136,43 @@ class SegmentRecorder:
         self._frame_count = 0
         self._latest_finalized_at = completed_at
         self._segment_index += 1
+        if metadata_error is not None:
+            raise metadata_error
 
-    def _open_segment(self, captured_at: datetime) -> None:
+    def _segment_dir_for_index(self, captured_at: datetime, segment_index: int) -> Path:
         hour_bucket = captured_at.strftime("%Y/%m/%d/%H")
-        self._segment_dir = (
+        return (
             self.descriptor.recordings_root
             / self.descriptor.camera_slug
             / hour_bucket
             / str(self.descriptor.stream_session_id)
-            / f"segment-{self._segment_index:06d}"
+            / f"segment-{segment_index:06d}"
         )
-        self._segment_dir.mkdir(parents=True, exist_ok=True)
-        self._segment_started_at = captured_at
-        self._current_segment_id = create_recording_segment(
-            self.descriptor.database_url,
-            camera_id=self.descriptor.camera_id,
-            stream_session_id=self.descriptor.stream_session_id,
-            segment_index=self._segment_index,
-            start_timestamp=captured_at,
-            local_path=str(self._segment_dir),
-            container=DEFAULT_RECORDING_CONTAINER,
-            codec=DEFAULT_RECORDING_CODEC,
-            retention_expires_at=captured_at + timedelta(days=self.descriptor.retention_days),
-        )
+
+    def _open_segment(self, captured_at: datetime) -> None:
+        candidate_index = self._segment_index
+
+        while True:
+            segment_dir = self._segment_dir_for_index(captured_at, candidate_index)
+            segment_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                segment_id = create_recording_segment(
+                    self.descriptor.database_url,
+                    camera_id=self.descriptor.camera_id,
+                    stream_session_id=self.descriptor.stream_session_id,
+                    segment_index=candidate_index,
+                    start_timestamp=captured_at,
+                    local_path=str(segment_dir),
+                    container=DEFAULT_RECORDING_CONTAINER,
+                    codec=DEFAULT_RECORDING_CODEC,
+                    retention_expires_at=captured_at + timedelta(days=self.descriptor.retention_days),
+                )
+            except IntegrityError:
+                candidate_index += 1
+                continue
+
+            self._segment_index = candidate_index
+            self._segment_dir = segment_dir
+            self._segment_started_at = captured_at
+            self._current_segment_id = segment_id
+            return

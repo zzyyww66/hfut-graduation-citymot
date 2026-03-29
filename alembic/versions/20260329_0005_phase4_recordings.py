@@ -67,6 +67,11 @@ def upgrade() -> None:
             name="fk_recording_segments_camera_stream_session",
             ondelete="CASCADE",
         ),
+        sa.UniqueConstraint(
+            "stream_session_id",
+            "segment_index",
+            name="uq_recording_segments_stream_session_id_segment_index",
+        ),
     )
     op.create_index("ix_recording_segments_camera_id", "recording_segments", ["camera_id"])
     op.create_index("ix_recording_segments_stream_session_id", "recording_segments", ["stream_session_id"])

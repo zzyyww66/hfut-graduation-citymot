@@ -176,6 +176,19 @@ class _SessionWorker:
             )
             return self._merge_error_messages(last_error, f"recorder finalize failed: {error}")
 
+    def _finalize_open_segment_for_interruption(self, *, last_error: str | None) -> str | None:
+        if not self._recorder.is_open():
+            self._set_recording_snapshot(last_recorder_error=last_error)
+            return last_error
+
+        recorder_error = self._finalize_recorder(
+            status="partial" if self._recorder.has_frames() else "failed",
+            integrity_flag="truncated" if self._recorder.has_frames() else "missing_file",
+            last_error=last_error,
+        )
+        self._set_recording_snapshot(last_recorder_error=recorder_error)
+        return recorder_error
+
     def _persist_probe(self, probe: SourceProbe, *, status: str) -> None:
         if status == "degraded" and probe.last_error is not None:
             LOGGER.warning(
@@ -219,10 +232,17 @@ class _SessionWorker:
                 except StopIteration:
                     active_stream = None
                     self._reconnect_attempts += 1
-                    self._persist_probe(
-                        self.descriptor.adapter.exhausted_probe(self.descriptor.normalized_source),
-                        status="degraded",
+                    exhausted_probe = self.descriptor.adapter.exhausted_probe(self.descriptor.normalized_source)
+                    recorder_error = self._finalize_open_segment_for_interruption(
+                        last_error=exhausted_probe.last_error,
                     )
+                    self._persist_runtime_state(
+                        status="degraded",
+                        health_state=exhausted_probe.health_state,
+                        last_error=recorder_error,
+                        last_heartbeat_at=datetime.now(UTC),
+                    )
+                    self._mark_initial_state_ready()
                     if self._stop_event.wait(timeout=self._retry_delay_seconds()):
                         break
                     continue
@@ -253,13 +273,13 @@ class _SessionWorker:
                         self.descriptor.camera_id,
                         self.descriptor.stream_session_id,
                     )
+                    recorder_error = self._finalize_open_segment_for_interruption(last_error=str(error))
                     self._persist_runtime_state(
                         status="degraded",
                         health_state="source_unavailable",
-                        last_error=str(error),
+                        last_error=recorder_error,
                         last_heartbeat_at=datetime.now(UTC),
                     )
-                    self._set_recording_snapshot(last_recorder_error=str(error))
                     self._mark_initial_state_ready()
                     if self._stop_event.wait(timeout=self._retry_delay_seconds()):
                         break

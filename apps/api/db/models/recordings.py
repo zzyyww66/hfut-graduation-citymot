@@ -1,6 +1,18 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, Float, ForeignKey, ForeignKeyConstraint, Integer, String, Text, func, inspect
+from sqlalchemy import (
+    DateTime,
+    Enum,
+    Float,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    inspect,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from apps.api.db.base import Base
@@ -31,6 +43,11 @@ class RecordingSegment(Base):
             ["stream_sessions.camera_id", "stream_sessions.id"],
             ondelete="CASCADE",
             name="fk_recording_segments_camera_stream_session",
+        ),
+        UniqueConstraint(
+            "stream_session_id",
+            "segment_index",
+            name="uq_recording_segments_stream_session_id_segment_index",
         ),
     )
 

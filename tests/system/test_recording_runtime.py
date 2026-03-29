@@ -15,6 +15,7 @@ from apps.api.db.session import SessionLocal, configure_session_local
 from apps.api.devices import adapters as device_adapters
 from apps.api.devices.runtime import get_ingestion_runtime_manager, reset_ingestion_runtime_manager
 from apps.api.devices.session_service import start_stream_session, stop_stream_session
+from apps.api.recordings.recorder import RecorderDescriptor, SegmentRecorder
 from apps.api.settings import get_settings
 
 
@@ -363,6 +364,148 @@ def test_repaired_active_session_resumes_at_next_segment_index_without_reusing_s
         assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected_health_state"),
+    [("stop_iteration", "stream_exhausted"), ("exception", "source_unavailable")],
+)
+def test_stream_discontinuity_finalizes_open_segment_and_resumes_in_new_segment(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+    expected_health_state: str,
+) -> None:
+    monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", str(tmp_path / "recordings"))
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    monkeypatch.setenv("CITYMOT_STREAM_RECONNECT_BACKOFF_SECONDS", "1")
+    get_settings.cache_clear()
+
+    attempts: dict[str, int] = {}
+
+    class DiscontinuousLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            attempts[self.source] = attempts.get(self.source, 0) + 1
+            if attempts[self.source] == 1:
+                yield np.zeros((8, 8, 3), dtype=np.uint8)
+                if mode == "exception":
+                    raise RuntimeError("synthetic discontinuity")
+                return
+            while True:
+                yield np.zeros((8, 8, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", DiscontinuousLoader)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(
+            slug=f"discontinuity-node-{mode}",
+            name=f"Discontinuity Node {mode}",
+            node_type="single_machine",
+        )
+        camera = Camera(
+            slug=f"discontinuity-cam-{mode}",
+            name=f"Discontinuity Camera {mode}",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(tmp_path / f"discontinuity-{mode}.mp4"),
+        )
+        Path(camera.source_uri).write_bytes(b"video")
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        degraded = wait_for_stream_session(
+            started.id,
+            lambda current: current.status == "degraded" and current.health_state == expected_health_state,
+            timeout_seconds=2.0,
+        )
+        first_segment = wait_for_recording_segments(
+            camera.id,
+            lambda rows: len(rows) >= 1 and rows[0].status == "partial" and rows[0].integrity_flag == "truncated",
+        )[0]
+        resumed_rows = wait_for_recording_segments(camera.id, lambda rows: len(rows) >= 2)
+        resumed_snapshot = wait_for_recording_snapshot(
+            camera.id,
+            lambda current: (
+                current is not None
+                and current.writer_active
+                and current.active_segment_id == resumed_rows[-1].id
+                and current.latest_finalized_at is not None
+            ),
+        )
+        stop_stream_session(session, camera.id)
+
+        segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera.id)
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
+
+        assert degraded.last_error is not None
+        assert attempts[camera.source_uri] >= 2
+        assert len(segments) >= 2
+        assert [segment.segment_index for segment in segments[:2]] == [0, 1]
+        assert first_segment.local_path != segments[1].local_path
+        assert resumed_snapshot.latest_finalized_at is not None
+        assert resumed_snapshot.active_segment_id == segments[1].id
+        assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
+
+
+def test_overlapping_recorders_allocate_unique_segment_indexes_for_same_stream_session(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", str(tmp_path / "recordings"))
+    get_settings.cache_clear()
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="collision-node", name="Collision Node", node_type="single_machine")
+        camera = Camera(
+            slug="collision-cam-01",
+            name="Collision Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(tmp_path / "collision-cam-01.mp4"),
+        )
+        Path(camera.source_uri).write_bytes(b"video")
+        stream_session = StreamSession(
+            status="running",
+            health_state="healthy",
+            reconnect_backoff_seconds=5,
+            normalized_source={"source_type": "file", "resolved_uri": camera.source_uri},
+        )
+        camera.stream_sessions.append(stream_session)
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        descriptor = RecorderDescriptor(
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session.id,
+            source_type=camera.source_type,
+            recordings_root=tmp_path / "recordings",
+            segment_duration_seconds=15,
+            retention_days=7,
+            database_url=configured_db,
+        )
+        recorder_a = SegmentRecorder(descriptor)
+        recorder_b = SegmentRecorder(descriptor)
+        captured_at = datetime.now(UTC)
+
+        recorder_a.append_frame(np.zeros((8, 8, 3), dtype=np.uint8), captured_at=captured_at)
+        recorder_b.append_frame(np.zeros((8, 8, 3), dtype=np.uint8), captured_at=captured_at)
+
+        segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.stream_session_id == stream_session.id)
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
+
+        assert [segment.segment_index for segment in segments] == [0, 1]
+        assert len({segment.local_path for segment in segments}) == 2
+
+
 def test_finalize_failure_still_allows_persisted_stop_and_runtime_cleanup(
     configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -405,9 +548,17 @@ def test_finalize_failure_still_allows_persisted_stop_and_runtime_cleanup(
             stopped.id,
             lambda current: current.status == "stopped" and current.stopped_at is not None,
         )
+        segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera.id)
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
 
         assert persisted.last_error is not None
         assert "metadata write failed" in persisted.last_error
+        assert segments
+        assert all(segment.status != "writing" for segment in segments)
+        assert segments[-1].status == "failed"
         assert not get_ingestion_runtime_manager().has_active_session(camera.id)
         assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
 
@@ -441,10 +592,11 @@ def test_rtsp_session_keeps_phase_four_noop_recording_contract(
         session.commit()
 
         stream_session = start_stream_session(session, camera.id)
+        started_status = stream_session.status
         stop_stream_session(session, camera.id)
 
         segments = session.scalars(
             select(RecordingSegment).where(RecordingSegment.camera_id == camera.id)
         ).all()
-        assert stream_session.status in {"running", "stopped", "degraded"}
+        assert started_status == "running"
         assert segments == []
