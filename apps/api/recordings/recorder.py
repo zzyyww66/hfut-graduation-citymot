@@ -14,6 +14,7 @@ from apps.api.recordings.service import (
     create_recording_segment,
     finalize_recording_segment,
     get_next_recording_segment_index,
+    mark_recording_segment_failed,
 )
 
 
@@ -66,6 +67,14 @@ class SegmentRecorder:
             if normalized and normalized not in messages:
                 messages.append(normalized)
         return "; ".join(messages) if messages else None
+
+    def _reset_current_segment_state(self, *, completed_at: datetime) -> None:
+        self._current_segment_id = None
+        self._segment_started_at = None
+        self._segment_dir = None
+        self._frame_count = 0
+        self._latest_finalized_at = completed_at
+        self._segment_index += 1
 
     def append_frame(self, frame: np.ndarray, *, captured_at: datetime) -> None:
         if self.descriptor.source_type == "rtsp":
@@ -121,21 +130,31 @@ class SegmentRecorder:
             metadata_error = error
             final_error = self._merge_error_messages(last_error, f"metadata write failed: {error}")
 
-        finalize_recording_segment(
-            self.descriptor.database_url,
-            self._current_segment_id,
-            end_timestamp=completed_at,
-            status=status,
-            integrity_flag=integrity_flag,
-            frame_count=self._frame_count,
-            last_error=final_error,
-        )
-        self._current_segment_id = None
-        self._segment_started_at = None
-        self._segment_dir = None
-        self._frame_count = 0
-        self._latest_finalized_at = completed_at
-        self._segment_index += 1
+        segment_id = self._current_segment_id
+        frame_count = self._frame_count
+        try:
+            finalize_recording_segment(
+                self.descriptor.database_url,
+                segment_id,
+                end_timestamp=completed_at,
+                status=status,
+                integrity_flag=integrity_flag,
+                frame_count=frame_count,
+                last_error=final_error,
+            )
+        except Exception as error:
+            compensation_error = self._merge_error_messages(final_error, str(error))
+            mark_recording_segment_failed(
+                self.descriptor.database_url,
+                segment_id,
+                end_timestamp=completed_at,
+                frame_count=frame_count,
+                last_error=compensation_error,
+            )
+            self._reset_current_segment_state(completed_at=completed_at)
+            raise
+
+        self._reset_current_segment_state(completed_at=completed_at)
         if metadata_error is not None:
             raise metadata_error
 

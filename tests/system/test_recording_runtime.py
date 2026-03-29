@@ -563,6 +563,69 @@ def test_finalize_failure_still_allows_persisted_stop_and_runtime_cleanup(
         assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
 
 
+def test_finalize_recording_segment_failure_marks_segment_terminal_after_stop_cleanup(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", str(tmp_path / "recordings"))
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+
+    class OneFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            yield np.zeros((8, 8, 3), dtype=np.uint8)
+
+    def raise_finalize_error(*_args, **_kwargs) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", OneFrameLoader)
+    monkeypatch.setattr("apps.api.recordings.recorder.finalize_recording_segment", raise_finalize_error)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(
+            slug="finalize-db-failure-node",
+            name="Finalize DB Failure Node",
+            node_type="single_machine",
+        )
+        camera = Camera(
+            slug="finalize-db-failure-cam-01",
+            name="Finalize DB Failure Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(tmp_path / "finalize-db-failure-cam-01.mp4"),
+        )
+        Path(camera.source_uri).write_bytes(b"video")
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        assert started.status == "running"
+
+        stopped = stop_stream_session(session, camera.id)
+        persisted = wait_for_stream_session(
+            stopped.id,
+            lambda current: current.status == "stopped" and current.stopped_at is not None,
+        )
+        segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera.id)
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
+
+        assert persisted.last_error is not None
+        assert "recorder finalize failed: boom" in persisted.last_error
+        assert segments
+        assert segments[-1].status == "failed"
+        assert segments[-1].integrity_flag == "corrupt"
+        assert segments[-1].last_error is not None
+        assert "boom" in segments[-1].last_error
+        assert segments[-1].status != "writing"
+        assert not get_ingestion_runtime_manager().has_active_session(camera.id)
+        assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
+
+
 def test_rtsp_session_keeps_phase_four_noop_recording_contract(
     configured_db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

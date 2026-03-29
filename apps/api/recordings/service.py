@@ -82,3 +82,38 @@ def finalize_recording_segment(database_url: str, segment_id: int, **kwargs) -> 
             session.commit()
     finally:
         engine.dispose()
+
+
+def mark_recording_segment_failed(
+    database_url: str,
+    segment_id: int,
+    *,
+    end_timestamp: datetime,
+    frame_count: int,
+    last_error: str | None,
+) -> None:
+    engine = build_engine(database_url)
+    try:
+        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+        with session_local() as session:
+            segment = session.get(RecordingSegment, segment_id)
+            if segment is None:
+                return
+
+            start_timestamp = _normalize_utc(segment.start_timestamp)
+            failed_at = _normalize_utc(end_timestamp)
+
+            segment.end_timestamp = failed_at
+            segment.status = "failed"
+            segment.integrity_flag = "corrupt"
+            segment.frame_count = frame_count
+            segment.duration_seconds = max(
+                (failed_at - start_timestamp).total_seconds(),
+                0.0,
+            )
+            segment.fps = segment.frame_count / max(segment.duration_seconds, 1e-6)
+            segment.last_error = last_error
+            session.add(segment)
+            session.commit()
+    finally:
+        engine.dispose()
