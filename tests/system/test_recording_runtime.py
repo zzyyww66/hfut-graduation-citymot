@@ -751,6 +751,85 @@ def test_metadata_write_failure_marks_segment_non_healthy_in_database(
         assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
 
 
+def test_midstream_finalize_rollover_failure_degrades_runtime_without_marking_source_unavailable(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", str(tmp_path / "recordings"))
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    monkeypatch.setenv("CITYMOT_STREAM_RECONNECT_BACKOFF_SECONDS", "5")
+    monkeypatch.setenv("CITYMOT_RECORDING_SEGMENT_DURATION_SECONDS", "1")
+    get_settings.cache_clear()
+
+    class RolloverLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            yield np.zeros((8, 8, 3), dtype=np.uint8)
+            time.sleep(1.05)
+            yield np.zeros((8, 8, 3), dtype=np.uint8)
+
+    def raise_finalize_error(*_args, **_kwargs) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", RolloverLoader)
+    monkeypatch.setattr("apps.api.recordings.recorder.finalize_recording_segment", raise_finalize_error)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(
+            slug="midstream-finalize-node",
+            name="Midstream Finalize Node",
+            node_type="single_machine",
+        )
+        camera = Camera(
+            slug="midstream-finalize-cam-01",
+            name="Midstream Finalize Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(tmp_path / "midstream-finalize-cam-01.mp4"),
+        )
+        Path(camera.source_uri).write_bytes(b"video")
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        degraded = wait_for_stream_session(
+            started.id,
+            lambda current: current.status == "degraded" and current.last_error is not None,
+            timeout_seconds=2.0,
+        )
+        snapshot = wait_for_recording_snapshot(
+            camera.id,
+            lambda current: (
+                current is not None
+                and not current.writer_active
+                and current.active_segment_id is None
+                and current.last_recorder_error is not None
+            ),
+            timeout_seconds=2.0,
+        )
+        stop_stream_session(session, camera.id)
+
+        session.expire_all()
+        segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera.id)
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
+
+        assert degraded.health_state == "degraded"
+        assert degraded.last_error is not None
+        assert "boom" in degraded.last_error
+        assert snapshot.last_recorder_error is not None
+        assert "boom" in snapshot.last_recorder_error
+        assert len(segments) == 1
+        assert segments[0].status == "failed"
+        assert segments[0].integrity_flag == "corrupt"
+        assert segments[0].last_error is not None
+        assert "boom" in segments[0].last_error
+        assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
+
+
 def test_finalize_recording_segment_failure_marks_segment_terminal_after_stop_cleanup(
     configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

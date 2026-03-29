@@ -227,8 +227,6 @@ class _SessionWorker:
 
                 try:
                     frame = next(active_stream)
-                    self._recorder.append_frame(frame, captured_at=datetime.now(UTC))
-                    self._set_recording_snapshot(last_recorder_error=None)
                 except StopIteration:
                     active_stream = None
                     self._reconnect_attempts += 1
@@ -277,6 +275,44 @@ class _SessionWorker:
                     self._persist_runtime_state(
                         status="degraded",
                         health_state="source_unavailable",
+                        last_error=recorder_error,
+                        last_heartbeat_at=datetime.now(UTC),
+                    )
+                    self._mark_initial_state_ready()
+                    if self._stop_event.wait(timeout=self._retry_delay_seconds()):
+                        break
+                    continue
+
+                try:
+                    self._recorder.append_frame(frame, captured_at=datetime.now(UTC))
+                    self._set_recording_snapshot(last_recorder_error=None)
+                except OSError as error:
+                    recorder_error = self._finalize_recorder(
+                        status="failed",
+                        integrity_flag="corrupt",
+                        last_error=str(error),
+                    )
+                    self._set_recording_snapshot(last_recorder_error=recorder_error)
+                    self._persist_runtime_state(
+                        status="degraded",
+                        health_state="degraded",
+                        last_error=recorder_error,
+                        last_heartbeat_at=datetime.now(UTC),
+                    )
+                    self._mark_initial_state_ready()
+                    if self._stop_event.wait(timeout=self._retry_delay_seconds()):
+                        break
+                    continue
+                except Exception as error:  # pragma: no cover - defensive path
+                    LOGGER.exception(
+                        "Camera %s stream session %s recorder failed while processing a frame",
+                        self.descriptor.camera_id,
+                        self.descriptor.stream_session_id,
+                    )
+                    recorder_error = self._finalize_open_segment_for_interruption(last_error=str(error))
+                    self._persist_runtime_state(
+                        status="degraded",
+                        health_state="degraded",
                         last_error=recorder_error,
                         last_heartbeat_at=datetime.now(UTC),
                     )
