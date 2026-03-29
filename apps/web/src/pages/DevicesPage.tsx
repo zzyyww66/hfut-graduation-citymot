@@ -157,10 +157,12 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   const [recordingQueryError, setRecordingQueryError] = useState<string | null>(null);
   const [recordingQueryLatestError, setRecordingQueryLatestError] = useState<string | null>(null);
   const [isRecordingQueryLoading, setIsRecordingQueryLoading] = useState(false);
+  const selectedRecordingCameraIdRef = useRef<number | null>(null);
   const autoLoadedRecordingKeyRef = useRef<string | null>(null);
   const recordingQueryRequestIdRef = useRef(0);
   const controlsDisabled = isLoading;
   const mutationControlsDisabled = controlsDisabled || !canManageDevices;
+  selectedRecordingCameraIdRef.current = selectedRecordingCameraId;
 
   function invalidateRecordingQueryRequests() {
     recordingQueryRequestIdRef.current += 1;
@@ -178,6 +180,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   function syncRecordingSelection(nextCameras: Camera[]) {
     if (nextCameras.length === 0) {
       autoLoadedRecordingKeyRef.current = null;
+      selectedRecordingCameraIdRef.current = null;
       setSelectedRecordingCameraId(null);
       setRecordingQueryStart("");
       setRecordingQueryEnd("");
@@ -185,13 +188,15 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
       return;
     }
 
-    const nextSelectedCameraId = resolveSelectedCameraId(selectedRecordingCameraId, nextCameras);
+    const currentSelectedCameraId = selectedRecordingCameraIdRef.current;
+    const nextSelectedCameraId = resolveSelectedCameraId(currentSelectedCameraId, nextCameras);
 
-    if (nextSelectedCameraId !== selectedRecordingCameraId) {
+    if (nextSelectedCameraId !== currentSelectedCameraId) {
       autoLoadedRecordingKeyRef.current = null;
       resetRecordingQueryState();
     }
 
+    selectedRecordingCameraIdRef.current = nextSelectedCameraId;
     setSelectedRecordingCameraId(nextSelectedCameraId);
   }
 

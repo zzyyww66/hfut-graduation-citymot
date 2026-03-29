@@ -1154,6 +1154,129 @@ describe("DevicesPage", () => {
     });
   });
 
+  test("keeps the user-selected recording camera selected across a polling refresh", async () => {
+    let nextIntervalId = 1;
+    const activeIntervalCallbacks = new Map<number, () => void>();
+    const setIntervalSpy = vi.spyOn(window, "setInterval").mockImplementation(
+      ((handler: TimerHandler) => {
+        if (typeof handler !== "function") {
+          throw new TypeError("Expected polling interval handler to be a function");
+        }
+
+        const intervalId = nextIntervalId++;
+        activeIntervalCallbacks.set(intervalId, () => {
+          handler();
+        });
+
+        return intervalId;
+      }) as typeof window.setInterval,
+    );
+    const clearIntervalSpy = vi.spyOn(window, "clearInterval").mockImplementation(
+      ((intervalId: number) => {
+        activeIntervalCallbacks.delete(intervalId);
+      }) as typeof window.clearInterval,
+    );
+
+    try {
+      const { state } = createDevicesFetchMock({
+        cameras: [
+          {
+            id: 7,
+            slug: "north-gate",
+            name: "North Gate",
+            edge_node_id: null,
+            source_type: "file",
+            source_uri: "/videos/north-gate.mp4",
+            status: "running",
+            last_error: null,
+            config: null,
+            created_at: "2026-03-29T08:05:00Z",
+          },
+          {
+            id: 8,
+            slug: "yard-overview",
+            name: "Yard Overview",
+            edge_node_id: null,
+            source_type: "file",
+            source_uri: "/videos/yard-overview.mp4",
+            status: "running",
+            last_error: null,
+            config: null,
+            created_at: "2026-03-29T08:06:00Z",
+          },
+        ],
+        recordingStatuses: [
+          {
+            camera_id: 7,
+            health_state: "recording",
+            writer_active: true,
+            active_segment_id: 201,
+            latest_segment_id: 201,
+            latest_segment_status: "finalized",
+            latest_integrity_flag: "ok",
+            latest_error: null,
+            last_finalized_at: "2026-03-29T08:15:10Z",
+            retention_days: 7,
+            next_expiry_at: "2026-04-05T08:15:00Z",
+          },
+          {
+            camera_id: 8,
+            health_state: "recording",
+            writer_active: true,
+            active_segment_id: 301,
+            latest_segment_id: 301,
+            latest_segment_status: "finalized",
+            latest_integrity_flag: "ok",
+            latest_error: null,
+            last_finalized_at: "2026-03-29T08:16:10Z",
+            retention_days: 7,
+            next_expiry_at: "2026-04-05T08:16:00Z",
+          },
+        ],
+      });
+
+      renderAppAtDevices(createSession());
+
+      const recordingPanel = await screen.findByRole("region", { name: "Recording health" });
+
+      await waitFor(() => {
+        expect(state.recordingSegmentRequests).toHaveLength(1);
+      });
+      expect(activeIntervalCallbacks.size).toBe(1);
+
+      fireEvent.click(within(recordingPanel).getByRole("button", { name: "Yard Overview" }));
+
+      await waitFor(() => {
+        expect(
+          within(recordingPanel).getByRole("button", { name: "Yard Overview" }),
+        ).toHaveAttribute("aria-pressed", "true");
+      });
+      await waitFor(() => {
+        expect(state.recordingSegmentRequests).toHaveLength(2);
+      });
+      expect(state.recordingSegmentRequests[1].cameraId).toBe(8);
+
+      await act(async () => {
+        const pollingRefresh = Array.from(activeIntervalCallbacks.values())[0];
+        pollingRefresh();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(
+          within(recordingPanel).getByRole("button", { name: "Yard Overview" }),
+        ).toHaveAttribute("aria-pressed", "true");
+      });
+      expect(
+        within(recordingPanel).getByRole("button", { name: "North Gate" }),
+      ).toHaveAttribute("aria-pressed", "false");
+      expect(state.recordingSegmentRequests).toHaveLength(2);
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
+  });
+
   test("uses live recording status updates for the selected camera details after a query", async () => {
     const { fetchMock, state } = createDevicesFetchMock({
       cameras: [
