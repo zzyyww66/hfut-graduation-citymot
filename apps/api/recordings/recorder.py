@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from apps.api.recordings import DEFAULT_RECORDING_CODEC, DEFAULT_RECORDING_CONTAINER
+from apps.api.recordings.service import create_recording_segment, finalize_recording_segment
+
+
+@dataclass(frozen=True)
+class RecorderDescriptor:
+    camera_id: int
+    camera_slug: str
+    stream_session_id: int
+    source_type: str
+    recordings_root: Path
+    segment_duration_seconds: int
+    retention_days: int
+    database_url: str
+
+
+class SegmentRecorder:
+    def __init__(self, descriptor: RecorderDescriptor) -> None:
+        self.descriptor = descriptor
+        self._current_segment_id: int | None = None
+        self._segment_index = 0
+        self._segment_started_at: datetime | None = None
+        self._segment_dir: Path | None = None
+        self._frame_count = 0
+        self._latest_finalized_at: datetime | None = None
+
+    def has_frames(self) -> bool:
+        return self._frame_count > 0
+
+    def is_open(self) -> bool:
+        return self._current_segment_id is not None
+
+    @property
+    def current_segment_id(self) -> int | None:
+        return self._current_segment_id
+
+    @property
+    def latest_finalized_at(self) -> datetime | None:
+        return self._latest_finalized_at
+
+    def append_frame(self, frame: object, *, captured_at: datetime) -> None:
+        if self.descriptor.source_type == "rtsp":
+            return
+        if self._current_segment_id is None or self._segment_started_at is None:
+            self._open_segment(captured_at)
+
+        assert self._segment_dir is not None
+        frame_path = self._segment_dir / f"frame-{self._frame_count:06d}.jpg"
+        image = self._coerce_frame(frame)
+        if not cv2.imwrite(str(frame_path), image):
+            raise OSError(f"Failed to persist frame to {frame_path}")
+
+        self._frame_count += 1
+        if (
+            captured_at - self._segment_started_at
+        ).total_seconds() >= self.descriptor.segment_duration_seconds:
+            self.finalize(status="finalized", integrity_flag="ok", finished_at=captured_at)
+
+    def finalize(
+        self,
+        *,
+        status: str,
+        integrity_flag: str,
+        finished_at: datetime | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        if self._current_segment_id is None or self._segment_started_at is None or self._segment_dir is None:
+            return
+
+        completed_at = finished_at or datetime.now(UTC)
+        metadata = {
+            "camera_id": self.descriptor.camera_id,
+            "stream_session_id": self.descriptor.stream_session_id,
+            "segment_index": self._segment_index,
+            "start_timestamp": self._segment_started_at.isoformat(),
+            "end_timestamp": completed_at.isoformat(),
+            "frame_count": self._frame_count,
+            "fps": self._frame_count
+            / max((completed_at - self._segment_started_at).total_seconds(), 1e-6),
+            "status": status,
+            "integrity_flag": integrity_flag,
+        }
+        (self._segment_dir / "metadata.json").write_text(
+            json.dumps(metadata, indent=2),
+            encoding="utf-8",
+        )
+        finalize_recording_segment(
+            self.descriptor.database_url,
+            self._current_segment_id,
+            end_timestamp=completed_at,
+            status=status,
+            integrity_flag=integrity_flag,
+            frame_count=self._frame_count,
+            last_error=last_error,
+        )
+        self._current_segment_id = None
+        self._segment_started_at = None
+        self._segment_dir = None
+        self._frame_count = 0
+        self._latest_finalized_at = completed_at
+        self._segment_index += 1
+
+    def _coerce_frame(self, frame: object) -> np.ndarray:
+        if isinstance(frame, np.ndarray):
+            return frame
+        return np.zeros((1, 1, 3), dtype=np.uint8)
+
+    def _open_segment(self, captured_at: datetime) -> None:
+        hour_bucket = captured_at.strftime("%Y/%m/%d/%H")
+        self._segment_dir = (
+            self.descriptor.recordings_root
+            / self.descriptor.camera_slug
+            / hour_bucket
+            / str(self.descriptor.stream_session_id)
+            / f"segment-{self._segment_index:06d}"
+        )
+        self._segment_dir.mkdir(parents=True, exist_ok=True)
+        self._segment_started_at = captured_at
+        self._current_segment_id = create_recording_segment(
+            self.descriptor.database_url,
+            camera_id=self.descriptor.camera_id,
+            stream_session_id=self.descriptor.stream_session_id,
+            segment_index=self._segment_index,
+            start_timestamp=captured_at,
+            local_path=str(self._segment_dir),
+            container=DEFAULT_RECORDING_CONTAINER,
+            codec=DEFAULT_RECORDING_CODEC,
+            retention_expires_at=captured_at + timedelta(days=self.descriptor.retention_days),
+        )

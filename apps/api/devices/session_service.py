@@ -80,11 +80,15 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
             runtime_manager.start_session(
                 RuntimeSessionDescriptor(
                     camera_id=camera.id,
+                    camera_slug=camera.slug,
                     stream_session_id=existing_stream_session.id,
                     normalized_source=normalized_source,
                     adapter=get_source_adapter(camera.source_type),
                     reconnect_backoff_seconds=existing_stream_session.reconnect_backoff_seconds,
                     health_poll_interval_seconds=get_settings().stream_health_poll_interval_seconds,
+                    recordings_root=str(get_settings().recordings_root),
+                    recording_segment_duration_seconds=get_settings().recording_segment_duration_seconds,
+                    recording_retention_days=get_settings().recording_retention_days,
                     database_url=_database_url_for_session(db),
                 )
             )
@@ -117,11 +121,15 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
     runtime_manager.start_session(
         RuntimeSessionDescriptor(
             camera_id=camera.id,
+            camera_slug=camera.slug,
             stream_session_id=stream_session.id,
             normalized_source=normalized_source,
             adapter=source_adapter,
             reconnect_backoff_seconds=stream_session.reconnect_backoff_seconds,
             health_poll_interval_seconds=get_settings().stream_health_poll_interval_seconds,
+            recordings_root=str(get_settings().recordings_root),
+            recording_segment_duration_seconds=get_settings().recording_segment_duration_seconds,
+            recording_retention_days=get_settings().recording_retention_days,
             database_url=_database_url_for_session(db),
         )
     )

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from threading import Event, Lock, Thread
 
 from sqlalchemy.orm import sessionmaker
@@ -10,18 +11,32 @@ from sqlalchemy.orm import sessionmaker
 from apps.api.db.models.devices import Camera, StreamSession
 from apps.api.db.session import build_engine
 from apps.api.devices.adapters import NormalizedSource, SourceAdapter, SourceProbe
+from apps.api.recordings.recorder import RecorderDescriptor, SegmentRecorder
 
 LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class RecordingRuntimeSnapshot:
+    camera_id: int
+    writer_active: bool
+    active_segment_id: int | None
+    last_recorder_error: str | None
+    latest_finalized_at: datetime | None
+
+
+@dataclass(frozen=True)
 class RuntimeSessionDescriptor:
     camera_id: int
+    camera_slug: str
     stream_session_id: int
     normalized_source: NormalizedSource
     adapter: SourceAdapter
     reconnect_backoff_seconds: int
     health_poll_interval_seconds: float
+    recordings_root: str
+    recording_segment_duration_seconds: int
+    recording_retention_days: int
     database_url: str
 
 
@@ -44,6 +59,25 @@ class _SessionWorker:
             autocommit=False,
             future=True,
         )
+        self._recording_snapshot = RecordingRuntimeSnapshot(
+            camera_id=descriptor.camera_id,
+            writer_active=False,
+            active_segment_id=None,
+            last_recorder_error=None,
+            latest_finalized_at=None,
+        )
+        self._recorder = SegmentRecorder(
+            RecorderDescriptor(
+                camera_id=descriptor.camera_id,
+                camera_slug=descriptor.camera_slug,
+                stream_session_id=descriptor.stream_session_id,
+                source_type=descriptor.normalized_source.source_type,
+                recordings_root=Path(descriptor.recordings_root),
+                segment_duration_seconds=descriptor.recording_segment_duration_seconds,
+                retention_days=descriptor.recording_retention_days,
+                database_url=descriptor.database_url,
+            )
+        )
 
     def start(self) -> None:
         self._thread.start()
@@ -60,6 +94,9 @@ class _SessionWorker:
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
+
+    def recording_snapshot(self) -> RecordingRuntimeSnapshot:
+        return self._recording_snapshot
 
     def _persist_runtime_state(
         self,
@@ -95,6 +132,15 @@ class _SessionWorker:
         if not self._initial_state_ready.is_set():
             self._initial_state_ready.set()
 
+    def _set_recording_snapshot(self, *, last_recorder_error: str | None) -> None:
+        self._recording_snapshot = RecordingRuntimeSnapshot(
+            camera_id=self.descriptor.camera_id,
+            writer_active=self._recorder.is_open(),
+            active_segment_id=self._recorder.current_segment_id,
+            last_recorder_error=last_recorder_error,
+            latest_finalized_at=self._recorder.latest_finalized_at,
+        )
+
     def _retry_delay_seconds(self) -> float:
         return float(self.descriptor.reconnect_backoff_seconds)
 
@@ -113,7 +159,8 @@ class _SessionWorker:
             last_error=probe.last_error,
             last_heartbeat_at=datetime.now(UTC),
         )
-        self._mark_initial_state_ready()
+        if not (status == "running" and probe.stream is not None):
+            self._mark_initial_state_ready()
 
     def _run(self) -> None:
         active_stream = None
@@ -131,12 +178,12 @@ class _SessionWorker:
 
                     active_stream = iter(probe.stream)
                     self._persist_probe(probe, status="running")
-                    if self._stop_event.wait(timeout=self.descriptor.health_poll_interval_seconds):
-                        break
                     continue
 
                 try:
-                    next(active_stream)
+                    frame = next(active_stream)
+                    self._recorder.append_frame(frame, captured_at=datetime.now(UTC))
+                    self._set_recording_snapshot(last_recorder_error=None)
                 except StopIteration:
                     active_stream = None
                     self._reconnect_attempts += 1
@@ -144,6 +191,25 @@ class _SessionWorker:
                         self.descriptor.adapter.exhausted_probe(self.descriptor.normalized_source),
                         status="degraded",
                     )
+                    if self._stop_event.wait(timeout=self._retry_delay_seconds()):
+                        break
+                    continue
+                except OSError as error:
+                    active_stream = None
+                    self._reconnect_attempts += 1
+                    self._recorder.finalize(
+                        status="failed",
+                        integrity_flag="corrupt",
+                        last_error=str(error),
+                    )
+                    self._set_recording_snapshot(last_recorder_error=str(error))
+                    self._persist_runtime_state(
+                        status="degraded",
+                        health_state="degraded",
+                        last_error=str(error),
+                        last_heartbeat_at=datetime.now(UTC),
+                    )
+                    self._mark_initial_state_ready()
                     if self._stop_event.wait(timeout=self._retry_delay_seconds()):
                         break
                     continue
@@ -161,6 +227,7 @@ class _SessionWorker:
                         last_error=str(error),
                         last_heartbeat_at=datetime.now(UTC),
                     )
+                    self._set_recording_snapshot(last_recorder_error=str(error))
                     self._mark_initial_state_ready()
                     if self._stop_event.wait(timeout=self._retry_delay_seconds()):
                         break
@@ -176,6 +243,12 @@ class _SessionWorker:
                 if self._stop_event.wait(timeout=self.descriptor.health_poll_interval_seconds):
                     break
         finally:
+            self._recorder.finalize(
+                status="partial" if self._recorder.has_frames() else "failed",
+                integrity_flag="truncated" if self._recorder.has_frames() else "missing_file",
+                last_error=self._last_error,
+            )
+            self._set_recording_snapshot(last_recorder_error=self._last_error)
             now = datetime.now(UTC)
             self._persist_runtime_state(
                 status="stopped",
@@ -220,6 +293,11 @@ class IngestionRuntimeManager:
                 return False
             return True
 
+    def get_recording_snapshot(self, camera_id: int) -> RecordingRuntimeSnapshot | None:
+        with self._lock:
+            worker = self._workers.get(camera_id)
+            return None if worker is None else worker.recording_snapshot()
+
     def stop_all(self) -> None:
         with self._lock:
             workers = list(self._workers.values())
@@ -252,6 +330,7 @@ def reset_ingestion_runtime_manager() -> IngestionRuntimeManager:
 
 __all__ = [
     "IngestionRuntimeManager",
+    "RecordingRuntimeSnapshot",
     "RuntimeSessionDescriptor",
     "get_ingestion_runtime_manager",
     "reset_ingestion_runtime_manager",
