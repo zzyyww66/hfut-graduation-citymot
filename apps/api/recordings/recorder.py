@@ -15,6 +15,8 @@ from apps.api.recordings.service import (
     finalize_recording_segment,
     get_next_recording_segment_index,
     mark_recording_segment_failed,
+    reconcile_recording_segment,
+    reconcile_stale_recording_segments,
 )
 
 
@@ -34,6 +36,12 @@ class SegmentRecorder:
     def __init__(self, descriptor: RecorderDescriptor) -> None:
         self.descriptor = descriptor
         self._current_segment_id: int | None = None
+        reconcile_stale_recording_segments(
+            descriptor.database_url,
+            camera_id=descriptor.camera_id,
+            stream_session_id=descriptor.stream_session_id,
+            last_error="recovered stale writing segment during recorder startup",
+        )
         self._segment_index = get_next_recording_segment_index(
             descriptor.database_url,
             camera_id=descriptor.camera_id,
@@ -133,15 +141,23 @@ class SegmentRecorder:
         segment_id = self._current_segment_id
         frame_count = self._frame_count
         try:
-            finalize_recording_segment(
-                self.descriptor.database_url,
-                segment_id,
-                end_timestamp=completed_at,
-                status=status,
-                integrity_flag=integrity_flag,
-                frame_count=frame_count,
-                last_error=final_error,
-            )
+            if metadata_error is None:
+                finalize_recording_segment(
+                    self.descriptor.database_url,
+                    segment_id,
+                    end_timestamp=completed_at,
+                    status=status,
+                    integrity_flag=integrity_flag,
+                    frame_count=frame_count,
+                    last_error=final_error,
+                )
+            else:
+                reconcile_recording_segment(
+                    self.descriptor.database_url,
+                    segment_id,
+                    end_timestamp=completed_at,
+                    last_error=final_error,
+                )
         except Exception as error:
             compensation_error = self._merge_error_messages(final_error, str(error))
             mark_recording_segment_failed(

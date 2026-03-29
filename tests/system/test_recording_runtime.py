@@ -364,6 +364,129 @@ def test_repaired_active_session_resumes_at_next_segment_index_without_reusing_s
         assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
 
 
+def test_repaired_active_session_reconciles_orphan_writing_segment_before_stop(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", str(tmp_path / "recordings"))
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield np.zeros((8, 8, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="repair-orphan-node", name="Repair Orphan Node", node_type="single_machine")
+        camera = Camera(
+            slug="repair-orphan-cam-01",
+            name="Repair Orphan Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(tmp_path / "repair-orphan-cam-01.mp4"),
+            status="running",
+        )
+        Path(camera.source_uri).write_bytes(b"video")
+        session.add_all([edge_node, camera])
+        session.flush()
+
+        stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_backoff_seconds=5,
+            normalized_source={"source_type": "file", "resolved_uri": camera.source_uri},
+            started_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(stream_session)
+        session.flush()
+
+        prior_segment_dir = tmp_path / "recordings" / camera.slug / "2026/03/29/08" / str(stream_session.id) / "segment-000000"
+        prior_segment_dir.mkdir(parents=True, exist_ok=True)
+        (prior_segment_dir / "metadata.json").write_text('{"sentinel":"prior-segment"}', encoding="utf-8")
+        stale_segment_dir = tmp_path / "recordings" / camera.slug / "2026/03/29/08" / str(stream_session.id) / "segment-000001"
+        stale_segment_dir.mkdir(parents=True, exist_ok=True)
+        (stale_segment_dir / "frame-000000.jpg").write_bytes(b"stale-frame")
+
+        session.add(
+            RecordingSegment(
+                camera_id=camera.id,
+                stream_session_id=stream_session.id,
+                segment_index=0,
+                start_timestamp=datetime.now(UTC) - timedelta(minutes=2),
+                end_timestamp=datetime.now(UTC) - timedelta(minutes=2) + timedelta(seconds=5),
+                local_path=str(prior_segment_dir),
+                container="jpeg_sequence",
+                codec="jpeg",
+                fps=1.0,
+                frame_count=5,
+                duration_seconds=5.0,
+                status="finalized",
+                integrity_flag="ok",
+                retention_expires_at=datetime.now(UTC) + timedelta(days=7),
+            )
+        )
+        stale_segment = RecordingSegment(
+            camera_id=camera.id,
+            stream_session_id=stream_session.id,
+            segment_index=1,
+            start_timestamp=datetime.now(UTC) - timedelta(minutes=1),
+            end_timestamp=datetime.now(UTC) - timedelta(minutes=1),
+            local_path=str(stale_segment_dir),
+            container="jpeg_sequence",
+            codec="jpeg",
+            fps=0.0,
+            frame_count=0,
+            duration_seconds=0.0,
+            status="writing",
+            integrity_flag="ok",
+            retention_expires_at=datetime.now(UTC) + timedelta(days=7),
+        )
+        session.add(stale_segment)
+        session.commit()
+        stale_segment_id = stale_segment.id
+
+        repaired = start_stream_session(session, camera.id)
+        resumed_rows = wait_for_recording_segments(
+            camera.id,
+            lambda rows: len(rows) >= 3 and any(row.segment_index == 2 for row in rows),
+        )
+        resumed_segment = next(row for row in resumed_rows if row.segment_index == 2)
+        wait_for_recording_snapshot(
+            camera.id,
+            lambda current: (
+                current is not None
+                and current.writer_active
+                and current.active_segment_id == resumed_segment.id
+            ),
+        )
+        stop_stream_session(session, camera.id)
+
+        session.expire_all()
+        segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera.id)
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
+        repaired_stale_segment = session.get(RecordingSegment, stale_segment_id)
+
+        assert repaired.id == stream_session.id
+        assert repaired_stale_segment is not None
+        assert repaired_stale_segment.status == "partial"
+        assert repaired_stale_segment.integrity_flag == "truncated"
+        assert repaired_stale_segment.frame_count == 1
+        assert repaired_stale_segment.last_error is not None
+        assert all(segment.status != "writing" for segment in segments)
+        assert [segment.segment_index for segment in segments[:3]] == [0, 1, 2]
+        assert segments[2].local_path != repaired_stale_segment.local_path
+        assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_health_state"),
     [("stop_iteration", "stream_exhausted"), ("exception", "source_unavailable")],
@@ -560,6 +683,71 @@ def test_finalize_failure_still_allows_persisted_stop_and_runtime_cleanup(
         assert all(segment.status != "writing" for segment in segments)
         assert segments[-1].status == "failed"
         assert not get_ingestion_runtime_manager().has_active_session(camera.id)
+        assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
+
+
+def test_metadata_write_failure_marks_segment_non_healthy_in_database(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", str(tmp_path / "recordings"))
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    monkeypatch.setenv("CITYMOT_RECORDING_SEGMENT_DURATION_SECONDS", "1")
+    get_settings.cache_clear()
+
+    class TwoFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            yield np.zeros((8, 8, 3), dtype=np.uint8)
+            time.sleep(1.05)
+            yield np.zeros((8, 8, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", TwoFrameLoader)
+    monkeypatch.setattr(
+        "apps.api.recordings.recorder.Path.write_text",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("metadata write failed")),
+    )
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(
+            slug="metadata-failure-node",
+            name="Metadata Failure Node",
+            node_type="single_machine",
+        )
+        camera = Camera(
+            slug="metadata-failure-cam-01",
+            name="Metadata Failure Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(tmp_path / "metadata-failure-cam-01.mp4"),
+        )
+        Path(camera.source_uri).write_bytes(b"video")
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        degraded = wait_for_stream_session(
+            started.id,
+            lambda current: current.status == "degraded" and current.last_error is not None,
+        )
+        stop_stream_session(session, camera.id)
+
+        session.expire_all()
+        segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera.id)
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
+
+        assert degraded.last_error is not None
+        assert "metadata write failed" in degraded.last_error
+        assert len(segments) == 1
+        assert segments[0].status != "finalized"
+        assert segments[0].integrity_flag != "ok"
+        assert segments[0].last_error is not None
+        assert "metadata write failed" in segments[0].last_error
+        assert not (Path(segments[0].local_path) / "metadata.json").exists()
         assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
 
 
