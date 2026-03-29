@@ -40,6 +40,9 @@ def test_env_template_declares_exact_system_defaults() -> None:
         "CITYMOT_DATABASE_URL=postgresql+psycopg://citymot:citymot@localhost:5432/citymot",
         "CITYMOT_REDIS_URL=redis://localhost:6379/0",
         "CITYMOT_RECORDINGS_ROOT=runtime/recordings",
+        "CITYMOT_RECORDING_SEGMENT_DURATION_SECONDS=15",
+        "CITYMOT_RECORDING_RETENTION_DAYS=7",
+        "CITYMOT_RECORDING_HEALTH_STALE_SECONDS=30",
         "CITYMOT_SIMULATED_EDGE_ROOT=runtime/demo/streams",
         "CITYMOT_UI_ORIGIN=http://localhost:5173",
         "CITYMOT_TIMEZONE=UTC",
@@ -89,6 +92,15 @@ def test_readme_freezes_phase_one_tracking_and_demo_conventions() -> None:
         "- Demo video roots stay runtime-configured; Phase 1 does not hard-code "
         "local video dataset paths into platform boot code."
     ) in readme
+
+
+def test_readme_documents_phase_four_recording_workflow() -> None:
+    readme = Path("README.md").read_text(encoding="utf-8")
+
+    assert "## Phase 4 Recording Workflow" in readme
+    assert "Recording health and recent segments now surface inside `/devices`." in readme
+    assert "Use the inline time-range query to inspect indexed segments and explicit gaps." in readme
+    assert "RTSP remains contract-only for persisted recording segments in Phase 4." in readme
 
 
 def test_spec_freezes_phase_one_tracking_baseline_to_dual_tuned() -> None:

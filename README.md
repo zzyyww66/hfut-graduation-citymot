@@ -122,6 +122,17 @@ Phase 3 activates `/devices` as the first operational workspace in the web shell
 4. Start and stop unified ingestion sessions directly from the web UI.
 5. Inspect live runtime source resolution, reconnect attempts, and heartbeat freshness for each camera session.
 
+## Phase 4 Recording Workflow
+
+Recording health and recent segments now surface inside `/devices`.
+Use the inline time-range query to inspect indexed segments and explicit gaps.
+
+1. Start a `file` or `simulated_edge` camera session from `/devices`.
+2. Wait for recording health to become `recording` and inspect the latest finalized or partial segment.
+3. Use the inline time-range query to inspect indexed segments and explicit gaps.
+4. Treat `failed` or `partial` segments as degraded recording coverage rather than continuous history.
+5. RTSP remains contract-only for persisted recording segments in Phase 4.
+
 ## Phase 1 Frozen Defaults
 
 - Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_dual_tuned.yaml`.
