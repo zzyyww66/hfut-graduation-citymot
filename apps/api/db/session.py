@@ -1,11 +1,21 @@
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from apps.api.settings import get_settings
 
 
+def _set_sqlite_foreign_keys(dbapi_connection, connection_record) -> None:
+    del connection_record
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
 def build_engine(database_url: str) -> Engine:
-    return create_engine(database_url, future=True)
+    engine = create_engine(database_url, future=True)
+    if engine.dialect.name == "sqlite":
+        event.listen(engine, "connect", _set_sqlite_foreign_keys)
+    return engine
 
 
 def get_engine() -> Engine:

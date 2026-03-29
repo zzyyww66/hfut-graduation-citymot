@@ -5,11 +5,12 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from pydantic import ValidationError
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from apps.api.db.base import Base
-from apps.api.db.models import RecordingSegment
+from apps.api.db.models import Camera, RecordingSegment, StreamSession
+from apps.api.db.session import SessionLocal, build_engine, configure_session_local
 from apps.api.recordings.schemas import RecordingSegmentRead
 from apps.api.settings import Settings, get_settings
 
@@ -21,21 +22,15 @@ def clear_settings_cache() -> None:
     get_settings.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def restore_session_local_bind() -> None:
+    original_bind = SessionLocal.kw.get("bind")
+    yield
+    SessionLocal.configure(bind=original_bind)
+
+
 def build_alembic_config() -> Config:
     return Config("alembic.ini")
-
-
-def build_sqlite_engine_with_foreign_keys(database_url: str):
-    engine = create_engine(database_url)
-
-    @event.listens_for(engine, "connect")
-    def set_sqlite_pragma(dbapi_connection, connection_record) -> None:
-        del connection_record
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
-    return engine
 
 
 def clear_phase_four_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -165,7 +160,7 @@ def test_phase_four_migration_rejects_recording_segment_with_mismatched_camera_a
 
     command.upgrade(build_alembic_config(), "head")
 
-    engine = build_sqlite_engine_with_foreign_keys(database_url)
+    engine = build_engine(database_url)
     try:
         with engine.begin() as connection:
             assert connection.scalar(text("PRAGMA foreign_keys")) == 1
@@ -248,6 +243,60 @@ def test_phase_four_migration_rejects_recording_segment_with_mismatched_camera_a
         engine.dispose()
 
 
+def test_phase_four_recording_segment_uses_stream_session_camera_assignment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase4_recordings_relationship_assignment.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    command.upgrade(build_alembic_config(), "head")
+
+    engine = configure_session_local(database_url)
+
+    try:
+        with SessionLocal() as session:
+            camera = Camera(
+                slug="cam-01",
+                name="Camera 01",
+                source_type="file",
+                source_uri="runtime/demo/streams/cam-01.mp4",
+            )
+            stream_session = StreamSession(
+                status="running",
+                health_state="healthy",
+                reconnect_backoff_seconds=5,
+                normalized_source={"source_type": "file"},
+            )
+            camera.stream_sessions.append(stream_session)
+            session.add(camera)
+            session.commit()
+
+            segment = RecordingSegment(
+                stream_session=stream_session,
+                segment_index=0,
+                start_timestamp=datetime(2026, 3, 29, 8, 0, tzinfo=UTC),
+                end_timestamp=datetime(2026, 3, 29, 8, 0, 15, tzinfo=UTC),
+                local_path="runtime/recordings/cam-01/segment-0000",
+                container="jpeg_sequence",
+                codec="jpeg",
+                fps=12.5,
+                frame_count=188,
+                duration_seconds=15.0,
+                status="finalized",
+                integrity_flag="ok",
+            )
+            session.add(segment)
+            session.commit()
+            session.refresh(segment)
+
+            assert segment.camera_id == camera.id
+            assert segment.stream_session_id == stream_session.id
+            assert segment.camera is not None
+            assert segment.camera.id == camera.id
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize(
     ("column_name", "invalid_value"),
     [
@@ -263,7 +312,7 @@ def test_phase_four_migration_rejects_invalid_recording_segment_enum_values(
 
     command.upgrade(build_alembic_config(), "head")
 
-    engine = build_sqlite_engine_with_foreign_keys(database_url)
+    engine = build_engine(database_url)
     try:
         with engine.begin() as connection:
             connection.execute(

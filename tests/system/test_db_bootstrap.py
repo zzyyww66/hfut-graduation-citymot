@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import inspect
 
 from apps.api.db.base import Base
 from apps.api.db.models import SystemInfo
@@ -58,6 +58,16 @@ def test_build_engine_accepts_sqlite_for_local_smoke() -> None:
 
     try:
         assert engine.url.render_as_string(hide_password=False) == "sqlite+pysqlite:///:memory:"
+    finally:
+        engine.dispose()
+
+
+def test_build_engine_enables_sqlite_foreign_keys() -> None:
+    engine = build_engine("sqlite+pysqlite:///:memory:")
+
+    try:
+        with engine.connect() as connection:
+            assert connection.scalar(text("PRAGMA foreign_keys")) == 1
     finally:
         engine.dispose()
 

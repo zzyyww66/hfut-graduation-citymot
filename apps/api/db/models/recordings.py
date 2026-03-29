@@ -1,7 +1,7 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, Float, ForeignKey, ForeignKeyConstraint, Integer, String, Text, func
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import DateTime, Enum, Float, ForeignKey, ForeignKeyConstraint, Integer, String, Text, func, inspect
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from apps.api.db.base import Base
 from apps.api.recordings import RECORDING_INTEGRITY_FLAGS, RECORDING_SEGMENT_STATUSES
@@ -67,6 +67,20 @@ class RecordingSegment(Base):
         back_populates="recording_segments",
         foreign_keys=[stream_session_id],
     )
+
+    @validates("stream_session")
+    def _sync_camera_from_stream_session(self, key: str, stream_session: "StreamSession | None") -> "StreamSession | None":
+        del key
+        if stream_session is None:
+            return None
+
+        stream_session_state = inspect(stream_session)
+        if "camera" not in stream_session_state.unloaded and stream_session.camera is not None:
+            self.camera = stream_session.camera
+        elif stream_session.camera_id is not None:
+            self.camera_id = stream_session.camera_id
+
+        return stream_session
 
 
 __all__ = ["RecordingSegment"]
