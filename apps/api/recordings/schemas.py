@@ -1,6 +1,10 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
+
+RecordingSegmentStatus = Literal["writing", "finalized", "partial", "failed", "expired"]
+RecordingIntegrityFlag = Literal["ok", "truncated", "missing_file", "corrupt"]
 
 
 class RecordingSegmentRead(BaseModel):
@@ -18,10 +22,10 @@ class RecordingSegmentRead(BaseModel):
     fps: float
     frame_count: int
     duration_seconds: float
-    status: str
-    integrity_flag: str
+    status: RecordingSegmentStatus
+    integrity_flag: RecordingIntegrityFlag
     last_error: str | None = None
     retention_expires_at: datetime | None = None
 
 
-__all__ = ["RecordingSegmentRead"]
+__all__ = ["RecordingIntegrityFlag", "RecordingSegmentRead", "RecordingSegmentStatus"]

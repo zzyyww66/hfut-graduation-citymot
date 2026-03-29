@@ -37,6 +37,7 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
     )
     op.create_index("ix_recording_segments_camera_id", "recording_segments", ["camera_id"])
+    op.create_index("ix_recording_segments_stream_session_id", "recording_segments", ["stream_session_id"])
     op.create_index("ix_recording_segments_start_timestamp", "recording_segments", ["start_timestamp"])
     op.create_index("ix_recording_segments_end_timestamp", "recording_segments", ["end_timestamp"])
     op.create_index("ix_recording_segments_retention_expires_at", "recording_segments", ["retention_expires_at"])
@@ -46,5 +47,6 @@ def downgrade() -> None:
     op.drop_index("ix_recording_segments_retention_expires_at", table_name="recording_segments")
     op.drop_index("ix_recording_segments_end_timestamp", table_name="recording_segments")
     op.drop_index("ix_recording_segments_start_timestamp", table_name="recording_segments")
+    op.drop_index("ix_recording_segments_stream_session_id", table_name="recording_segments")
     op.drop_index("ix_recording_segments_camera_id", table_name="recording_segments")
     op.drop_table("recording_segments")
