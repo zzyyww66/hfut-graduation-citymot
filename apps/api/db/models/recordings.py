@@ -14,6 +14,7 @@ class RecordingSegment(Base):
     stream_session_id: Mapped[int] = mapped_column(
         ForeignKey("stream_sessions.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
     )
     segment_index: Mapped[int] = mapped_column(Integer, nullable=False)
     start_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
