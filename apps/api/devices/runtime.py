@@ -144,6 +144,38 @@ class _SessionWorker:
     def _retry_delay_seconds(self) -> float:
         return float(self.descriptor.reconnect_backoff_seconds)
 
+    def _merge_error_messages(self, *parts: str | None) -> str | None:
+        messages: list[str] = []
+        for part in parts:
+            if part is None:
+                continue
+            normalized = part.strip()
+            if normalized and normalized not in messages:
+                messages.append(normalized)
+        return "; ".join(messages) if messages else None
+
+    def _finalize_recorder(
+        self,
+        *,
+        status: str,
+        integrity_flag: str,
+        last_error: str | None,
+    ) -> str | None:
+        try:
+            self._recorder.finalize(
+                status=status,
+                integrity_flag=integrity_flag,
+                last_error=last_error,
+            )
+            return last_error
+        except Exception as error:  # pragma: no cover - defensive path
+            LOGGER.exception(
+                "Camera %s stream session %s failed to finalize recording output",
+                self.descriptor.camera_id,
+                self.descriptor.stream_session_id,
+            )
+            return self._merge_error_messages(last_error, f"recorder finalize failed: {error}")
+
     def _persist_probe(self, probe: SourceProbe, *, status: str) -> None:
         if status == "degraded" and probe.last_error is not None:
             LOGGER.warning(
@@ -197,16 +229,16 @@ class _SessionWorker:
                 except OSError as error:
                     active_stream = None
                     self._reconnect_attempts += 1
-                    self._recorder.finalize(
+                    recorder_error = self._finalize_recorder(
                         status="failed",
                         integrity_flag="corrupt",
                         last_error=str(error),
                     )
-                    self._set_recording_snapshot(last_recorder_error=str(error))
+                    self._set_recording_snapshot(last_recorder_error=recorder_error)
                     self._persist_runtime_state(
                         status="degraded",
                         health_state="degraded",
-                        last_error=str(error),
+                        last_error=recorder_error,
                         last_heartbeat_at=datetime.now(UTC),
                     )
                     self._mark_initial_state_ready()
@@ -243,17 +275,17 @@ class _SessionWorker:
                 if self._stop_event.wait(timeout=self.descriptor.health_poll_interval_seconds):
                     break
         finally:
-            self._recorder.finalize(
+            recorder_error = self._finalize_recorder(
                 status="partial" if self._recorder.has_frames() else "failed",
                 integrity_flag="truncated" if self._recorder.has_frames() else "missing_file",
                 last_error=self._last_error,
             )
-            self._set_recording_snapshot(last_recorder_error=self._last_error)
+            self._set_recording_snapshot(last_recorder_error=recorder_error)
             now = datetime.now(UTC)
             self._persist_runtime_state(
                 status="stopped",
                 health_state="stopped",
-                last_error=self._last_error,
+                last_error=recorder_error,
                 last_heartbeat_at=now,
                 stopped_at=now,
             )

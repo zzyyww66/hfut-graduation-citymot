@@ -9,7 +9,11 @@ import cv2
 import numpy as np
 
 from apps.api.recordings import DEFAULT_RECORDING_CODEC, DEFAULT_RECORDING_CONTAINER
-from apps.api.recordings.service import create_recording_segment, finalize_recording_segment
+from apps.api.recordings.service import (
+    create_recording_segment,
+    finalize_recording_segment,
+    get_next_recording_segment_index,
+)
 
 
 @dataclass(frozen=True)
@@ -28,7 +32,11 @@ class SegmentRecorder:
     def __init__(self, descriptor: RecorderDescriptor) -> None:
         self.descriptor = descriptor
         self._current_segment_id: int | None = None
-        self._segment_index = 0
+        self._segment_index = get_next_recording_segment_index(
+            descriptor.database_url,
+            camera_id=descriptor.camera_id,
+            stream_session_id=descriptor.stream_session_id,
+        )
         self._segment_started_at: datetime | None = None
         self._segment_dir: Path | None = None
         self._frame_count = 0
@@ -48,16 +56,17 @@ class SegmentRecorder:
     def latest_finalized_at(self) -> datetime | None:
         return self._latest_finalized_at
 
-    def append_frame(self, frame: object, *, captured_at: datetime) -> None:
+    def append_frame(self, frame: np.ndarray, *, captured_at: datetime) -> None:
         if self.descriptor.source_type == "rtsp":
             return
         if self._current_segment_id is None or self._segment_started_at is None:
             self._open_segment(captured_at)
+        if not isinstance(frame, np.ndarray):
+            raise TypeError(f"Expected ndarray frame, got {type(frame).__name__}")
 
         assert self._segment_dir is not None
         frame_path = self._segment_dir / f"frame-{self._frame_count:06d}.jpg"
-        image = self._coerce_frame(frame)
-        if not cv2.imwrite(str(frame_path), image):
+        if not cv2.imwrite(str(frame_path), frame):
             raise OSError(f"Failed to persist frame to {frame_path}")
 
         self._frame_count += 1
@@ -109,11 +118,6 @@ class SegmentRecorder:
         self._frame_count = 0
         self._latest_finalized_at = completed_at
         self._segment_index += 1
-
-    def _coerce_frame(self, frame: object) -> np.ndarray:
-        if isinstance(frame, np.ndarray):
-            return frame
-        return np.zeros((1, 1, 3), dtype=np.uint8)
 
     def _open_segment(self, captured_at: datetime) -> None:
         hour_bucket = captured_at.strftime("%Y/%m/%d/%H")

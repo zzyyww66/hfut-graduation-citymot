@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
 from apps.api.db.models.recordings import RecordingSegment
@@ -30,6 +31,27 @@ def create_recording_segment(database_url: str, **kwargs) -> int:
             session.commit()
             session.refresh(segment)
             return segment.id
+    finally:
+        engine.dispose()
+
+
+def get_next_recording_segment_index(
+    database_url: str,
+    *,
+    camera_id: int,
+    stream_session_id: int,
+) -> int:
+    engine = build_engine(database_url)
+    try:
+        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+        with session_local() as session:
+            last_index = session.scalar(
+                select(func.max(RecordingSegment.segment_index)).where(
+                    RecordingSegment.camera_id == camera_id,
+                    RecordingSegment.stream_session_id == stream_session_id,
+                )
+            )
+            return 0 if last_index is None else int(last_index) + 1
     finally:
         engine.dispose()
 

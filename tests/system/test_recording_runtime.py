@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime, timedelta
 import time
 from pathlib import Path
 
@@ -8,11 +9,11 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import select
 
-from apps.api.db.models.devices import Camera, EdgeNode
+from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.db.models.recordings import RecordingSegment
 from apps.api.db.session import SessionLocal, configure_session_local
 from apps.api.devices import adapters as device_adapters
-from apps.api.devices.runtime import reset_ingestion_runtime_manager
+from apps.api.devices.runtime import get_ingestion_runtime_manager, reset_ingestion_runtime_manager
 from apps.api.devices.session_service import start_stream_session, stop_stream_session
 from apps.api.settings import get_settings
 
@@ -71,6 +72,47 @@ def wait_for_recording_segments(
     raise AssertionError(f"Timed out waiting for recording segments for camera {camera_id}: {last_seen!r}")
 
 
+def wait_for_recording_snapshot(
+    camera_id: int,
+    predicate,
+    *,
+    timeout_seconds: float = 5.0,
+):
+    deadline = time.monotonic() + timeout_seconds
+    manager = get_ingestion_runtime_manager()
+    last_seen = manager.get_recording_snapshot(camera_id)
+
+    while time.monotonic() < deadline:
+        snapshot = manager.get_recording_snapshot(camera_id)
+        last_seen = snapshot
+        if predicate(snapshot):
+            return snapshot
+        time.sleep(0.05)
+
+    raise AssertionError(f"Timed out waiting for recording snapshot for camera {camera_id}: {last_seen!r}")
+
+
+def wait_for_stream_session(
+    stream_session_id: int,
+    predicate,
+    *,
+    timeout_seconds: float = 5.0,
+) -> StreamSession:
+    deadline = time.monotonic() + timeout_seconds
+    last_seen: StreamSession | None = None
+
+    while time.monotonic() < deadline:
+        with SessionLocal() as session:
+            current = session.scalar(select(StreamSession).where(StreamSession.id == stream_session_id))
+            if current is not None:
+                last_seen = current
+                if predicate(current):
+                    return current
+        time.sleep(0.05)
+
+    raise AssertionError(f"Timed out waiting for stream session {stream_session_id}: {last_seen!r}")
+
+
 def test_file_session_writes_segment_rows_and_metadata(
     configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -103,7 +145,17 @@ def test_file_session_writes_segment_rows_and_metadata(
         session.commit()
 
         stream_session = start_stream_session(session, camera.id)
-        wait_for_recording_segments(camera.id, lambda segments: len(segments) >= 2)
+        segments = wait_for_recording_segments(camera.id, lambda rows: len(rows) >= 2)
+        snapshot = wait_for_recording_snapshot(
+            camera.id,
+            lambda current: (
+                current is not None
+                and current.writer_active
+                and current.active_segment_id == segments[-1].id
+                and current.last_recorder_error is None
+                and current.latest_finalized_at is not None
+            ),
+        )
         stop_stream_session(session, camera.id)
 
         segments = session.scalars(
@@ -115,9 +167,11 @@ def test_file_session_writes_segment_rows_and_metadata(
         assert stream_session is not None
         assert len(segments) >= 2
         assert segments[0].status in {"finalized", "partial"}
+        assert snapshot.latest_finalized_at is not None
         metadata_path = Path(segments[0].local_path) / "metadata.json"
         assert metadata_path.exists()
         assert json.loads(metadata_path.read_text(encoding="utf-8"))["camera_id"] == camera.id
+        assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
 
 
 def test_simulated_edge_session_writes_segments_under_recordings_root(
@@ -162,6 +216,7 @@ def test_simulated_edge_session_writes_segments_under_recordings_root(
         ).all()
         assert segments
         assert all(str(tmp_path / "recordings") in segment.local_path for segment in segments)
+        assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
 
 
 def test_segment_write_failure_marks_segment_failed_and_runtime_degraded(
@@ -198,6 +253,15 @@ def test_segment_write_failure_marks_segment_failed_and_runtime_degraded(
             camera.id,
             lambda segments: bool(segments) and segments[-1].status == "failed",
         )
+        snapshot = wait_for_recording_snapshot(
+            camera.id,
+            lambda current: (
+                current is not None
+                and not current.writer_active
+                and current.active_segment_id is None
+                and current.last_recorder_error is not None
+            ),
+        )
 
         failed_segment = session.scalars(
             select(RecordingSegment)
@@ -209,6 +273,143 @@ def test_segment_write_failure_marks_segment_failed_and_runtime_degraded(
         assert failed_segment.status == "failed"
         assert failed_segment.integrity_flag == "corrupt"
         assert failed_segment.last_error is not None
+        assert snapshot.last_recorder_error == failed_segment.last_error
+
+
+def test_repaired_active_session_resumes_at_next_segment_index_without_reusing_segment_path(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", str(tmp_path / "recordings"))
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield np.zeros((8, 8, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="repair-record-node", name="Repair Record Node", node_type="single_machine")
+        camera = Camera(
+            slug="repair-record-cam-01",
+            name="Repair Record Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(tmp_path / "repair-record-cam-01.mp4"),
+            status="running",
+        )
+        Path(camera.source_uri).write_bytes(b"video")
+        session.add_all([edge_node, camera])
+        session.flush()
+
+        stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_backoff_seconds=5,
+            normalized_source={"source_type": "file", "resolved_uri": camera.source_uri},
+            started_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        session.add(stream_session)
+        session.flush()
+
+        prior_segment_dir = tmp_path / "recordings" / camera.slug / "2026/03/29/08" / str(stream_session.id) / "segment-000000"
+        prior_segment_dir.mkdir(parents=True, exist_ok=True)
+        prior_metadata_path = prior_segment_dir / "metadata.json"
+        prior_metadata_path.write_text('{"sentinel":"prior-segment"}', encoding="utf-8")
+        prior_segment = RecordingSegment(
+            camera_id=camera.id,
+            stream_session_id=stream_session.id,
+            segment_index=0,
+            start_timestamp=datetime.now(UTC) - timedelta(minutes=1),
+            end_timestamp=datetime.now(UTC) - timedelta(minutes=1) + timedelta(seconds=5),
+            local_path=str(prior_segment_dir),
+            container="jpeg_sequence",
+            codec="jpeg",
+            fps=1.0,
+            frame_count=5,
+            duration_seconds=5.0,
+            status="finalized",
+            integrity_flag="ok",
+            retention_expires_at=datetime.now(UTC) + timedelta(days=7),
+        )
+        session.add(prior_segment)
+        session.commit()
+
+        repaired = start_stream_session(session, camera.id)
+        segments = wait_for_recording_segments(camera.id, lambda rows: len(rows) >= 2)
+        snapshot = wait_for_recording_snapshot(
+            camera.id,
+            lambda current: current is not None and current.writer_active and current.active_segment_id is not None,
+        )
+        stop_stream_session(session, camera.id)
+
+        segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera.id)
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
+
+        assert repaired.id == stream_session.id
+        assert [segment.segment_index for segment in segments[:2]] == [0, 1]
+        assert segments[1].local_path != segments[0].local_path
+        assert snapshot.active_segment_id == segments[1].id
+        assert json.loads(prior_metadata_path.read_text(encoding="utf-8")) == {"sentinel": "prior-segment"}
+        assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
+
+
+def test_finalize_failure_still_allows_persisted_stop_and_runtime_cleanup(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", str(tmp_path / "recordings"))
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+
+    class OneFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            yield np.zeros((8, 8, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", OneFrameLoader)
+    monkeypatch.setattr("apps.api.recordings.recorder.cv2.imwrite", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        "apps.api.recordings.recorder.Path.write_text",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("metadata write failed")),
+    )
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="finalize-failure-node", name="Finalize Failure Node", node_type="single_machine")
+        camera = Camera(
+            slug="finalize-failure-cam-01",
+            name="Finalize Failure Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(tmp_path / "finalize-failure-cam-01.mp4"),
+        )
+        Path(camera.source_uri).write_bytes(b"video")
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        assert started.status in {"degraded", "stopped"}
+
+        stopped = stop_stream_session(session, camera.id)
+        persisted = wait_for_stream_session(
+            stopped.id,
+            lambda current: current.status == "stopped" and current.stopped_at is not None,
+        )
+
+        assert persisted.last_error is not None
+        assert "metadata write failed" in persisted.last_error
+        assert not get_ingestion_runtime_manager().has_active_session(camera.id)
+        assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
 
 
 def test_rtsp_session_keeps_phase_four_noop_recording_contract(

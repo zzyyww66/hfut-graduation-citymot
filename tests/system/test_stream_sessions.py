@@ -3,6 +3,7 @@ from pathlib import Path
 from threading import Event
 import time
 
+import numpy as np
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -17,6 +18,10 @@ from apps.api.devices import session_service
 from apps.api.devices.runtime import get_ingestion_runtime_manager, reset_ingestion_runtime_manager
 from apps.api.devices.session_service import start_stream_session, stop_stream_session
 from apps.api.settings import get_settings
+
+
+def make_frame() -> np.ndarray:
+    return np.zeros((8, 8, 3), dtype=np.uint8)
 
 
 @pytest.fixture(autouse=True)
@@ -104,7 +109,7 @@ def test_file_camera_session_starts_running(configured_db: str, tmp_path: Path) 
 
         def __iter__(self):
             while True:
-                yield {"source": self.source}
+                yield make_frame()
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
@@ -144,7 +149,7 @@ def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_
 
         def __iter__(self):
             while True:
-                yield {"source": self.source}
+                yield make_frame()
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
@@ -310,7 +315,7 @@ def test_rtsp_camera_session_normalizes_uri_and_timeout_metadata(
 
         def __iter__(self):
             while True:
-                yield {"source": self.source}
+                yield make_frame()
 
     monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
 
@@ -349,7 +354,7 @@ def test_rtsp_camera_session_probe_respects_connect_timeout(
 
         def __iter__(self):
             time.sleep(2.0)
-            yield {"source": self.source}
+            yield make_frame()
 
     monkeypatch.setattr(device_adapters, "LazyDataLoader", SlowRtspLoader)
 
@@ -394,7 +399,7 @@ def test_rtsp_runtime_reuses_inflight_probe_after_timeout_until_probe_finishes(
         def __iter__(self):
             release_probe.wait(timeout=5.0)
             if False:
-                yield {"source": self.source}
+                yield make_frame()
 
     monkeypatch.setattr(device_adapters, "LazyDataLoader", HangingRtspLoader)
 
@@ -483,7 +488,7 @@ def test_start_stream_session_launches_runtime_and_records_heartbeat(
 
         def __iter__(self):
             while True:
-                yield {"source": self.source}
+                yield make_frame()
 
     monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
 
@@ -543,10 +548,10 @@ def test_runtime_updates_reconnect_state_when_a_started_source_runs_dry(
         def __iter__(self):
             open_counts[self.source] = open_counts.get(self.source, 0) + 1
             if open_counts[self.source] == 1:
-                yield {"frame": 1}
+                yield make_frame()
                 return
             if False:
-                yield {"frame": "unreachable"}
+                yield make_frame()
 
     monkeypatch.setattr(device_adapters, "LazyDataLoader", FlakyLoader)
 
@@ -596,7 +601,7 @@ def test_runtime_waits_for_reconnect_backoff_between_probe_attempts(
         def __iter__(self):
             probe_started_at.append(time.monotonic())
             if False:
-                yield {"source": self.source}
+                yield make_frame()
 
     monkeypatch.setattr(device_adapters, "LazyDataLoader", NoFrameLoader)
 
@@ -728,7 +733,7 @@ def test_stop_stream_session_stops_the_runtime_handle(
 
         def __iter__(self):
             while True:
-                yield {"source": self.source}
+                yield make_frame()
 
     monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
 
