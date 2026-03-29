@@ -34,7 +34,7 @@ def test_meta_endpoint_returns_current_phase_navigation():
     assert response.json() == {
         "app_name": settings.app_name,
         "api_prefix": settings.api_prefix,
-        "phase": "phase-3-device-ingestion",
+        "phase": "phase-4-recording-index",
         "sections": [
             "overview",
             "realtime",

@@ -2,10 +2,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from apps.api.db.models.recordings import RecordingSegment
 from apps.api.db.session import build_engine
+from apps.api.settings import get_settings
 
 
 def _normalize_utc(timestamp: datetime) -> datetime:
@@ -230,3 +231,164 @@ def mark_recording_segment_failed(
             session.commit()
     finally:
         engine.dispose()
+
+
+def list_recording_segments(
+    db: Session,
+    *,
+    camera_id: int,
+    start: datetime,
+    end: datetime,
+    include_expired: bool = False,
+) -> list[RecordingSegment]:
+    normalized_start = _normalize_utc(start)
+    normalized_end = _normalize_utc(end)
+
+    statement = (
+        select(RecordingSegment)
+        .where(
+            RecordingSegment.camera_id == camera_id,
+            RecordingSegment.start_timestamp < normalized_end,
+            RecordingSegment.end_timestamp > normalized_start,
+        )
+        .order_by(
+            RecordingSegment.start_timestamp.asc(),
+            RecordingSegment.segment_index.asc(),
+            RecordingSegment.id.asc(),
+        )
+    )
+    if not include_expired:
+        statement = statement.where(RecordingSegment.status != "expired")
+
+    return list(db.scalars(statement).all())
+
+
+def build_recording_gaps(
+    *,
+    start: datetime,
+    end: datetime,
+    segments: list[RecordingSegment],
+) -> list[dict[str, datetime | str]]:
+    normalized_start = _normalize_utc(start)
+    normalized_end = _normalize_utc(end)
+    cursor = normalized_start
+    gaps: list[dict[str, datetime | str]] = []
+
+    for segment in segments:
+        segment_start = _normalize_utc(segment.start_timestamp)
+        segment_end = _normalize_utc(segment.end_timestamp)
+
+        if segment_start > cursor:
+            gaps.append(
+                {
+                    "start_timestamp": cursor,
+                    "end_timestamp": segment_start,
+                    "reason": "missing_coverage",
+                }
+            )
+
+        if segment.status in {"partial", "failed"} or segment.integrity_flag != "ok":
+            degraded_start = max(segment_start, normalized_start)
+            degraded_end = min(segment_end, normalized_end)
+            if degraded_start < degraded_end:
+                gaps.append(
+                    {
+                        "start_timestamp": degraded_start,
+                        "end_timestamp": degraded_end,
+                        "reason": "degraded_segment",
+                    }
+                )
+
+        cursor = max(cursor, min(segment_end, normalized_end))
+        if cursor >= normalized_end:
+            break
+
+    if cursor < normalized_end:
+        gaps.append(
+            {
+                "start_timestamp": cursor,
+                "end_timestamp": normalized_end,
+                "reason": "missing_coverage",
+            }
+        )
+
+    return gaps
+
+
+def _get_runtime_snapshot(camera_id: int):
+    # Imported lazily to avoid the runtime -> recorder -> service import cycle.
+    from apps.api.devices.runtime import get_ingestion_runtime_manager
+
+    return get_ingestion_runtime_manager().get_recording_snapshot(camera_id)
+
+
+def get_camera_recording_status(db: Session, camera_id: int) -> dict[str, object]:
+    runtime_snapshot = _get_runtime_snapshot(camera_id)
+    latest_segment = db.scalars(
+        select(RecordingSegment)
+        .where(RecordingSegment.camera_id == camera_id)
+        .order_by(RecordingSegment.end_timestamp.desc(), RecordingSegment.id.desc())
+    ).first()
+
+    if latest_segment is None:
+        writer_active = False if runtime_snapshot is None else runtime_snapshot.writer_active
+        return {
+            "camera_id": camera_id,
+            "health_state": "recording" if writer_active else "idle",
+            "writer_active": writer_active,
+            "active_segment_id": None if runtime_snapshot is None else runtime_snapshot.active_segment_id,
+            "latest_error": None if runtime_snapshot is None else runtime_snapshot.last_recorder_error,
+            "last_finalized_at": None if runtime_snapshot is None else runtime_snapshot.latest_finalized_at,
+            "retention_days": get_settings().recording_retention_days,
+            "next_expiry_at": None,
+        }
+
+    latest_finalize_at = (
+        runtime_snapshot.latest_finalized_at
+        if runtime_snapshot is not None and runtime_snapshot.latest_finalized_at is not None
+        else _normalize_utc(latest_segment.end_timestamp)
+    )
+    latest_error = latest_segment.last_error
+    if runtime_snapshot is not None and runtime_snapshot.last_recorder_error is not None:
+        latest_error = runtime_snapshot.last_recorder_error
+
+    health_state = "recording"
+    stale_cutoff_timestamp = datetime.now(UTC).timestamp() - get_settings().recording_health_stale_seconds
+    if (
+        latest_segment.status in {"failed", "partial"}
+        or latest_segment.integrity_flag != "ok"
+        or latest_error is not None
+    ):
+        health_state = "degraded"
+    elif runtime_snapshot is not None and runtime_snapshot.writer_active:
+        health_state = "recording"
+    elif latest_finalize_at.timestamp() < stale_cutoff_timestamp:
+        health_state = "stale"
+
+    next_expiry_segment = db.scalars(
+        select(RecordingSegment)
+        .where(
+            RecordingSegment.camera_id == camera_id,
+            RecordingSegment.retention_expires_at.is_not(None),
+            RecordingSegment.status != "expired",
+        )
+        .order_by(RecordingSegment.retention_expires_at.asc(), RecordingSegment.id.asc())
+    ).first()
+
+    return {
+        "camera_id": camera_id,
+        "health_state": health_state,
+        "writer_active": False if runtime_snapshot is None else runtime_snapshot.writer_active,
+        "active_segment_id": None if runtime_snapshot is None else runtime_snapshot.active_segment_id,
+        "latest_segment_id": latest_segment.id,
+        "latest_segment_status": latest_segment.status,
+        "latest_integrity_flag": latest_segment.integrity_flag,
+        "latest_error": latest_error,
+        "last_finalized_at": latest_finalize_at,
+        "retention_days": get_settings().recording_retention_days,
+        "next_expiry_at": (
+            None
+            if next_expiry_segment is None or next_expiry_segment.retention_expires_at is None
+            else _normalize_utc(next_expiry_segment.retention_expires_at)
+        ),
+    }
