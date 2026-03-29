@@ -983,6 +983,138 @@ describe("DevicesPage", () => {
     expect(screen.getByLabelText("Camera slug")).toBeEnabled();
   });
 
+  test("re-runs the initial auto-query from the finalized timestamp once delayed statuses arrive", async () => {
+    const session = createSession();
+    const delayedRecordingStatuses = deferredResponse();
+    const recordingSegmentRequests: Array<{
+      cameraId: number;
+      start: string;
+      end: string;
+      includeExpired: boolean;
+    }> = [];
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const parsedUrl = new URL(input.toString(), "http://localhost");
+      const path = parsedUrl.pathname;
+
+      if (path === "/citymot-runtime.json") {
+        return Promise.resolve(jsonResponse(DEFAULT_RUNTIME_CONFIG));
+      }
+
+      if (path === "/api/v1/auth/me") {
+        return Promise.resolve(jsonResponse(session));
+      }
+
+      if (path === "/api/v1/devices/edge-nodes" && method === "GET") {
+        return Promise.resolve(jsonResponse([]));
+      }
+
+      if (path === "/api/v1/devices/cameras" && method === "GET") {
+        return Promise.resolve(jsonResponse([
+          {
+            id: 7,
+            slug: "north-gate",
+            name: "North Gate",
+            edge_node_id: null,
+            source_type: "file",
+            source_uri: "/videos/north-gate.mp4",
+            status: "running",
+            last_error: null,
+            config: null,
+            created_at: "2026-03-29T08:05:00Z",
+          },
+        ]));
+      }
+
+      if (path === "/api/v1/devices/stream-sessions" && method === "GET") {
+        return Promise.resolve(jsonResponse([]));
+      }
+
+      if (path === "/api/v1/recordings/statuses" && method === "GET") {
+        return delayedRecordingStatuses.promise;
+      }
+
+      if (path === "/api/v1/recordings/segments" && method === "GET") {
+        recordingSegmentRequests.push({
+          cameraId: Number(parsedUrl.searchParams.get("camera_id")),
+          start: parsedUrl.searchParams.get("start") ?? "",
+          end: parsedUrl.searchParams.get("end") ?? "",
+          includeExpired: parsedUrl.searchParams.get("include_expired") === "true",
+        });
+
+        return Promise.resolve(jsonResponse({
+          camera_id: 7,
+          segments: [],
+          gaps: [],
+          status: {
+            camera_id: 7,
+            health_state: "idle",
+            writer_active: false,
+            active_segment_id: null,
+            latest_segment_id: null,
+            latest_segment_status: null,
+            latest_integrity_flag: null,
+            latest_error: null,
+            last_finalized_at: null,
+            retention_days: 7,
+            next_expiry_at: null,
+          },
+        }));
+      }
+
+      throw new Error(`Unhandled request: ${method} ${path}`);
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderAppAtDevices(session);
+
+    const recordingPanel = await screen.findByRole("region", { name: "Recording health" });
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalled();
+    });
+    expect(recordingSegmentRequests).toHaveLength(0);
+
+    await act(async () => {
+      delayedRecordingStatuses.resolve(
+        jsonResponse([
+          {
+            camera_id: 7,
+            health_state: "recording",
+            writer_active: true,
+            active_segment_id: 201,
+            latest_segment_id: 201,
+            latest_segment_status: "finalized",
+            latest_integrity_flag: "ok",
+            latest_error: null,
+            last_finalized_at: "2026-03-29T08:15:10Z",
+            retention_days: 7,
+            next_expiry_at: "2026-04-05T08:15:00Z",
+          },
+        ]),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(recordingSegmentRequests).toHaveLength(1);
+    });
+    expect(recordingSegmentRequests[0]).toMatchObject({
+      cameraId: 7,
+      start: "2026-03-29T08:00:10.000Z",
+      end: "2026-03-29T08:15:10.000Z",
+      includeExpired: false,
+    });
+    expect(within(recordingPanel).getByLabelText("Recording query start")).toHaveValue(
+      "2026-03-29T08:00:10.000Z",
+    );
+    expect(within(recordingPanel).getByLabelText("Recording query end")).toHaveValue(
+      "2026-03-29T08:15:10.000Z",
+    );
+  });
+
   test("ignores stale recording query responses after the selected camera changes", async () => {
     const firstQueryResponse = deferredResponse();
     const secondQueryResponse = deferredResponse();

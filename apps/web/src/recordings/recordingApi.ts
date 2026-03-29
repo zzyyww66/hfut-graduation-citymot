@@ -2,13 +2,9 @@ import { apiRequest } from "../lib/api";
 
 import type { CameraRecordingStatus, RecordingQueryResult } from "./types";
 
-type RecordingRequestOptions = {
-  accessToken: string;
-};
-
 export function listRecordingStatuses(
   cameraIds: number[],
-  { accessToken }: RecordingRequestOptions,
+  accessToken: string,
 ) {
   const params = new URLSearchParams();
 
@@ -25,7 +21,7 @@ export function queryRecordingSegments(
   cameraId: number,
   start: string,
   end: string,
-  { accessToken }: RecordingRequestOptions,
+  accessToken: string,
 ) {
   const params = new URLSearchParams({
     camera_id: String(cameraId),

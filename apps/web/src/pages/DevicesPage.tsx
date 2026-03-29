@@ -138,6 +138,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   const [streamSessions, setStreamSessions] = useState<StreamSession[]>([]);
   const [recordingStatuses, setRecordingStatuses] = useState<CameraRecordingStatus[]>([]);
   const [recordingStatusError, setRecordingStatusError] = useState<string | null>(null);
+  const [isRecordingStatusSnapshotLoading, setIsRecordingStatusSnapshotLoading] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [pageError, setPageError] = useState<string | null>(null);
   const [isEdgeNodeSubmitting, setIsEdgeNodeSubmitting] = useState(false);
@@ -159,6 +160,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   const [isRecordingQueryLoading, setIsRecordingQueryLoading] = useState(false);
   const selectedRecordingCameraIdRef = useRef<number | null>(null);
   const autoLoadedRecordingKeyRef = useRef<string | null>(null);
+  const recordingStatusRequestIdRef = useRef(0);
   const recordingQueryRequestIdRef = useRef(0);
   const controlsDisabled = isLoading;
   const mutationControlsDisabled = controlsDisabled || !canManageDevices;
@@ -201,21 +203,39 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   }
 
   async function loadRecordingStatusSnapshot(nextCameras: Camera[]) {
+    const requestId = recordingStatusRequestIdRef.current + 1;
+    recordingStatusRequestIdRef.current = requestId;
+
     if (nextCameras.length === 0) {
-      setRecordingStatuses([]);
-      setRecordingStatusError(null);
+      if (recordingStatusRequestIdRef.current === requestId) {
+        setRecordingStatuses([]);
+        setRecordingStatusError(null);
+        setIsRecordingStatusSnapshotLoading(false);
+      }
       return;
     }
+
+    setIsRecordingStatusSnapshotLoading(true);
 
     try {
       const nextRecordingStatuses = await listRecordingStatuses(
         nextCameras.map((camera) => camera.id),
-        { accessToken },
+        accessToken,
       );
+      if (recordingStatusRequestIdRef.current !== requestId) {
+        return;
+      }
       setRecordingStatuses(nextRecordingStatuses);
       setRecordingStatusError(null);
     } catch (error) {
+      if (recordingStatusRequestIdRef.current !== requestId) {
+        return;
+      }
       setRecordingStatusError(formatErrorMessage(error));
+    } finally {
+      if (recordingStatusRequestIdRef.current === requestId) {
+        setIsRecordingStatusSnapshotLoading(false);
+      }
     }
   }
 
@@ -230,7 +250,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
     setRecordingQueryError(null);
 
     try {
-      const result = await queryRecordingSegments(cameraId, start, end, { accessToken });
+      const result = await queryRecordingSegments(cameraId, start, end, accessToken);
       if (recordingQueryRequestIdRef.current !== requestId) {
         return;
       }
@@ -361,19 +381,27 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
       return;
     }
 
+    if (isRecordingStatusSnapshotLoading) {
+      return;
+    }
+
     const autoLoadKey = `${accessToken}:${selectedRecordingCameraId}`;
     if (autoLoadedRecordingKeyRef.current === autoLoadKey) {
       return;
     }
 
     autoLoadedRecordingKeyRef.current = autoLoadKey;
-    const recentRange = createRecentRecordingQueryRange(
-      recordingStatusByCameraId.get(selectedRecordingCameraId)?.last_finalized_at,
-    );
+    const recentRange = createRecentRecordingQueryRange(selectedRecordingStatus?.last_finalized_at);
     setRecordingQueryStart(recentRange.start);
     setRecordingQueryEnd(recentRange.end);
     void loadRecordingQuery(selectedRecordingCameraId, recentRange.start, recentRange.end);
-  }, [accessToken, isLoading, recordingStatusByCameraId, selectedRecordingCameraId]);
+  }, [
+    accessToken,
+    isLoading,
+    isRecordingStatusSnapshotLoading,
+    selectedRecordingCameraId,
+    selectedRecordingStatus?.last_finalized_at,
+  ]);
 
   function resetEdgeNodeDraft() {
     setEditingEdgeNodeId(null);
