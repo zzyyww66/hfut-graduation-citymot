@@ -49,7 +49,7 @@ def get_edge_nodes(
 def post_edge_node(
     payload: EdgeNodeCreate,
     db: Session = Depends(get_db),
-    _: object = Depends(require_permission("devices:view")),
+    _: object = Depends(require_permission("devices:manage")),
 ) -> EdgeNodeRead:
     try:
         edge_node = create_edge_node(db, payload)
@@ -63,7 +63,7 @@ def patch_edge_node(
     edge_node_id: int,
     payload: EdgeNodeUpdate,
     db: Session = Depends(get_db),
-    _: object = Depends(require_permission("devices:view")),
+    _: object = Depends(require_permission("devices:manage")),
 ) -> EdgeNodeRead:
     try:
         edge_node = update_edge_node(db, edge_node_id, payload)
@@ -78,7 +78,7 @@ def patch_edge_node(
 def remove_edge_node(
     edge_node_id: int,
     db: Session = Depends(get_db),
-    _: object = Depends(require_permission("devices:view")),
+    _: object = Depends(require_permission("devices:manage")),
 ) -> Response:
     try:
         delete_edge_node(db, edge_node_id)
@@ -99,7 +99,7 @@ def get_cameras(
 def post_camera(
     payload: CameraCreate,
     db: Session = Depends(get_db),
-    _: object = Depends(require_permission("devices:view")),
+    _: object = Depends(require_permission("devices:manage")),
 ) -> CameraRead:
     try:
         camera = create_camera(db, payload)
@@ -115,7 +115,7 @@ def patch_camera(
     camera_id: int,
     payload: CameraUpdate,
     db: Session = Depends(get_db),
-    _: object = Depends(require_permission("devices:view")),
+    _: object = Depends(require_permission("devices:manage")),
 ) -> CameraRead:
     try:
         camera = update_camera(db, camera_id, payload)
@@ -130,7 +130,7 @@ def patch_camera(
 def remove_camera(
     camera_id: int,
     db: Session = Depends(get_db),
-    _: object = Depends(require_permission("devices:view")),
+    _: object = Depends(require_permission("devices:manage")),
 ) -> Response:
     try:
         delete_camera(db, camera_id)
@@ -151,7 +151,7 @@ def get_stream_sessions(
 def start_camera(
     camera_id: int,
     db: Session = Depends(get_db),
-    _: object = Depends(require_permission("devices:view")),
+    _: object = Depends(require_permission("devices:manage")),
 ) -> StreamSessionRead:
     try:
         stream_session = start_stream_session(db, camera_id)
@@ -164,7 +164,7 @@ def start_camera(
 def stop_camera(
     camera_id: int,
     db: Session = Depends(get_db),
-    _: object = Depends(require_permission("devices:view")),
+    _: object = Depends(require_permission("devices:manage")),
 ) -> StreamSessionRead:
     try:
         stream_session = stop_stream_session(db, camera_id)

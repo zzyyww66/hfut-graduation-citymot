@@ -9,8 +9,8 @@ PHASE_ONE_TRACKING_BASELINE: Final[dict[str, str]] = {
     "tracker_config": "boxmot/configs/trackers/bytetrack_dual_tuned.yaml",
 }
 
-DUKE_DEMO_CAMERA_IDS: Final[tuple[str, ...]] = tuple(
-    f"duke-{camera_index:02d}" for camera_index in range(1, 9)
+DEMO_CAMERA_IDS: Final[tuple[str, ...]] = tuple(
+    f"demo-{camera_index:02d}" for camera_index in range(1, 17)
 )
 
 
@@ -25,17 +25,17 @@ def build_phase_one_contract() -> dict[str, dict[str, str | int | list[str]]]:
     return {
         "tracking_baseline": dict(PHASE_ONE_TRACKING_BASELINE),
         "demo_dataset": {
-            "dataset": "DukeMTMC",
+            "dataset": "user_provided_multi_camera",
             "mode": "simulated_edge",
-            "channel_count": len(DUKE_DEMO_CAMERA_IDS),
-            "camera_ids": list(DUKE_DEMO_CAMERA_IDS),
+            "channel_count": len(DEMO_CAMERA_IDS),
+            "camera_ids": list(DEMO_CAMERA_IDS),
             "video_root_policy": "runtime-configured",
         },
     }
 
 
 __all__: Sequence[str] = [
-    "DUKE_DEMO_CAMERA_IDS",
+    "DEMO_CAMERA_IDS",
     "PHASE_ONE_TRACKING_BASELINE",
     "build_phase_one_contract",
 ]

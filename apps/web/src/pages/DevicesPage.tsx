@@ -27,7 +27,10 @@ import type {
 
 type DevicesPageProps = {
   accessToken: string;
+  canManageDevices: boolean;
 };
+
+const RUNTIME_REFRESH_INTERVAL_MS = 1000;
 
 const EDGE_NODE_TYPE_LABELS: Record<EdgeNodeType, string> = {
   simulated_edge: "Simulated edge",
@@ -93,7 +96,7 @@ function upsertStreamSession(
   return [nextSession, ...remainingSessions];
 }
 
-export function DevicesPage({ accessToken }: DevicesPageProps) {
+export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps) {
   const [edgeNodes, setEdgeNodes] = useState<EdgeNode[]>([]);
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [streamSessions, setStreamSessions] = useState<StreamSession[]>([]);
@@ -109,6 +112,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
   const [edgeNodeDraft, setEdgeNodeDraft] = useState<EdgeNodeCreate>(createEmptyEdgeNodeDraft);
   const [cameraDraft, setCameraDraft] = useState<CameraCreate>(createEmptyCameraDraft);
   const controlsDisabled = isLoading;
+  const mutationControlsDisabled = controlsDisabled || !canManageDevices;
 
   async function loadSnapshot() {
     setPageError(null);
@@ -129,9 +133,38 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
     }
   }
 
+  async function refreshRuntimeSnapshot() {
+    try {
+      const [nextCameras, nextStreamSessions] = await Promise.all([
+        listCameras({ accessToken }),
+        listStreamSessions({ accessToken }),
+      ]);
+      setCameras(nextCameras.sort(compareByName));
+      setStreamSessions(nextStreamSessions);
+      setPageError(null);
+    } catch (error) {
+      setPageError(formatErrorMessage(error));
+    }
+  }
+
   useEffect(() => {
+    setIsLoading(true);
     void loadSnapshot();
   }, [accessToken]);
+
+  useEffect(() => {
+    if (isLoading) {
+      return undefined;
+    }
+
+    const intervalId = window.setInterval(() => {
+      void refreshRuntimeSnapshot();
+    }, RUNTIME_REFRESH_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [accessToken, isLoading]);
 
   const edgeNodeNameById = useMemo(
     () =>
@@ -412,6 +445,11 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
       {actionFeedback ? (
         <p className="devices-feedback devices-feedback--info">{actionFeedback}</p>
       ) : null}
+      {!canManageDevices ? (
+        <p className="devices-feedback devices-feedback--info">
+          Read-only access
+        </p>
+      ) : null}
 
       <div className="devices-layout">
         <section className="devices-panel">
@@ -429,7 +467,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <input
                 className="devices-input"
                 disabled={
-                  controlsDisabled || isEdgeNodeSubmitting || editingEdgeNodeId !== null
+                  mutationControlsDisabled || isEdgeNodeSubmitting || editingEdgeNodeId !== null
                 }
                 value={edgeNodeDraft.slug}
                 onChange={(event) =>
@@ -444,7 +482,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Edge node name</span>
               <input
                 className="devices-input"
-                disabled={controlsDisabled || isEdgeNodeSubmitting}
+                disabled={mutationControlsDisabled || isEdgeNodeSubmitting}
                 value={edgeNodeDraft.name}
                 onChange={(event) =>
                   setEdgeNodeDraft((current) => ({
@@ -458,7 +496,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Node type</span>
               <select
                 className="devices-input"
-                disabled={controlsDisabled || isEdgeNodeSubmitting}
+                disabled={mutationControlsDisabled || isEdgeNodeSubmitting}
                 value={edgeNodeDraft.node_type}
                 onChange={(event) =>
                   setEdgeNodeDraft((current) => ({
@@ -478,7 +516,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Edge node description</span>
               <input
                 className="devices-input"
-                disabled={controlsDisabled || isEdgeNodeSubmitting}
+                disabled={mutationControlsDisabled || isEdgeNodeSubmitting}
                 value={edgeNodeDraft.description ?? ""}
                 onChange={(event) =>
                   setEdgeNodeDraft((current) => ({
@@ -494,6 +532,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                 type="button"
                 disabled={
                   controlsDisabled ||
+                  !canManageDevices ||
                   isEdgeNodeSubmitting ||
                   edgeNodeDraft.slug.trim().length === 0 ||
                   edgeNodeDraft.name.trim().length === 0
@@ -514,7 +553,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                 <button
                   className="session-button session-button--secondary"
                   type="button"
-                  disabled={controlsDisabled || isEdgeNodeSubmitting}
+                  disabled={mutationControlsDisabled || isEdgeNodeSubmitting}
                   onClick={resetEdgeNodeDraft}
                 >
                   Cancel edge node edit
@@ -543,7 +582,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                     <button
                       className="session-button session-button--secondary"
                       type="button"
-                      disabled={controlsDisabled || isRowActionPending}
+                      disabled={mutationControlsDisabled || isRowActionPending}
                       onClick={() => {
                         beginEdgeNodeEdit(edgeNode);
                       }}
@@ -553,7 +592,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                     <button
                       className="session-button session-button--secondary"
                       type="button"
-                      disabled={controlsDisabled || isRowActionPending}
+                      disabled={mutationControlsDisabled || isRowActionPending}
                       onClick={() => {
                         void handleDeleteEdgeNode(edgeNode);
                       }}
@@ -584,7 +623,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Camera slug</span>
               <input
                 className="devices-input"
-                disabled={controlsDisabled || isCameraSubmitting || editingCameraId !== null}
+                disabled={mutationControlsDisabled || isCameraSubmitting || editingCameraId !== null}
                 value={cameraDraft.slug}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -598,7 +637,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Camera name</span>
               <input
                 className="devices-input"
-                disabled={controlsDisabled || isCameraSubmitting}
+                disabled={mutationControlsDisabled || isCameraSubmitting}
                 value={cameraDraft.name}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -612,7 +651,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Assigned edge node</span>
               <select
                 className="devices-input"
-                disabled={controlsDisabled || isCameraSubmitting}
+                disabled={mutationControlsDisabled || isCameraSubmitting}
                 value={cameraDraft.edge_node_id === null ? "" : String(cameraDraft.edge_node_id)}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -634,7 +673,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Source type</span>
               <select
                 className="devices-input"
-                disabled={controlsDisabled || isCameraSubmitting}
+                disabled={mutationControlsDisabled || isCameraSubmitting}
                 value={cameraDraft.source_type}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -654,7 +693,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
               <span>Source URI</span>
               <input
                 className="devices-input"
-                disabled={controlsDisabled || isCameraSubmitting}
+                disabled={mutationControlsDisabled || isCameraSubmitting}
                 value={cameraDraft.source_uri}
                 onChange={(event) =>
                   setCameraDraft((current) => ({
@@ -670,6 +709,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                 type="button"
                 disabled={
                   controlsDisabled ||
+                  !canManageDevices ||
                   isCameraSubmitting ||
                   cameraDraft.slug.trim().length === 0 ||
                   cameraDraft.name.trim().length === 0 ||
@@ -691,7 +731,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                 <button
                   className="session-button session-button--secondary"
                   type="button"
-                  disabled={controlsDisabled || isCameraSubmitting}
+                  disabled={mutationControlsDisabled || isCameraSubmitting}
                   onClick={resetCameraDraft}
                 >
                   Cancel camera edit
@@ -766,7 +806,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                     <button
                       className="session-button session-button--secondary"
                       type="button"
-                      disabled={controlsDisabled || isActionPending || isRunning}
+                      disabled={mutationControlsDisabled || isActionPending || isRunning}
                       onClick={() => {
                         beginCameraEdit(camera);
                       }}
@@ -776,7 +816,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                     <button
                       className="session-button session-button--secondary"
                       type="button"
-                      disabled={controlsDisabled || isActionPending || isRunning}
+                      disabled={mutationControlsDisabled || isActionPending || isRunning}
                       onClick={() => {
                         void handleDeleteCamera(camera);
                       }}
@@ -786,7 +826,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                     <button
                       className="session-button"
                       type="button"
-                      disabled={controlsDisabled || isActionPending || isRunning}
+                      disabled={mutationControlsDisabled || isActionPending || isRunning}
                       onClick={() => {
                         void handleStartSession(camera);
                       }}
@@ -798,7 +838,7 @@ export function DevicesPage({ accessToken }: DevicesPageProps) {
                     <button
                       className="session-button session-button--secondary"
                       type="button"
-                      disabled={controlsDisabled || isActionPending || !isRunning}
+                      disabled={mutationControlsDisabled || isActionPending || !isRunning}
                       onClick={() => {
                         void handleStopSession(camera);
                       }}

@@ -141,8 +141,10 @@ def stop_stream_session(db: Session, camera_id: int) -> StreamSession:
 
     runtime_manager.stop_session(camera.id)
     _collapse_active_stream_sessions(db, camera, keep_active=False)
+    db.commit()
+    db.refresh(stream_session)
     camera.status = "stopped"
-    camera.last_error = None
+    camera.last_error = stream_session.last_error
     db.add(camera)
     db.commit()
     db.refresh(stream_session)

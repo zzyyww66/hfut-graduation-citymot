@@ -23,7 +23,7 @@ def meta() -> dict[str, object]:
     response: dict[str, object] = {
         "app_name": settings.app_name,
         "api_prefix": settings.api_prefix,
-        "phase": "phase-1-foundation",
+        "phase": "phase-3-device-ingestion",
         "sections": [
             "overview",
             "realtime",

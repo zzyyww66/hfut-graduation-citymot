@@ -10,6 +10,7 @@ from tests.system.test_auth_api import (
     bearer_headers,
     build_client_with_seeded_canonical_roles,
     seed_canonical_role_user,
+    seed_user,
 )
 
 
@@ -159,6 +160,63 @@ def test_devices_routes_require_devices_view_permission(
     response = client.get("/api/v1/devices/edge-nodes", headers=bearer_headers(access_token))
 
     assert response.status_code == 403
+
+
+def test_device_viewers_can_read_but_cannot_mutate_device_resources(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    video_file = tmp_path / "readonly-cam.mp4"
+    video_file.write_bytes(b"video")
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+    admin_headers = bearer_headers(access_token)
+
+    created_camera = client.post(
+        "/api/v1/devices/cameras",
+        headers=admin_headers,
+        json={
+            "slug": "readonly-cam",
+            "name": "Read Only Camera",
+            "source_type": "file",
+            "source_uri": str(video_file),
+        },
+    )
+    assert created_camera.status_code == 201
+
+    with SessionLocal() as session:
+        seed_user(
+            session,
+            email="device-viewer@citymot.io",
+            password="viewer-pass",
+            display_name="Device Viewer",
+            permission_slugs=["devices:view"],
+            role_slug="device_viewer",
+            role_name="Device Viewer",
+        )
+
+    viewer_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "device-viewer@citymot.io", "password": "viewer-pass"},
+    )
+    assert viewer_login.status_code == 200
+    viewer_headers = bearer_headers(str(viewer_login.json()["access_token"]))
+
+    list_response = client.get("/api/v1/devices/cameras", headers=viewer_headers)
+    assert list_response.status_code == 200
+    assert [camera["slug"] for camera in list_response.json()] == ["readonly-cam"]
+
+    create_response = client.post(
+        "/api/v1/devices/edge-nodes",
+        headers=viewer_headers,
+        json={"slug": "should-fail", "name": "Should Fail", "node_type": "single_machine"},
+    )
+    assert create_response.status_code == 403
+
+    start_response = client.post(
+        f"/api/v1/devices/cameras/{created_camera.json()['id']}/start",
+        headers=viewer_headers,
+    )
+    assert start_response.status_code == 403
 
 
 def test_create_camera_rejects_missing_edge_node(

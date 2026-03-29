@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from itertools import chain
 from pathlib import Path
+from threading import Lock, Thread
 
 from boxmot.utils.dataloaders.video import LazyDataLoader
 
@@ -32,6 +33,13 @@ class SourceProbe:
     stream: Iterator[object] | None = None
 
 
+@dataclass
+class _ThreadedProbeAttempt:
+    thread: Thread
+    probe: SourceProbe | None = None
+    error: Exception | None = None
+
+
 class SourceAdapter(ABC):
     source_type: str
 
@@ -50,6 +58,9 @@ class SourceAdapter(ABC):
                 last_error=normalized_source.last_error,
             )
 
+        return self._probe_source(normalized_source)
+
+    def _probe_source(self, normalized_source: NormalizedSource) -> SourceProbe:
         stream = iter(LazyDataLoader(normalized_source.resolved_uri))
         first_frame = next(stream, None)
         if first_frame is None:
@@ -142,6 +153,10 @@ class SimulatedEdgeSourceAdapter(SourceAdapter):
 class RtspSourceAdapter(SourceAdapter):
     source_type = "rtsp"
 
+    def __init__(self) -> None:
+        self._probe_lock = Lock()
+        self._probe_attempts: dict[str, _ThreadedProbeAttempt] = {}
+
     def normalize(self, camera: Camera) -> NormalizedSource:
         settings = get_settings()
         resolved_uri = camera.source_uri.strip()
@@ -154,6 +169,29 @@ class RtspSourceAdapter(SourceAdapter):
             connect_timeout_seconds=settings.rtsp_connect_timeout_seconds,
         )
 
+    def probe(self, normalized_source: NormalizedSource) -> SourceProbe:
+        if normalized_source.health_state != "healthy":
+            return super().probe(normalized_source)
+
+        timeout_seconds = normalized_source.connect_timeout_seconds
+        if timeout_seconds is None:
+            return self._probe_source(normalized_source)
+
+        probe_attempt = self._get_or_start_probe_attempt(normalized_source)
+        probe_attempt.thread.join(timeout=timeout_seconds)
+        if probe_attempt.thread.is_alive():
+            return self._timeout_probe(normalized_source, timeout_seconds)
+
+        self._clear_probe_attempt(normalized_source.resolved_uri, probe_attempt)
+        if probe_attempt.error is not None:
+            return SourceProbe(
+                health_state="rtsp_unavailable",
+                last_error=str(probe_attempt.error),
+            )
+        if probe_attempt.probe is None:
+            return self._unavailable_probe(normalized_source)
+        return probe_attempt.probe
+
     def exhausted_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
         return SourceProbe(
             health_state="rtsp_unavailable",
@@ -164,6 +202,54 @@ class RtspSourceAdapter(SourceAdapter):
         return SourceProbe(
             health_state="rtsp_unavailable",
             last_error=f"RTSP source could not be opened: {normalized_source.resolved_uri}",
+        )
+
+    def _get_or_start_probe_attempt(
+        self, normalized_source: NormalizedSource
+    ) -> _ThreadedProbeAttempt:
+        with self._probe_lock:
+            existing_attempt = self._probe_attempts.get(normalized_source.resolved_uri)
+            if existing_attempt is not None:
+                return existing_attempt
+
+            def run_probe() -> None:
+                try:
+                    probe_attempt.probe = self._probe_source(normalized_source)
+                except Exception as error:  # pragma: no cover - defensive path
+                    probe_attempt.error = error
+
+            probe_attempt = _ThreadedProbeAttempt(
+                thread=Thread(
+                    target=run_probe,
+                    name=f"citymot-rtsp-probe-{hash(normalized_source.resolved_uri)}",
+                    daemon=True,
+                )
+            )
+            self._probe_attempts[normalized_source.resolved_uri] = probe_attempt
+            probe_attempt.thread.start()
+            return probe_attempt
+
+    def _clear_probe_attempt(
+        self,
+        resolved_uri: str,
+        probe_attempt: _ThreadedProbeAttempt,
+        *,
+        allow_inflight: bool = False,
+    ) -> None:
+        with self._probe_lock:
+            current_attempt = self._probe_attempts.get(resolved_uri)
+            if current_attempt is probe_attempt and (allow_inflight or not probe_attempt.thread.is_alive()):
+                self._probe_attempts.pop(resolved_uri, None)
+
+    def _timeout_probe(
+        self, normalized_source: NormalizedSource, timeout_seconds: int
+    ) -> SourceProbe:
+        return SourceProbe(
+            health_state="rtsp_unavailable",
+            last_error=(
+                "RTSP source timed out after "
+                f"{timeout_seconds} seconds: {normalized_source.resolved_uri}"
+            ),
         )
 
 

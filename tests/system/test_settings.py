@@ -29,7 +29,7 @@ def test_settings_defaults_ignore_env_file(monkeypatch, tmp_path):
     assert settings.database_url.startswith("postgresql+psycopg://")
     assert settings.redis_url == "redis://localhost:6379/0"
     assert settings.recordings_root == Path("runtime/recordings")
-    assert settings.simulated_edge_root == Path("runtime/demo/duke")
+    assert settings.simulated_edge_root == Path("runtime/demo/streams")
     assert settings.ui_origin == "http://localhost:5173"
     assert settings.timezone == "UTC"
     assert settings.rtsp_connect_timeout_seconds == 10

@@ -98,7 +98,7 @@ SESSION_STATUSES = ("idle", "starting", "running", "degraded", "stopped", "faile
 ```
 
 ```python
-DEFAULT_SIMULATED_EDGE_ROOT = "runtime/demo/duke"
+DEFAULT_SIMULATED_EDGE_ROOT = "runtime/demo/streams"
 DEFAULT_RTSP_CONNECT_TIMEOUT_SECONDS = 10
 DEFAULT_STREAM_RECONNECT_BACKOFF_SECONDS = 5
 ```
@@ -145,7 +145,7 @@ def test_phase_three_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 
     settings = Settings(_env_file=None)
 
-    assert settings.simulated_edge_root == Path("runtime/demo/duke")
+    assert settings.simulated_edge_root == Path("runtime/demo/streams")
     assert settings.rtsp_connect_timeout_seconds == 10
     assert settings.stream_reconnect_backoff_seconds == 5
 
@@ -201,7 +201,7 @@ Expected:
 # apps/api/settings.py
 class Settings(BaseSettings):
     ...
-    simulated_edge_root: Path = Field(default_factory=lambda: Path("runtime/demo/duke"))
+    simulated_edge_root: Path = Field(default_factory=lambda: Path("runtime/demo/streams"))
     rtsp_connect_timeout_seconds: int = 10
     stream_reconnect_backoff_seconds: int = 5
 ```
@@ -355,7 +355,7 @@ def upgrade() -> None:
 
 ```dotenv
 # .env.system.example
-CITYMOT_SIMULATED_EDGE_ROOT=runtime/demo/duke
+CITYMOT_SIMULATED_EDGE_ROOT=runtime/demo/streams
 CITYMOT_RTSP_CONNECT_TIMEOUT_SECONDS=10
 CITYMOT_STREAM_RECONNECT_BACKOFF_SECONDS=5
 ```
@@ -417,7 +417,7 @@ def configured_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
 def test_file_camera_session_starts_running(
     configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    video_file = tmp_path / "duke-01.mp4"
+    video_file = tmp_path / "demo-01.mp4"
     video_file.write_bytes(b"fake-video")
 
     with SessionLocal() as session:
@@ -446,13 +446,13 @@ def test_missing_simulated_edge_source_starts_degraded(
     monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(tmp_path / "demo"))
 
     with SessionLocal() as session:
-        edge_node = EdgeNode(slug="duke-node", name="Duke Node", node_type="simulated_edge")
+        edge_node = EdgeNode(slug="demo-node", name="Demo Node", node_type="simulated_edge")
         camera = Camera(
-            slug="duke-01",
-            name="Duke 01",
+            slug="demo-01",
+            name="Demo 01",
             edge_node=edge_node,
             source_type="simulated_edge",
-            source_uri="duke-01.mp4",
+            source_uri="demo-01.mp4",
         )
         session.add_all([edge_node, camera])
         session.commit()
@@ -462,13 +462,13 @@ def test_missing_simulated_edge_source_starts_degraded(
         assert stream_session.status == "degraded"
         assert stream_session.health_state == "waiting_for_source"
         assert stream_session.reconnect_attempts == 1
-        assert "duke-01.mp4" in stream_session.last_error
+        assert "demo-01.mp4" in stream_session.last_error
 
 
 def test_stop_stream_session_marks_latest_running_session_stopped(
     configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    video_file = tmp_path / "duke-02.mp4"
+    video_file = tmp_path / "demo-02.mp4"
     video_file.write_bytes(b"fake-video")
 
     with SessionLocal() as session:

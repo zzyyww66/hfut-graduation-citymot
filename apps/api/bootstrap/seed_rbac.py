@@ -15,6 +15,7 @@ ROLE_PERMISSION_MAP = {
         "history:view",
         "algorithm_lab:view",
         "devices:view",
+        "devices:manage",
         "system:view",
         "users:manage",
         "roles:manage",

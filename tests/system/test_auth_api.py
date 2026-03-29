@@ -26,6 +26,7 @@ ADMIN_PERMISSION_SLUGS = [
     "history:view",
     "algorithm_lab:view",
     "devices:view",
+    "devices:manage",
     "system:view",
 ]
 

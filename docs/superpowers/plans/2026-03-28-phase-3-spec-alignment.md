@@ -27,7 +27,7 @@
 
 **Locked non-goals:**
 - Do not simplify into:
-  - separate hard-coded Duke path logic and separate RTSP logic
+  - separate hard-coded local-video path logic and separate RTSP logic
 
 ## File Structure Map
 

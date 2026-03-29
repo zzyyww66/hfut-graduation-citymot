@@ -58,7 +58,7 @@ def test_phase_three_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 
     settings = Settings(_env_file=None)
 
-    assert settings.simulated_edge_root == Path("runtime/demo/duke")
+    assert settings.simulated_edge_root == Path("runtime/demo/streams")
     assert settings.rtsp_connect_timeout_seconds == 10
     assert settings.stream_reconnect_backoff_seconds == 5
     assert settings.stream_health_poll_interval_seconds == 1.0
@@ -179,7 +179,7 @@ def test_phase_three_deleting_camera_removes_stream_sessions(
                 slug="cam-01",
                 name="Camera 01",
                 source_type="file",
-                source_uri="runtime/demo/duke/cam-01.mp4",
+                source_uri="runtime/demo/streams/cam-01.mp4",
             )
             camera.stream_sessions.append(
                 StreamSession(

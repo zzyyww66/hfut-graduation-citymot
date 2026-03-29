@@ -23,9 +23,9 @@ function renderPlaceholderPage(section: ShellSection) {
   );
 }
 
-function renderSection(section: ShellSection, accessToken: string) {
+function renderSection(section: ShellSection, accessToken: string, canManageDevices: boolean) {
   if (section.key === "devices") {
-    return <DevicesPage accessToken={accessToken} />;
+    return <DevicesPage accessToken={accessToken} canManageDevices={canManageDevices} />;
   }
 
   return renderPlaceholderPage(section);
@@ -64,6 +64,7 @@ export function AppRoutes() {
   const hasVisibleSections = visibleSections.length > 0;
   const defaultPath = getDefaultShellPath(session?.sections ?? []);
   const accessToken = session?.access_token ?? "";
+  const canManageDevices = session?.permissions.includes("devices:manage") ?? false;
 
   return (
     <Routes>
@@ -76,13 +77,13 @@ export function AppRoutes() {
             <Route
               key={section.path}
               index
-              element={renderSection(section, accessToken)}
+              element={renderSection(section, accessToken, canManageDevices)}
             />
           ) : (
             <Route
               key={section.path}
               path={section.path}
-              element={renderSection(section, accessToken)}
+              element={renderSection(section, accessToken, canManageDevices)}
             />
           ),
         )}

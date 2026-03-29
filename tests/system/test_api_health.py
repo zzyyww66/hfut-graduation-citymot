@@ -25,7 +25,7 @@ def test_health_endpoint_returns_system_status(monkeypatch):
     }
 
 
-def test_meta_endpoint_returns_phase_one_navigation():
+def test_meta_endpoint_returns_current_phase_navigation():
     client, settings = build_client()
 
     response = client.get(f"{settings.api_prefix}/meta")
@@ -34,7 +34,7 @@ def test_meta_endpoint_returns_phase_one_navigation():
     assert response.json() == {
         "app_name": settings.app_name,
         "api_prefix": settings.api_prefix,
-        "phase": "phase-1-foundation",
+        "phase": "phase-3-device-ingestion",
         "sections": [
             "overview",
             "realtime",
@@ -50,18 +50,26 @@ def test_meta_endpoint_returns_phase_one_navigation():
             "tracker_config": "boxmot/configs/trackers/bytetrack_dual_tuned.yaml",
         },
         "demo_dataset": {
-            "dataset": "DukeMTMC",
+            "dataset": "user_provided_multi_camera",
             "mode": "simulated_edge",
-            "channel_count": 8,
+            "channel_count": 16,
             "camera_ids": [
-                "duke-01",
-                "duke-02",
-                "duke-03",
-                "duke-04",
-                "duke-05",
-                "duke-06",
-                "duke-07",
-                "duke-08",
+                "demo-01",
+                "demo-02",
+                "demo-03",
+                "demo-04",
+                "demo-05",
+                "demo-06",
+                "demo-07",
+                "demo-08",
+                "demo-09",
+                "demo-10",
+                "demo-11",
+                "demo-12",
+                "demo-13",
+                "demo-14",
+                "demo-15",
+                "demo-16",
             ],
             "video_root_policy": "runtime-configured",
         },

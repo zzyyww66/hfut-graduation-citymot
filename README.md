@@ -125,8 +125,8 @@ Phase 3 activates `/devices` as the first operational workspace in the web shell
 ## Phase 1 Frozen Defaults
 
 - Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_dual_tuned.yaml`.
-- Duke demo convention: 8 simulated-edge replay channels named `duke-01` through `duke-08`.
-- Duke demo video roots stay runtime-configured; Phase 1 does not hard-code dataset paths into platform boot code.
+- Demo stream convention: 16 simulated-edge replay channels named `demo-01` through `demo-16`, mapped to user-provided video streams.
+- Demo video roots stay runtime-configured; Phase 1 does not hard-code local video dataset paths into platform boot code.
 - These defaults are also exposed through `GET /api/v1/meta` so later phases reuse one canonical platform contract.
 
 ## 💻 CLI

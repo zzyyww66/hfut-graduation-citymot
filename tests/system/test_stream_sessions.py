@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 import time
 
 import pytest
@@ -11,6 +12,7 @@ from sqlalchemy import select
 from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.db.session import SessionLocal, configure_session_local
 from apps.api.devices import adapters as device_adapters
+from apps.api.devices import runtime as device_runtime
 from apps.api.devices import session_service
 from apps.api.devices.runtime import get_ingestion_runtime_manager, reset_ingestion_runtime_manager
 from apps.api.devices.session_service import start_stream_session, stop_stream_session
@@ -106,7 +108,7 @@ def test_file_camera_session_starts_running(configured_db: str, tmp_path: Path) 
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
-    video_file = tmp_path / "duke-01.mp4"
+    video_file = tmp_path / "demo-01.mp4"
     video_file.write_bytes(b"fake-video")
 
     try:
@@ -146,7 +148,7 @@ def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_
 
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
-    video_file = tmp_path / "duke-01-retry.mp4"
+    video_file = tmp_path / "demo-01-retry.mp4"
     video_file.write_bytes(b"fake-video")
 
     try:
@@ -175,7 +177,7 @@ def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_
 
 
 def test_start_repairs_duplicate_active_sessions(configured_db: str, tmp_path: Path) -> None:
-    video_file = tmp_path / "duke-01-duplicate-start.mp4"
+    video_file = tmp_path / "demo-01-duplicate-start.mp4"
     video_file.write_bytes(b"fake-video")
     older_started_at = datetime.now(UTC) - timedelta(minutes=2)
     newer_started_at = older_started_at + timedelta(minutes=1)
@@ -241,13 +243,13 @@ def test_missing_simulated_edge_source_starts_degraded(
     get_settings.cache_clear()
 
     with SessionLocal() as session:
-        edge_node = EdgeNode(slug="duke-node", name="Duke Node", node_type="simulated_edge")
+        edge_node = EdgeNode(slug="demo-node", name="Demo Node", node_type="simulated_edge")
         camera = Camera(
-            slug="duke-01",
-            name="Duke 01",
+            slug="demo-01",
+            name="Demo 01",
             edge_node=edge_node,
             source_type="simulated_edge",
-            source_uri="duke-01.mp4",
+            source_uri="demo-01.mp4",
         )
         session.add_all([edge_node, camera])
         session.commit()
@@ -258,11 +260,11 @@ def test_missing_simulated_edge_source_starts_degraded(
         assert stream_session.health_state == "waiting_for_source"
         assert stream_session.reconnect_attempts == 1
         assert stream_session.reconnect_backoff_seconds == 5
-        assert "duke-01.mp4" in stream_session.last_error
+        assert "demo-01.mp4" in stream_session.last_error
         assert stream_session.normalized_source["source_type"] == "simulated_edge"
 
 
-@pytest.mark.parametrize("unsafe_source_uri", ["/tmp/duke-unsafe.mp4", "../outside/duke-unsafe.mp4"])
+@pytest.mark.parametrize("unsafe_source_uri", ["/tmp/demo-unsafe.mp4", "../outside/demo-unsafe.mp4"])
 def test_unsafe_simulated_edge_source_stays_within_configured_root(
     configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unsafe_source_uri: str
 ) -> None:
@@ -332,6 +334,139 @@ def test_rtsp_camera_session_normalizes_uri_and_timeout_metadata(
         assert stream_session.normalized_source["source_type"] == "rtsp"
         assert stream_session.normalized_source["resolved_uri"] == "rtsp://camera.example/live/main"
         assert stream_session.normalized_source["connect_timeout_seconds"] == 17
+
+
+def test_rtsp_camera_session_probe_respects_connect_timeout(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CITYMOT_RTSP_CONNECT_TIMEOUT_SECONDS", "1")
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+
+    class SlowRtspLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            time.sleep(2.0)
+            yield {"source": self.source}
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", SlowRtspLoader)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="slow-rtsp-node", name="Slow RTSP Node", node_type="remote_edge")
+        camera = Camera(
+            slug="slow-rtsp-cam-01",
+            name="Slow RTSP Camera 01",
+            edge_node=edge_node,
+            source_type="rtsp",
+            source_uri="rtsp://camera.example/live/slow",
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started_at = time.monotonic()
+        stream_session = start_stream_session(session, camera.id)
+        elapsed_seconds = time.monotonic() - started_at
+
+        assert elapsed_seconds < 1.5
+        assert stream_session.status == "degraded"
+        assert stream_session.health_state == "rtsp_unavailable"
+        assert "timed out" in (stream_session.last_error or "")
+
+
+def test_rtsp_runtime_reuses_inflight_probe_after_timeout_until_probe_finishes(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CITYMOT_RTSP_CONNECT_TIMEOUT_SECONDS", "1")
+    monkeypatch.setenv("CITYMOT_STREAM_RECONNECT_BACKOFF_SECONDS", "1")
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+
+    loader_attempts: list[str] = []
+    release_probe = Event()
+
+    class HangingRtspLoader:
+        def __init__(self, source: str) -> None:
+            loader_attempts.append(source)
+            self.source = source
+
+        def __iter__(self):
+            release_probe.wait(timeout=5.0)
+            if False:
+                yield {"source": self.source}
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", HangingRtspLoader)
+
+    try:
+        with SessionLocal() as session:
+            edge_node = EdgeNode(slug="reprobe-rtsp-node", name="Reprobe RTSP Node", node_type="remote_edge")
+            camera = Camera(
+                slug="reprobe-rtsp-cam-01",
+                name="Reprobe RTSP Camera 01",
+                edge_node=edge_node,
+                source_type="rtsp",
+                source_uri="rtsp://camera.example/live/reprobe",
+            )
+            session.add_all([edge_node, camera])
+            session.commit()
+
+            stream_session = start_stream_session(session, camera.id)
+
+            degraded = wait_for_stream_session(
+                stream_session.id,
+                lambda current: current.status == "degraded" and current.reconnect_attempts >= 2,
+                timeout_seconds=3.0,
+            )
+
+            assert degraded.health_state == "rtsp_unavailable"
+            assert len(loader_attempts) == 1
+    finally:
+        release_probe.set()
+
+
+def test_stop_stream_session_preserves_last_failure_reason_and_logs_it(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    simulated_root = tmp_path / "demo"
+    monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(simulated_root))
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+    warning_messages: list[str] = []
+
+    def capture_warning(message: str, *args: object, **_: object) -> None:
+        warning_messages.append(message % args if args else message)
+
+    monkeypatch.setattr(device_runtime.LOGGER, "warning", capture_warning)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="demo-stop-node", name="Demo Stop Node", node_type="simulated_edge")
+        camera = Camera(
+            slug="demo-stop-cam-01",
+            name="Demo Stop Camera 01",
+            edge_node=edge_node,
+            source_type="simulated_edge",
+            source_uri="missing/demo-stop-cam-01.mp4",
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        failure_reason = started.last_error
+
+        assert started.status == "degraded"
+        assert failure_reason is not None
+
+        stopped = stop_stream_session(session, camera.id)
+        session.refresh(stopped)
+        session.refresh(camera)
+
+        assert stopped.status == "stopped"
+        assert stopped.last_error == failure_reason
+        assert camera.last_error == failure_reason
+        assert any(failure_reason in message for message in warning_messages)
 
 
 def test_start_stream_session_launches_runtime_and_records_heartbeat(
@@ -443,10 +578,59 @@ def test_runtime_updates_reconnect_state_when_a_started_source_runs_dry(
         assert get_ingestion_runtime_manager().has_active_session(camera.id)
 
 
+def test_runtime_waits_for_reconnect_backoff_between_probe_attempts(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    monkeypatch.setenv("CITYMOT_STREAM_RECONNECT_BACKOFF_SECONDS", "1")
+    get_settings.cache_clear()
+
+    probe_started_at: list[float] = []
+
+    class NoFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            probe_started_at.append(time.monotonic())
+            if False:
+                yield {"source": self.source}
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", NoFrameLoader)
+
+    video_file = tmp_path / "runtime-backoff.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="backoff-node", name="Backoff Node", node_type="single_machine")
+        camera = Camera(
+            slug="backoff-cam-01",
+            name="Backoff Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        retried = wait_for_stream_session(
+            started.id,
+            lambda current: current.status == "degraded" and current.reconnect_attempts >= 2,
+            timeout_seconds=3.0,
+        )
+
+        assert retried.status == "degraded"
+        assert len(probe_started_at) >= 2
+        assert probe_started_at[1] - probe_started_at[0] >= 0.9
+
+
 def test_stop_stream_session_marks_latest_running_session_stopped(
     configured_db: str, tmp_path: Path
 ) -> None:
-    video_file = tmp_path / "duke-02.mp4"
+    video_file = tmp_path / "demo-02.mp4"
     video_file.write_bytes(b"fake-video")
 
     with SessionLocal() as session:
@@ -474,7 +658,7 @@ def test_stop_stream_session_marks_latest_running_session_stopped(
 
 
 def test_stop_stream_session_closes_all_duplicate_active_rows(configured_db: str, tmp_path: Path) -> None:
-    video_file = tmp_path / "duke-02-duplicate-stop.mp4"
+    video_file = tmp_path / "demo-02-duplicate-stop.mp4"
     video_file.write_bytes(b"fake-video")
     older_started_at = datetime.now(UTC) - timedelta(minutes=2)
     newer_started_at = older_started_at + timedelta(minutes=1)

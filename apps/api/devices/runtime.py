@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from threading import Event, Lock, Thread
@@ -9,6 +10,8 @@ from sqlalchemy.orm import sessionmaker
 from apps.api.db.models.devices import Camera, StreamSession
 from apps.api.db.session import build_engine
 from apps.api.devices.adapters import NormalizedSource, SourceAdapter, SourceProbe
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,7 @@ class _SessionWorker:
             daemon=True,
         )
         self._reconnect_attempts = 0
+        self._last_error: str | None = None
         self._engine = build_engine(descriptor.database_url)
         self._session_factory = sessionmaker(
             bind=self._engine,
@@ -66,6 +70,8 @@ class _SessionWorker:
         last_heartbeat_at: datetime,
         stopped_at: datetime | None = None,
     ) -> None:
+        self._last_error = last_error
+
         with self._session_factory() as session:
             stream_session = session.get(StreamSession, self.descriptor.stream_session_id)
             camera = session.get(Camera, self.descriptor.camera_id)
@@ -90,9 +96,17 @@ class _SessionWorker:
             self._initial_state_ready.set()
 
     def _retry_delay_seconds(self) -> float:
-        return self.descriptor.health_poll_interval_seconds
+        return float(self.descriptor.reconnect_backoff_seconds)
 
     def _persist_probe(self, probe: SourceProbe, *, status: str) -> None:
+        if status == "degraded" and probe.last_error is not None:
+            LOGGER.warning(
+                "Camera %s stream session %s degraded: %s",
+                self.descriptor.camera_id,
+                self.descriptor.stream_session_id,
+                probe.last_error,
+            )
+
         self._persist_runtime_state(
             status=status,
             health_state=probe.health_state,
@@ -136,6 +150,11 @@ class _SessionWorker:
                 except Exception as error:  # pragma: no cover - defensive path
                     active_stream = None
                     self._reconnect_attempts += 1
+                    LOGGER.exception(
+                        "Camera %s stream session %s hit an unexpected runtime error",
+                        self.descriptor.camera_id,
+                        self.descriptor.stream_session_id,
+                    )
                     self._persist_runtime_state(
                         status="degraded",
                         health_state="source_unavailable",
@@ -161,7 +180,7 @@ class _SessionWorker:
             self._persist_runtime_state(
                 status="stopped",
                 health_state="stopped",
-                last_error=None,
+                last_error=self._last_error,
                 last_heartbeat_at=now,
                 stopped_at=now,
             )

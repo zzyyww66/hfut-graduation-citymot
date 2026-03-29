@@ -20,7 +20,7 @@ This design is intentionally more detailed than a high-level proposal. It is mea
 
 The following decisions were explicitly confirmed during brainstorming and are normative for this spec:
 
-- The eventual system should target architecture that can scale to roughly 16-24 concurrent camera channels, but the demo version will use Duke multi-camera 8-channel video.
+- The eventual system should target architecture that can scale to roughly 16-24 concurrent camera channels, and the final implementation target will use a user-provided 16-channel video set for the demo deployment.
 - Physical deployment for v1 is single-machine, but logical boundaries must allow later split into edge nodes and center services.
 - The center platform is pure web.
 - RBAC is required. v1 is not a single-user shortcut.
@@ -49,6 +49,7 @@ The current repository already provides substantial algorithm-side assets that t
 - Existing analysis utility for spatial prior visualization in `boxmot/utils/analysis/bytetrack_spatial_prior_vis.py`
 - Tracking and evaluation entry points in `boxmot/engine/cli.py` and `boxmot/engine/evaluator.py`
 - Unit tests covering entry gating, adaptive zones, recent-lost ReID, zombie rescue, and spatial prior behavior in `tests/unit/test_trackers.py`
+- The frozen system tracking baseline is `yolov8m_pretrain_crowdhuman` + `osnet_x0_25_msmt17` + `bytetrack` with `boxmot/configs/trackers/bytetrack_dual_tuned.yaml`.
 
 The system must be designed around these facts:
 
@@ -129,7 +130,7 @@ Responsibilities:
 Notes:
 
 - v1 may deploy this domain on the same machine as the center platform.
-- For defense/demo, Duke 8-channel video can be wrapped as multiple simulated edge nodes.
+- For defense/demo, the user-provided 16-channel video set can be wrapped as multiple simulated edge nodes.
 - For real deployment, one edge node may handle multiple cameras. The design does not assume one physical device per camera.
 
 ### 6.2 Center Platform Domain
@@ -716,7 +717,7 @@ Required validation should prove:
 
 Before calling the system thesis-ready, it must be possible to demonstrate:
 
-- Duke 8-channel simulated edge demo
+- user-provided 16-channel simulated edge demo
 - at least one real RTSP source ingest
 - continuous recording with searchable segments
 - realtime monitoring with a main analysis panel
@@ -741,7 +742,7 @@ Goal:
 Tasks:
 
 - freeze default model and tracker configuration
-- freeze Duke demo dataset conventions
+- freeze the user-provided 16-channel demo stream conventions
 - add top-level app and service boundaries
 - add unified configuration and environment setup
 - add migration framework and local deployment skeleton
@@ -796,7 +797,7 @@ Deliverable:
 
 Do not simplify into:
 
-- separate hard-coded Duke path logic and separate RTSP logic
+- separate hard-coded local-video path logic and separate RTSP logic
 
 ### Phase 4: Recording Segments and Time Index
 
@@ -824,19 +825,19 @@ Do not simplify into:
 
 Goal:
 
-- make Duke 8-camera replay behave like real edge-node output
+- make the user-provided 16-camera replay behave like real edge-node output
 
 Tasks:
 
 - define result upload protocol
-- implement Duke replay node
+- implement the 16-channel replay node for the user-provided video set
 - ingest detections, tracks, and events centrally
 - align timestamps with recording timeline
 - support idempotent writes
 
 Deliverable:
 
-- 8 simulated edge channels feed the center platform in realtime
+- 16 simulated edge channels feed the center platform in realtime
 
 Do not simplify into:
 
@@ -859,7 +860,7 @@ Tasks:
 
 Deliverable:
 
-- 8-channel realtime monitoring with a clear main analysis channel
+- 16-channel realtime monitoring with a clear main analysis channel
 
 Do not simplify into:
 

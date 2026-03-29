@@ -16,7 +16,7 @@ These rules are mandatory for Phase 1 implementation so the work does not drift 
 
 - `boxmot/` remains the algorithm package. Do not move tracker code into the new system layer.
 - New platform code lives under `apps/` and must depend on `boxmot/`, not the reverse.
-- Configuration must be centralized with a `CITYMOT_` env prefix. No ad hoc hard-coded Duke paths in platform boot code.
+- Configuration must be centralized with a `CITYMOT_` env prefix. No ad hoc hard-coded demo video dataset paths in platform boot code.
 - All timestamps and persisted time ranges must assume UTC internally, even if UI presentation changes later.
 - Phase 1 must not invent a separate demo-only stack. The same backend and frontend shell must serve both later simulated-edge and real-RTSP workflows.
 - Database and migration scaffolding must be present in Phase 1, even though most business tables arrive in later phases.

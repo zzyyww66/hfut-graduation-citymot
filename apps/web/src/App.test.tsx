@@ -38,7 +38,7 @@ function createSession(overrides: Partial<MockSession> = {}): MockSession {
       display_name: "River Operator",
       roles: ["operator"],
     },
-    permissions: ["overview:view", "devices:view"],
+    permissions: ["overview:view", "devices:view", "devices:manage"],
     sections: ["overview", "devices"] as SessionPayload["sections"],
     ...overrides,
   };

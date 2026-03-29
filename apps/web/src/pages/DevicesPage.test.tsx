@@ -68,7 +68,7 @@ function createSession(overrides: Partial<MockSession> = {}): MockSession {
       display_name: "System Admin",
       roles: ["system_admin"],
     },
-    permissions: ["overview:view", "devices:view"],
+    permissions: ["overview:view", "devices:view", "devices:manage"],
     sections: ["overview", "devices"],
     ...overrides,
   };
@@ -370,6 +370,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   resetApiRuntimeConfigForTests();
 });
 
@@ -503,6 +504,58 @@ describe("DevicesPage", () => {
     ).toBeInTheDocument();
   });
 
+  test("renders the devices workspace as read-only without device manage permission", async () => {
+    createDevicesFetchMock({
+      session: createSession({
+        user: {
+          id: 100,
+          email: "device-viewer@citymot.io",
+          display_name: "Device Viewer",
+          roles: ["device_viewer"],
+        },
+        permissions: ["devices:view"],
+        sections: ["devices"],
+      }),
+      cameras: [
+        {
+          id: 1,
+          slug: "readonly-cam",
+          name: "Read Only Camera",
+          edge_node_id: null,
+          source_type: "file",
+          source_uri: "/videos/readonly.mp4",
+          status: "idle",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-28T08:10:00Z",
+        },
+      ],
+    });
+
+    renderAppAtDevices(
+      createSession({
+        user: {
+          id: 100,
+          email: "device-viewer@citymot.io",
+          display_name: "Device Viewer",
+          roles: ["device_viewer"],
+        },
+        permissions: ["devices:view"],
+        sections: ["devices"],
+      }),
+    );
+
+    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+    await screen.findByText("Read Only Camera");
+
+    expect(screen.getByText("Read-only access")).toBeInTheDocument();
+    expect(screen.getByLabelText("Edge node slug")).toBeDisabled();
+    expect(screen.getByLabelText("Camera slug")).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Start session for Read Only Camera" }),
+    ).toBeDisabled();
+  });
+
   test("creates devices and starts then stops a camera session", async () => {
     createDevicesFetchMock();
 
@@ -576,6 +629,90 @@ describe("DevicesPage", () => {
     expect(within(dockCameraCard!).queryByText("healthy")).not.toBeInTheDocument();
     expect(within(dockCameraCard!).getAllByText("stopped")).not.toHaveLength(0);
     expect(within(dockCameraCard!).getByText("0")).toBeInTheDocument();
+  });
+
+  test("polls runtime state updates without resetting the initial page state", async () => {
+    const { fetchMock, state } = createDevicesFetchMock({
+      cameras: [
+        {
+          id: 7,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: null,
+          source_type: "rtsp",
+          source_uri: "rtsp://north-gate/live",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-28T08:05:00Z",
+        },
+      ],
+      streamSessions: [
+        {
+          id: 21,
+          camera_id: 7,
+          status: "running",
+          health_state: "healthy",
+          reconnect_attempts: 0,
+          reconnect_backoff_seconds: 15,
+          normalized_source: { resolved_uri: "rtsp://north-gate/live" },
+          last_error: null,
+          started_at: "2026-03-28T08:15:00Z",
+          last_heartbeat_at: "2026-03-28T08:15:05Z",
+          stopped_at: null,
+        },
+      ],
+    });
+
+    renderAppAtDevices(createSession());
+
+    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Camera slug")).toBeEnabled();
+    });
+    expect(screen.getByText("2026-03-28T08:15:05Z")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Camera slug"), {
+      target: { value: "draft-camera" },
+    });
+    expect(screen.getByLabelText("Camera slug")).toHaveValue("draft-camera");
+
+    state.cameras = state.cameras.map((camera) =>
+      camera.id === 7
+        ? {
+            ...camera,
+            status: "degraded",
+            last_error: "RTSP source timed out after 10 seconds",
+          }
+        : camera,
+    );
+    state.streamSessions = state.streamSessions.map((streamSession) =>
+      streamSession.id === 21
+        ? {
+            ...streamSession,
+            status: "degraded",
+            health_state: "rtsp_unavailable",
+            reconnect_attempts: 2,
+            last_error: "RTSP source timed out after 10 seconds",
+            last_heartbeat_at: "2026-03-28T08:15:08Z",
+          }
+        : streamSession,
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(7);
+    }, {
+      timeout: 2000,
+    });
+
+    const northGateCard = screen.getByText("North Gate").closest("li");
+    expect(northGateCard).not.toBeNull();
+    expect(within(northGateCard!).getByText("rtsp_unavailable")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("2")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("2026-03-28T08:15:08Z")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("RTSP source timed out after 10 seconds")).toBeInTheDocument();
+    expect(screen.getByLabelText("Camera slug")).toHaveValue("draft-camera");
+    expect(screen.getByLabelText("Camera slug")).toBeEnabled();
   });
 
   test("edits and deletes edge nodes and cameras through the management page", async () => {

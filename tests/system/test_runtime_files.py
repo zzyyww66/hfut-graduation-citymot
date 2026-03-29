@@ -40,6 +40,7 @@ def test_env_template_declares_exact_system_defaults() -> None:
         "CITYMOT_DATABASE_URL=postgresql+psycopg://citymot:citymot@localhost:5432/citymot",
         "CITYMOT_REDIS_URL=redis://localhost:6379/0",
         "CITYMOT_RECORDINGS_ROOT=runtime/recordings",
+        "CITYMOT_SIMULATED_EDGE_ROOT=runtime/demo/streams",
         "CITYMOT_UI_ORIGIN=http://localhost:5173",
         "CITYMOT_TIMEZONE=UTC",
     } <= lines
@@ -81,10 +82,22 @@ def test_readme_freezes_phase_one_tracking_and_demo_conventions() -> None:
         "`boxmot/configs/trackers/bytetrack_dual_tuned.yaml`."
     ) in readme
     assert (
-        "- Duke demo convention: 8 simulated-edge replay channels named "
-        "`duke-01` through `duke-08`."
+        "- Demo stream convention: 16 simulated-edge replay channels named "
+        "`demo-01` through `demo-16`, mapped to user-provided video streams."
     ) in readme
     assert (
-        "- Duke demo video roots stay runtime-configured; Phase 1 does not hard-code "
-        "dataset paths into platform boot code."
+        "- Demo video roots stay runtime-configured; Phase 1 does not hard-code "
+        "local video dataset paths into platform boot code."
     ) in readme
+
+
+def test_spec_freezes_phase_one_tracking_baseline_to_dual_tuned() -> None:
+    spec = Path("docs/superpowers/specs/2026-03-27-city-mot-system-design.md").read_text(
+        encoding="utf-8"
+    )
+
+    assert (
+        "- The frozen system tracking baseline is `yolov8m_pretrain_crowdhuman` + "
+        "`osnet_x0_25_msmt17` + `bytetrack` with "
+        "`boxmot/configs/trackers/bytetrack_dual_tuned.yaml`."
+    ) in spec
