@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -46,7 +47,7 @@ def test_system_admin_can_manage_devices_and_stream_sessions(
 
         def __iter__(self):
             while True:
-                yield {"source": self.source}
+                yield np.zeros((8, 8, 3), dtype=np.uint8)
 
     monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
 
@@ -342,7 +343,7 @@ def test_update_running_camera_rejects_source_changes_with_conflict(
 
         def __iter__(self):
             while True:
-                yield {"source": self.source}
+                yield np.zeros((8, 8, 3), dtype=np.uint8)
 
     monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
 
