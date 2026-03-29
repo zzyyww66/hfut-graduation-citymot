@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   createCamera,
@@ -13,6 +13,7 @@ import {
   updateCamera,
   updateEdgeNode,
 } from "../devices/deviceApi";
+import { listRecordingStatuses, queryRecordingSegments } from "../recordings/recordingApi";
 import type {
   Camera,
   CameraCreate,
@@ -24,6 +25,11 @@ import type {
   SourceType,
   StreamSession,
 } from "../devices/types";
+import type {
+  CameraRecordingStatus,
+  RecordingGap,
+  RecordingSegment,
+} from "../recordings/types";
 
 type DevicesPageProps = {
   accessToken: string;
@@ -31,6 +37,7 @@ type DevicesPageProps = {
 };
 
 const RUNTIME_REFRESH_INTERVAL_MS = 1000;
+const RECENT_RECORDING_WINDOW_MS = 15 * 60 * 1000;
 
 const EDGE_NODE_TYPE_LABELS: Record<EdgeNodeType, string> = {
   simulated_edge: "Simulated edge",
@@ -96,10 +103,40 @@ function upsertStreamSession(
   return [nextSession, ...remainingSessions];
 }
 
+function resolveSelectedCameraId(
+  currentCameraId: number | null,
+  nextCameras: Camera[],
+) {
+  if (
+    currentCameraId !== null &&
+    nextCameras.some((camera) => camera.id === currentCameraId)
+  ) {
+    return currentCameraId;
+  }
+
+  return nextCameras[0]?.id ?? null;
+}
+
+function createRecentRecordingQueryRange(anchorTimestamp: string | null | undefined) {
+  const endDate = anchorTimestamp ? new Date(anchorTimestamp) : new Date();
+  const normalizedEndDate = Number.isNaN(endDate.getTime()) ? new Date() : endDate;
+  const startDate = new Date(normalizedEndDate.getTime() - RECENT_RECORDING_WINDOW_MS);
+
+  return {
+    start: startDate.toISOString(),
+    end: normalizedEndDate.toISOString(),
+  };
+}
+
+function formatNextExpiry(value: string | null | undefined) {
+  return value ? `Next expiry: ${value}` : "Next expiry: none";
+}
+
 export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps) {
   const [edgeNodes, setEdgeNodes] = useState<EdgeNode[]>([]);
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [streamSessions, setStreamSessions] = useState<StreamSession[]>([]);
+  const [recordingStatuses, setRecordingStatuses] = useState<CameraRecordingStatus[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [pageError, setPageError] = useState<string | null>(null);
   const [isEdgeNodeSubmitting, setIsEdgeNodeSubmitting] = useState(false);
@@ -111,8 +148,72 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [edgeNodeDraft, setEdgeNodeDraft] = useState<EdgeNodeCreate>(createEmptyEdgeNodeDraft);
   const [cameraDraft, setCameraDraft] = useState<CameraCreate>(createEmptyCameraDraft);
+  const [selectedRecordingCameraId, setSelectedRecordingCameraId] = useState<number | null>(null);
+  const [recordingQueryStart, setRecordingQueryStart] = useState("");
+  const [recordingQueryEnd, setRecordingQueryEnd] = useState("");
+  const [recordingSegments, setRecordingSegments] = useState<RecordingSegment[]>([]);
+  const [recordingGaps, setRecordingGaps] = useState<RecordingGap[]>([]);
+  const [recordingQueryStatus, setRecordingQueryStatus] =
+    useState<CameraRecordingStatus | null>(null);
+  const [recordingQueryError, setRecordingQueryError] = useState<string | null>(null);
+  const [isRecordingQueryLoading, setIsRecordingQueryLoading] = useState(false);
+  const autoLoadedRecordingKeyRef = useRef<string | null>(null);
   const controlsDisabled = isLoading;
   const mutationControlsDisabled = controlsDisabled || !canManageDevices;
+
+  function resetRecordingQueryState() {
+    setRecordingSegments([]);
+    setRecordingGaps([]);
+    setRecordingQueryStatus(null);
+    setRecordingQueryError(null);
+  }
+
+  function syncRecordingSelection(nextCameras: Camera[]) {
+    if (nextCameras.length === 0) {
+      autoLoadedRecordingKeyRef.current = null;
+      setSelectedRecordingCameraId(null);
+      setRecordingQueryStart("");
+      setRecordingQueryEnd("");
+      resetRecordingQueryState();
+      return;
+    }
+
+    setSelectedRecordingCameraId((current) => resolveSelectedCameraId(current, nextCameras));
+  }
+
+  async function loadRecordingStatusSnapshot(nextCameras: Camera[]) {
+    if (nextCameras.length === 0) {
+      return [];
+    }
+
+    return listRecordingStatuses(
+      nextCameras.map((camera) => camera.id),
+      { accessToken },
+    );
+  }
+
+  async function loadRecordingQuery(
+    cameraId: number,
+    start: string,
+    end: string,
+  ) {
+    setIsRecordingQueryLoading(true);
+    setRecordingQueryError(null);
+
+    try {
+      const result = await queryRecordingSegments(cameraId, start, end, { accessToken });
+      setRecordingSegments(result.segments);
+      setRecordingGaps(result.gaps);
+      setRecordingQueryStatus(result.status);
+    } catch (error) {
+      setRecordingSegments([]);
+      setRecordingGaps([]);
+      setRecordingQueryStatus(null);
+      setRecordingQueryError(formatErrorMessage(error));
+    } finally {
+      setIsRecordingQueryLoading(false);
+    }
+  }
 
   async function loadSnapshot() {
     setPageError(null);
@@ -123,9 +224,12 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         listCameras({ accessToken }),
         listStreamSessions({ accessToken }),
       ]);
+      const nextRecordingStatuses = await loadRecordingStatusSnapshot(nextCameras);
       setEdgeNodes(nextEdgeNodes.sort(compareByName));
       setCameras(nextCameras.sort(compareByName));
       setStreamSessions(nextStreamSessions);
+      setRecordingStatuses(nextRecordingStatuses);
+      syncRecordingSelection(nextCameras);
     } catch (error) {
       setPageError(formatErrorMessage(error));
     } finally {
@@ -139,8 +243,11 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         listCameras({ accessToken }),
         listStreamSessions({ accessToken }),
       ]);
+      const nextRecordingStatuses = await loadRecordingStatusSnapshot(nextCameras);
       setCameras(nextCameras.sort(compareByName));
       setStreamSessions(nextStreamSessions);
+      setRecordingStatuses(nextRecordingStatuses);
+      syncRecordingSelection(nextCameras);
       setPageError(null);
     } catch (error) {
       setPageError(formatErrorMessage(error));
@@ -186,6 +293,14 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
     return entries;
   }, [streamSessions]);
 
+  const recordingStatusByCameraId = useMemo(
+    () =>
+      new Map(
+        recordingStatuses.map((recordingStatus) => [recordingStatus.camera_id, recordingStatus] as const),
+      ),
+    [recordingStatuses],
+  );
+
   const runningSessions = streamSessions.filter((session) => session.stopped_at === null);
   const healthySessions = runningSessions.filter(
     (session) => session.health_state === "healthy",
@@ -193,6 +308,38 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   const degradedSessions = runningSessions.filter(
     (session) => session.health_state !== "healthy",
   );
+  const selectedRecordingCamera =
+    selectedRecordingCameraId === null
+      ? undefined
+      : cameras.find((camera) => camera.id === selectedRecordingCameraId);
+  const selectedRecordingStatus =
+    selectedRecordingCameraId === null
+      ? undefined
+      : recordingQueryStatus?.camera_id === selectedRecordingCameraId
+        ? recordingQueryStatus
+        : recordingStatusByCameraId.get(selectedRecordingCameraId);
+
+  useEffect(() => {
+    if (isLoading || selectedRecordingCameraId === null) {
+      if (selectedRecordingCameraId === null) {
+        autoLoadedRecordingKeyRef.current = null;
+      }
+      return;
+    }
+
+    const autoLoadKey = `${accessToken}:${selectedRecordingCameraId}`;
+    if (autoLoadedRecordingKeyRef.current === autoLoadKey) {
+      return;
+    }
+
+    autoLoadedRecordingKeyRef.current = autoLoadKey;
+    const recentRange = createRecentRecordingQueryRange(
+      recordingStatusByCameraId.get(selectedRecordingCameraId)?.last_finalized_at,
+    );
+    setRecordingQueryStart(recentRange.start);
+    setRecordingQueryEnd(recentRange.end);
+    void loadRecordingQuery(selectedRecordingCameraId, recentRange.start, recentRange.end);
+  }, [accessToken, isLoading, recordingStatusByCameraId, selectedRecordingCameraId]);
 
   function resetEdgeNodeDraft() {
     setEditingEdgeNodeId(null);
@@ -313,6 +460,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
       if (editingCameraId === null) {
         const createdCamera = await createCamera(cameraDraft, { accessToken });
         setCameras((current) => [...current, createdCamera].sort(compareByName));
+        setSelectedRecordingCameraId((current) => current ?? createdCamera.id);
         resetCameraDraft();
         setActionFeedback(`Created camera ${createdCamera.name}.`);
       } else {
@@ -339,11 +487,21 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
     setActionFeedback(null);
 
     try {
+      const remainingCameras = cameras.filter((item) => item.id !== camera.id);
       await deleteCamera(camera.id, { accessToken });
-      setCameras((current) => current.filter((item) => item.id !== camera.id));
+      setCameras(remainingCameras);
       setStreamSessions((current) =>
         current.filter((session) => session.camera_id !== camera.id),
       );
+      setRecordingStatuses((current) =>
+        current.filter((recordingStatus) => recordingStatus.camera_id !== camera.id),
+      );
+      setSelectedRecordingCameraId((current) =>
+        current === camera.id ? remainingCameras[0]?.id ?? null : current,
+      );
+      if (selectedRecordingCameraId === camera.id) {
+        resetRecordingQueryState();
+      }
       if (editingCameraId === camera.id) {
         resetCameraDraft();
       }
@@ -405,6 +563,22 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
     } finally {
       setActiveCameraActionId(null);
     }
+  }
+
+  async function handleRecordingQuery() {
+    if (
+      selectedRecordingCameraId === null ||
+      recordingQueryStart.trim().length === 0 ||
+      recordingQueryEnd.trim().length === 0
+    ) {
+      return;
+    }
+
+    await loadRecordingQuery(
+      selectedRecordingCameraId,
+      recordingQueryStart.trim(),
+      recordingQueryEnd.trim(),
+    );
   }
 
   return (
@@ -853,6 +1027,249 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
             })}
             {!isLoading && cameras.length === 0 ? (
               <li className="devices-list__empty">No cameras configured yet.</li>
+            ) : null}
+          </ul>
+        </section>
+
+        <section className="devices-panel" aria-labelledby="recording-health-heading">
+          <div className="devices-panel__heading">
+            <div>
+              <p className="devices-panel__eyebrow">Recording</p>
+              <h3 id="recording-health-heading">Recording health</h3>
+            </div>
+            <span className="devices-panel__meta">Inspect indexed coverage</span>
+          </div>
+
+          <ul className="devices-list">
+            {cameras.map((camera) => {
+              const recordingStatus = recordingStatusByCameraId.get(camera.id);
+              const isSelected = camera.id === selectedRecordingCameraId;
+              const healthState = recordingStatus?.health_state ?? "idle";
+              const latestSegmentStatus = recordingStatus?.latest_segment_status;
+              const healthChipClass =
+                healthState === "recording"
+                  ? "devices-chip devices-chip--active"
+                  : "devices-chip devices-chip--neutral";
+              const segmentChipClass =
+                latestSegmentStatus === "finalized" &&
+                recordingStatus?.latest_integrity_flag === "ok"
+                  ? "devices-chip devices-chip--active"
+                  : "devices-chip devices-chip--neutral";
+
+              return (
+                <li key={`recording-${camera.id}`} className="devices-list__item">
+                  <div>
+                    <button
+                      className={
+                        isSelected
+                          ? "session-button"
+                          : "session-button session-button--secondary"
+                      }
+                      type="button"
+                      disabled={controlsDisabled}
+                      aria-pressed={isSelected}
+                      onClick={() => {
+                        if (camera.id === selectedRecordingCameraId) {
+                          return;
+                        }
+                        autoLoadedRecordingKeyRef.current = null;
+                        setSelectedRecordingCameraId(camera.id);
+                        resetRecordingQueryState();
+                      }}
+                    >
+                      {camera.name}
+                    </button>
+                    <p className="devices-list__meta">
+                      {`Retention: ${recordingStatus?.retention_days ?? 0} days`}
+                    </p>
+                    <p className="devices-list__meta">
+                      {formatNextExpiry(recordingStatus?.next_expiry_at)}
+                    </p>
+                  </div>
+                  <div className="devices-actions">
+                    <span className={healthChipClass}>{healthState}</span>
+                    {latestSegmentStatus ? (
+                      <span className={segmentChipClass}>{latestSegmentStatus}</span>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+            {!isLoading && cameras.length === 0 ? (
+              <li className="devices-list__empty">No recording cameras available yet.</li>
+            ) : null}
+          </ul>
+
+          <div className="devices-form">
+            <label className="devices-field">
+              <span>Recording query start</span>
+              <input
+                className="devices-input"
+                disabled={
+                  controlsDisabled || selectedRecordingCameraId === null || isRecordingQueryLoading
+                }
+                value={recordingQueryStart}
+                onChange={(event) => setRecordingQueryStart(event.target.value)}
+              />
+            </label>
+            <label className="devices-field">
+              <span>Recording query end</span>
+              <input
+                className="devices-input"
+                disabled={
+                  controlsDisabled || selectedRecordingCameraId === null || isRecordingQueryLoading
+                }
+                value={recordingQueryEnd}
+                onChange={(event) => setRecordingQueryEnd(event.target.value)}
+              />
+            </label>
+            <div className="devices-actions">
+              <button
+                className="session-button"
+                type="button"
+                disabled={
+                  controlsDisabled ||
+                  selectedRecordingCameraId === null ||
+                  isRecordingQueryLoading ||
+                  recordingQueryStart.trim().length === 0 ||
+                  recordingQueryEnd.trim().length === 0
+                }
+                onClick={() => {
+                  void handleRecordingQuery();
+                }}
+              >
+                {isRecordingQueryLoading ? "Running recording query..." : "Run recording query"}
+              </button>
+            </div>
+          </div>
+
+          {selectedRecordingCamera ? (
+            <>
+              <div>
+                <strong>{selectedRecordingCamera.name}</strong>
+                <p className="devices-list__meta">Selected camera</p>
+              </div>
+              <dl className="devices-camera__details">
+                <div>
+                  <dt>Health</dt>
+                  <dd>{selectedRecordingStatus?.health_state ?? "idle"}</dd>
+                </div>
+                <div>
+                  <dt>Writer</dt>
+                  <dd>{selectedRecordingStatus?.writer_active ? "active" : "idle"}</dd>
+                </div>
+                <div>
+                  <dt>Latest segment</dt>
+                  <dd>{selectedRecordingStatus?.latest_segment_status ?? "none"}</dd>
+                </div>
+                <div>
+                  <dt>Integrity</dt>
+                  <dd>{selectedRecordingStatus?.latest_integrity_flag ?? "n/a"}</dd>
+                </div>
+                <div>
+                  <dt>Last finalized</dt>
+                  <dd>{selectedRecordingStatus?.last_finalized_at ?? "Not finalized"}</dd>
+                </div>
+                <div>
+                  <dt>Next expiry</dt>
+                  <dd>{selectedRecordingStatus?.next_expiry_at ?? "none"}</dd>
+                </div>
+              </dl>
+            </>
+          ) : null}
+
+          {recordingQueryError ? (
+            <p className="devices-list__alert">{recordingQueryError}</p>
+          ) : null}
+          {selectedRecordingStatus?.latest_error ? (
+            <p className="devices-list__alert">{selectedRecordingStatus.latest_error}</p>
+          ) : null}
+
+          <div>
+            <strong>Recent segments</strong>
+          </div>
+          <ul className="devices-list">
+            {recordingSegments.map((segment) => {
+              const segmentChipClass =
+                segment.status === "finalized" && segment.integrity_flag === "ok"
+                  ? "devices-chip devices-chip--active"
+                  : "devices-chip devices-chip--neutral";
+
+              return (
+                <li key={segment.id} className="devices-camera">
+                  <div className="devices-camera__topline">
+                    <div>
+                      <strong>{`Segment ${segment.segment_index}`}</strong>
+                      <p className="devices-list__meta">{segment.local_path}</p>
+                    </div>
+                    <div className="devices-camera__chips">
+                      <span className={segmentChipClass}>{segment.status}</span>
+                      <span className="devices-chip devices-chip--neutral">
+                        {segment.integrity_flag}
+                      </span>
+                    </div>
+                  </div>
+                  <dl className="devices-camera__details">
+                    <div>
+                      <dt>Start</dt>
+                      <dd>{segment.start_timestamp}</dd>
+                    </div>
+                    <div>
+                      <dt>End</dt>
+                      <dd>{segment.end_timestamp}</dd>
+                    </div>
+                    <div>
+                      <dt>Frames</dt>
+                      <dd>{segment.frame_count}</dd>
+                    </div>
+                    <div>
+                      <dt>Duration</dt>
+                      <dd>{`${segment.duration_seconds}s`}</dd>
+                    </div>
+                    <div>
+                      <dt>FPS</dt>
+                      <dd>{segment.fps}</dd>
+                    </div>
+                    <div>
+                      <dt>Retention</dt>
+                      <dd>{segment.retention_expires_at ?? "Not scheduled"}</dd>
+                    </div>
+                  </dl>
+                  {segment.last_error ? (
+                    <p className="devices-list__alert">{segment.last_error}</p>
+                  ) : null}
+                </li>
+              );
+            })}
+            {!isRecordingQueryLoading && recordingSegments.length === 0 ? (
+              <li className="devices-list__empty">No indexed segments for this range.</li>
+            ) : null}
+          </ul>
+
+          <div>
+            <strong>Coverage gaps</strong>
+          </div>
+          <ul className="devices-list">
+            {recordingGaps.map((gap) => (
+              <li
+                key={`${gap.start_timestamp}:${gap.end_timestamp}:${gap.reason}`}
+                className="devices-camera"
+              >
+                <div className="devices-camera__topline">
+                  <div>
+                    <strong>{gap.reason}</strong>
+                    <p className="devices-list__meta">
+                      {`${gap.start_timestamp} to ${gap.end_timestamp}`}
+                    </p>
+                  </div>
+                  <div className="devices-camera__chips">
+                    <span className="devices-chip devices-chip--neutral">Gap</span>
+                  </div>
+                </div>
+              </li>
+            ))}
+            {!isRecordingQueryLoading && recordingGaps.length === 0 ? (
+              <li className="devices-list__empty">No explicit gaps for this range.</li>
             ) : null}
           </ul>
         </section>

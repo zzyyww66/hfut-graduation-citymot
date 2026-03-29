@@ -57,6 +57,52 @@ type StreamSession = {
   stopped_at: string | null;
 };
 
+type CameraRecordingStatus = {
+  camera_id: number;
+  health_state: "idle" | "recording" | "degraded" | "stale";
+  writer_active: boolean;
+  active_segment_id?: number | null;
+  latest_segment_id?: number | null;
+  latest_segment_status?: "writing" | "finalized" | "partial" | "failed" | "expired" | null;
+  latest_integrity_flag?: "ok" | "truncated" | "missing_file" | "corrupt" | null;
+  latest_error: string | null;
+  last_finalized_at: string | null;
+  retention_days: number;
+  next_expiry_at: string | null;
+};
+
+type RecordingGap = {
+  start_timestamp: string;
+  end_timestamp: string;
+  reason: "missing_coverage" | "degraded_segment";
+};
+
+type RecordingSegment = {
+  id: number;
+  camera_id: number;
+  stream_session_id: number;
+  segment_index: number;
+  start_timestamp: string;
+  end_timestamp: string;
+  local_path: string;
+  container: string;
+  codec: string;
+  fps: number;
+  frame_count: number;
+  duration_seconds: number;
+  status: "writing" | "finalized" | "partial" | "failed" | "expired";
+  integrity_flag: "ok" | "truncated" | "missing_file" | "corrupt";
+  last_error: string | null;
+  retention_expires_at: string | null;
+};
+
+type RecordingQuery = {
+  camera_id: number;
+  segments: RecordingSegment[];
+  gaps: RecordingGap[];
+  status: CameraRecordingStatus;
+};
+
 function createSession(overrides: Partial<MockSession> = {}): MockSession {
   return {
     access_token: "session-token",
@@ -100,16 +146,28 @@ function createDevicesFetchMock({
   edgeNodes = [],
   cameras = [],
   streamSessions = [],
+  recordingStatuses = [],
+  recordingQueries = [],
 }: {
   session?: MockSession;
   edgeNodes?: EdgeNode[];
   cameras?: Camera[];
   streamSessions?: StreamSession[];
+  recordingStatuses?: CameraRecordingStatus[];
+  recordingQueries?: RecordingQuery[];
 } = {}) {
   const state = {
     edgeNodes: [...edgeNodes],
     cameras: [...cameras],
     streamSessions: [...streamSessions],
+    recordingStatuses: [...recordingStatuses],
+    recordingQueries: [...recordingQueries],
+    recordingSegmentRequests: [] as Array<{
+      cameraId: number;
+      start: string;
+      end: string;
+      includeExpired: boolean;
+    }>,
     nextEdgeNodeId:
       edgeNodes.length === 0
         ? 1
@@ -137,10 +195,40 @@ function createDevicesFetchMock({
     );
   }
 
+  function buildDefaultRecordingStatus(cameraId: number): CameraRecordingStatus {
+    return {
+      camera_id: cameraId,
+      health_state: "idle",
+      writer_active: false,
+      active_segment_id: null,
+      latest_segment_id: null,
+      latest_segment_status: null,
+      latest_integrity_flag: null,
+      latest_error: null,
+      last_finalized_at: null,
+      retention_days: 7,
+      next_expiry_at: null,
+    };
+  }
+
+  function buildDefaultRecordingQuery(cameraId: number): RecordingQuery {
+    const status =
+      state.recordingStatuses.find((item) => item.camera_id === cameraId) ??
+      buildDefaultRecordingStatus(cameraId);
+
+    return {
+      camera_id: cameraId,
+      segments: [],
+      gaps: [],
+      status,
+    };
+  }
+
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input.toString();
     const method = init?.method ?? "GET";
-    const path = new URL(url, "http://localhost").pathname;
+    const parsedUrl = new URL(url, "http://localhost");
+    const path = parsedUrl.pathname;
 
     if (path === "/citymot-runtime.json") {
       return jsonResponse(DEFAULT_RUNTIME_CONFIG);
@@ -291,6 +379,42 @@ function createDevicesFetchMock({
 
     if (path === "/api/v1/devices/stream-sessions" && method === "GET") {
       return jsonResponse(state.streamSessions);
+    }
+
+    if (path === "/api/v1/recordings/statuses" && method === "GET") {
+      const requestedCameraIds = parsedUrl.searchParams
+        .getAll("camera_ids")
+        .map((cameraId) => Number(cameraId));
+
+      return jsonResponse(
+        state.recordingStatuses.filter((recordingStatus) =>
+          requestedCameraIds.includes(recordingStatus.camera_id),
+        ),
+      );
+    }
+
+    if (path === "/api/v1/recordings/segments" && method === "GET") {
+      const cameraId = Number(parsedUrl.searchParams.get("camera_id"));
+      const start = parsedUrl.searchParams.get("start") ?? "";
+      const end = parsedUrl.searchParams.get("end") ?? "";
+      const includeExpired = parsedUrl.searchParams.get("include_expired") === "true";
+
+      state.recordingSegmentRequests.push({
+        cameraId,
+        start,
+        end,
+        includeExpired,
+      });
+
+      if (state.recordingQueries.length > 1) {
+        return jsonResponse(state.recordingQueries.shift()!);
+      }
+
+      if (state.recordingQueries.length === 1) {
+        return jsonResponse(state.recordingQueries[0]);
+      }
+
+      return jsonResponse(buildDefaultRecordingQuery(cameraId));
     }
 
     const startMatch = path.match(/^\/api\/v1\/devices\/cameras\/(\d+)\/start$/);
@@ -492,16 +616,293 @@ describe("DevicesPage", () => {
     expect(
       await screen.findByRole("option", { name: "Lab Node" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("North Gate")).toBeInTheDocument();
-    expect(screen.getByText("Yard Overview")).toBeInTheDocument();
-    expect(screen.getByText("healthy")).toBeInTheDocument();
-    expect(screen.getByText("2026-03-28T08:15:05Z")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Stop session for North Gate" }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Start session for Yard Overview" }),
     ).toBeInTheDocument();
+    const northGateCard = screen
+      .getByRole("button", { name: "Stop session for North Gate" })
+      .closest("li");
+    const yardOverviewCard = screen
+      .getByRole("button", { name: "Start session for Yard Overview" })
+      .closest("li");
+
+    expect(northGateCard).not.toBeNull();
+    expect(yardOverviewCard).not.toBeNull();
+    expect(within(northGateCard!).getByText("North Gate")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("healthy")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("2026-03-28T08:15:05Z")).toBeInTheDocument();
+    expect(within(yardOverviewCard!).getByText("Yard Overview")).toBeInTheDocument();
+  });
+
+  test("renders per-camera recording health and recent segments for the selected camera", async () => {
+    const { state } = createDevicesFetchMock({
+      cameras: [
+        {
+          id: 7,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: null,
+          source_type: "file",
+          source_uri: "/videos/north-gate.mp4",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-29T08:05:00Z",
+        },
+        {
+          id: 8,
+          slug: "yard-overview",
+          name: "Yard Overview",
+          edge_node_id: null,
+          source_type: "file",
+          source_uri: "/videos/yard-overview.mp4",
+          status: "idle",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-29T08:10:00Z",
+        },
+      ],
+      streamSessions: [
+        {
+          id: 21,
+          camera_id: 7,
+          status: "running",
+          health_state: "healthy",
+          reconnect_attempts: 0,
+          reconnect_backoff_seconds: 15,
+          normalized_source: { resolved_uri: "/videos/north-gate.mp4" },
+          last_error: null,
+          started_at: "2026-03-29T08:15:00Z",
+          last_heartbeat_at: "2026-03-29T08:15:05Z",
+          stopped_at: null,
+        },
+      ],
+      recordingStatuses: [
+        {
+          camera_id: 7,
+          health_state: "recording",
+          writer_active: true,
+          active_segment_id: 201,
+          latest_segment_id: 201,
+          latest_segment_status: "finalized",
+          latest_integrity_flag: "ok",
+          latest_error: null,
+          last_finalized_at: "2026-03-29T08:15:05Z",
+          retention_days: 7,
+          next_expiry_at: "2026-04-05T08:15:00Z",
+        },
+        {
+          camera_id: 8,
+          health_state: "stale",
+          writer_active: false,
+          active_segment_id: null,
+          latest_segment_id: 301,
+          latest_segment_status: "finalized",
+          latest_integrity_flag: "ok",
+          latest_error: null,
+          last_finalized_at: "2026-03-28T08:15:05Z",
+          retention_days: 7,
+          next_expiry_at: "2026-04-04T08:15:00Z",
+        },
+      ],
+      recordingQueries: [
+        {
+          camera_id: 7,
+          segments: [
+            {
+              id: 201,
+              camera_id: 7,
+              stream_session_id: 21,
+              segment_index: 0,
+              start_timestamp: "2026-03-29T08:15:00Z",
+              end_timestamp: "2026-03-29T08:15:10Z",
+              local_path: "/tmp/segment-201",
+              container: "jpeg_sequence",
+              codec: "jpeg",
+              fps: 4,
+              frame_count: 40,
+              duration_seconds: 10,
+              status: "finalized",
+              integrity_flag: "ok",
+              last_error: null,
+              retention_expires_at: "2026-04-05T08:15:00Z",
+            },
+          ],
+          gaps: [],
+          status: {
+            camera_id: 7,
+            health_state: "recording",
+            writer_active: true,
+            active_segment_id: 201,
+            latest_segment_id: 201,
+            latest_segment_status: "finalized",
+            latest_integrity_flag: "ok",
+            latest_error: null,
+            last_finalized_at: "2026-03-29T08:15:10Z",
+            retention_days: 7,
+            next_expiry_at: "2026-04-05T08:15:00Z",
+          },
+        },
+      ],
+    });
+
+    renderAppAtDevices(createSession());
+
+    const recordingPanel = await screen.findByRole("region", { name: "Recording health" });
+
+    await waitFor(() => {
+      expect(state.recordingSegmentRequests).toHaveLength(1);
+    });
+
+    const northGateStatus = within(recordingPanel)
+      .getByRole("button", { name: "North Gate" })
+      .closest("li");
+    const yardOverviewStatus = within(recordingPanel)
+      .getByRole("button", { name: "Yard Overview" })
+      .closest("li");
+
+    expect(northGateStatus).not.toBeNull();
+    expect(yardOverviewStatus).not.toBeNull();
+    expect(within(northGateStatus!).getByText("recording")).toBeInTheDocument();
+    expect(within(northGateStatus!).getByText("Retention: 7 days")).toBeInTheDocument();
+    expect(within(yardOverviewStatus!).getByText("stale")).toBeInTheDocument();
+    expect(within(recordingPanel).getByText("/tmp/segment-201")).toBeInTheDocument();
+    expect(within(recordingPanel).getByText("Next expiry: 2026-04-05T08:15:00Z")).toBeInTheDocument();
+  });
+
+  test("renders explicit gap markers and recorder error after a time-range query", async () => {
+    const { state } = createDevicesFetchMock({
+      cameras: [
+        {
+          id: 7,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: null,
+          source_type: "file",
+          source_uri: "/videos/north-gate.mp4",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-29T08:05:00Z",
+        },
+      ],
+      recordingStatuses: [
+        {
+          camera_id: 7,
+          health_state: "recording",
+          writer_active: true,
+          active_segment_id: 201,
+          latest_segment_id: 201,
+          latest_segment_status: "finalized",
+          latest_integrity_flag: "ok",
+          latest_error: null,
+          last_finalized_at: "2026-03-29T08:15:10Z",
+          retention_days: 7,
+          next_expiry_at: "2026-04-05T08:15:00Z",
+        },
+      ],
+      recordingQueries: [
+        {
+          camera_id: 7,
+          segments: [
+            {
+              id: 201,
+              camera_id: 7,
+              stream_session_id: 21,
+              segment_index: 0,
+              start_timestamp: "2026-03-29T08:15:00Z",
+              end_timestamp: "2026-03-29T08:15:10Z",
+              local_path: "/tmp/segment-201",
+              container: "jpeg_sequence",
+              codec: "jpeg",
+              fps: 4,
+              frame_count: 40,
+              duration_seconds: 10,
+              status: "finalized",
+              integrity_flag: "ok",
+              last_error: null,
+              retention_expires_at: "2026-04-05T08:15:00Z",
+            },
+          ],
+          gaps: [],
+          status: {
+            camera_id: 7,
+            health_state: "recording",
+            writer_active: true,
+            active_segment_id: 201,
+            latest_segment_id: 201,
+            latest_segment_status: "finalized",
+            latest_integrity_flag: "ok",
+            latest_error: null,
+            last_finalized_at: "2026-03-29T08:15:10Z",
+            retention_days: 7,
+            next_expiry_at: "2026-04-05T08:15:00Z",
+          },
+        },
+        {
+          camera_id: 7,
+          segments: [],
+          gaps: [
+            {
+              start_timestamp: "2026-03-29T08:15:00Z",
+              end_timestamp: "2026-03-29T08:16:00Z",
+              reason: "missing_coverage",
+            },
+            {
+              start_timestamp: "2026-03-29T08:16:00Z",
+              end_timestamp: "2026-03-29T08:16:20Z",
+              reason: "degraded_segment",
+            },
+          ],
+          status: {
+            camera_id: 7,
+            health_state: "degraded",
+            writer_active: false,
+            active_segment_id: null,
+            latest_segment_id: 202,
+            latest_segment_status: "failed",
+            latest_integrity_flag: "missing_file",
+            latest_error: "segment write failed",
+            last_finalized_at: "2026-03-29T08:20:00Z",
+            retention_days: 7,
+            next_expiry_at: "2026-04-05T08:15:00Z",
+          },
+        },
+      ],
+    });
+
+    renderAppAtDevices(createSession());
+
+    const recordingPanel = await screen.findByRole("region", { name: "Recording health" });
+
+    await waitFor(() => {
+      expect(state.recordingSegmentRequests).toHaveLength(1);
+    });
+    expect(within(recordingPanel).queryByText("missing_coverage")).not.toBeInTheDocument();
+
+    fireEvent.change(within(recordingPanel).getByLabelText("Recording query start"), {
+      target: { value: "2026-03-29T08:15:00Z" },
+    });
+    fireEvent.change(within(recordingPanel).getByLabelText("Recording query end"), {
+      target: { value: "2026-03-29T08:16:20Z" },
+    });
+    fireEvent.click(within(recordingPanel).getByRole("button", { name: "Run recording query" }));
+
+    await waitFor(() => {
+      expect(state.recordingSegmentRequests).toHaveLength(2);
+    });
+    expect(state.recordingSegmentRequests[1]).toMatchObject({
+      cameraId: 7,
+      start: "2026-03-29T08:15:00Z",
+      end: "2026-03-29T08:16:20Z",
+      includeExpired: false,
+    });
+    expect(await within(recordingPanel).findByText("missing_coverage")).toBeInTheDocument();
+    expect(within(recordingPanel).getByText("degraded_segment")).toBeInTheDocument();
+    expect(within(recordingPanel).getByText("segment write failed")).toBeInTheDocument();
   });
 
   test("renders the devices workspace as read-only without device manage permission", async () => {
@@ -546,7 +947,7 @@ describe("DevicesPage", () => {
     );
 
     await screen.findByRole("heading", { level: 1, name: "Device Management" });
-    await screen.findByText("Read Only Camera");
+    await screen.findByRole("button", { name: "Start session for Read Only Camera" });
 
     expect(screen.getByText("Read-only access")).toBeInTheDocument();
     expect(screen.getByLabelText("Edge node slug")).toBeDisabled();
@@ -601,7 +1002,9 @@ describe("DevicesPage", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Create camera" }));
 
-    expect(await screen.findByText("Dock Camera 01")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: "Edit camera Dock Camera 01" }),
+    ).toBeInTheDocument();
 
     fireEvent.click(
       await screen.findByRole("button", { name: "Start session for Dock Camera 01" }),
@@ -624,7 +1027,9 @@ describe("DevicesPage", () => {
         screen.getByRole("button", { name: "Start session for Dock Camera 01" }),
       ).toBeInTheDocument();
     });
-    const dockCameraCard = screen.getByText("Dock Camera 01").closest("li");
+    const dockCameraCard = screen
+      .getByRole("button", { name: "Start session for Dock Camera 01" })
+      .closest("li");
     expect(dockCameraCard).not.toBeNull();
     expect(within(dockCameraCard!).queryByText("healthy")).not.toBeInTheDocument();
     expect(within(dockCameraCard!).getAllByText("stopped")).not.toHaveLength(0);
@@ -700,12 +1105,22 @@ describe("DevicesPage", () => {
     );
 
     await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledTimes(7);
+      expect(fetchMock).toHaveBeenCalledTimes(10);
+      const refreshedNorthGateCard = screen
+        .getByRole("button", { name: "Stop session for North Gate" })
+        .closest("li");
+
+      expect(refreshedNorthGateCard).not.toBeNull();
+      expect(
+        within(refreshedNorthGateCard!).getByText("rtsp_unavailable"),
+      ).toBeInTheDocument();
     }, {
       timeout: 2000,
     });
 
-    const northGateCard = screen.getByText("North Gate").closest("li");
+    const northGateCard = screen
+      .getByRole("button", { name: "Stop session for North Gate" })
+      .closest("li");
     expect(northGateCard).not.toBeNull();
     expect(within(northGateCard!).getByText("rtsp_unavailable")).toBeInTheDocument();
     expect(within(northGateCard!).getByText("2")).toBeInTheDocument();
@@ -783,7 +1198,9 @@ describe("DevicesPage", () => {
     expect(
       await screen.findByRole("button", { name: "Edit camera Dock Camera Updated" }),
     ).toBeInTheDocument();
-    const updatedCameraCard = screen.getByText("Dock Camera Updated").closest("li");
+    const updatedCameraCard = screen
+      .getByRole("button", { name: "Edit camera Dock Camera Updated" })
+      .closest("li");
     expect(updatedCameraCard).not.toBeNull();
     expect(
       within(updatedCameraCard!).getAllByText("/videos/dock-updated.mp4"),
