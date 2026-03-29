@@ -47,6 +47,10 @@ class Camera(Base):
         back_populates="camera",
         cascade="all, delete-orphan",
     )
+    recording_segments: Mapped[list["RecordingSegment"]] = relationship(
+        back_populates="camera",
+        cascade="all, delete-orphan",
+    )
 
 
 class CameraGroup(Base):
@@ -74,6 +78,10 @@ class StreamSession(Base):
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     camera: Mapped[Camera] = relationship(back_populates="stream_sessions")
+    recording_segments: Mapped[list["RecordingSegment"]] = relationship(
+        back_populates="stream_session",
+        cascade="all, delete-orphan",
+    )
 
 
 __all__ = ["Camera", "CameraGroup", "EdgeNode", "StreamSession", "camera_group_members"]

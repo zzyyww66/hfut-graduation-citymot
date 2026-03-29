@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     rtsp_connect_timeout_seconds: int = Field(default=10, gt=0)
     stream_reconnect_backoff_seconds: int = Field(default=5, gt=0)
     stream_health_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    recording_segment_duration_seconds: int = Field(default=15, gt=0)
+    recording_retention_days: int = Field(default=7, gt=0)
+    recording_health_stale_seconds: int = Field(default=30, gt=0)
     auth_secret_key: SecretStr | None = None
     auth_algorithm: str = "HS256"
     auth_access_token_ttl_minutes: int = 60

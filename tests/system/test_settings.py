@@ -15,6 +15,9 @@ def clear_citymot_env(monkeypatch):
     monkeypatch.delenv("CITYMOT_RTSP_CONNECT_TIMEOUT_SECONDS", raising=False)
     monkeypatch.delenv("CITYMOT_STREAM_RECONNECT_BACKOFF_SECONDS", raising=False)
     monkeypatch.delenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_RECORDING_SEGMENT_DURATION_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_RECORDING_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("CITYMOT_RECORDING_HEALTH_STALE_SECONDS", raising=False)
 
 
 def test_settings_defaults_ignore_env_file(monkeypatch, tmp_path):
@@ -35,6 +38,21 @@ def test_settings_defaults_ignore_env_file(monkeypatch, tmp_path):
     assert settings.rtsp_connect_timeout_seconds == 10
     assert settings.stream_reconnect_backoff_seconds == 5
     assert settings.stream_health_poll_interval_seconds == 1.0
+
+
+def test_phase_four_recording_settings_defaults_ignore_env_file(monkeypatch, tmp_path):
+    clear_citymot_env(monkeypatch)
+    monkeypatch.delenv("CITYMOT_RECORDING_SEGMENT_DURATION_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_RECORDING_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("CITYMOT_RECORDING_HEALTH_STALE_SECONDS", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("CITYMOT_RECORDING_RETENTION_DAYS=99\n", encoding="utf-8")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.recording_segment_duration_seconds == 15
+    assert settings.recording_retention_days == 7
+    assert settings.recording_health_stale_seconds == 30
 
 
 def test_settings_honor_citymot_env_overrides(monkeypatch, tmp_path):
