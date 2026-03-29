@@ -258,6 +258,68 @@ def test_recordings_segments_query_marks_non_ok_finalized_segment_as_degraded(
     ]
 
 
+def test_recordings_routes_reject_unknown_camera_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers = build_admin_client(monkeypatch, tmp_path)
+
+    responses = [
+        client.get("/api/v1/recordings/statuses", headers=headers, params={"camera_ids": 999}),
+        client.get("/api/v1/recordings/cameras/999/status", headers=headers),
+        client.get(
+            "/api/v1/recordings/segments",
+            headers=headers,
+            params={
+                "camera_id": 999,
+                "start": "2026-03-29T09:00:00Z",
+                "end": "2026-03-29T09:00:15Z",
+            },
+        ),
+    ]
+
+    assert [response.status_code for response in responses] == [404, 404, 404]
+    assert [response.json()["detail"] for response in responses] == [
+        "Camera 999 does not exist",
+        "Camera 999 does not exist",
+        "Camera 999 does not exist",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2026-03-29T09:00:15Z", "2026-03-29T09:00:15Z"),
+        ("2026-03-29T09:00:15Z", "2026-03-29T09:00:00Z"),
+    ],
+)
+def test_recordings_segments_query_rejects_invalid_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    start: str,
+    end: str,
+) -> None:
+    client, headers = build_admin_client(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        camera = create_camera(session, slug="window-cam-01", source_uri=str(tmp_path / "window.mp4"))
+        session.commit()
+        camera_id = camera.id
+
+    response = client.get(
+        "/api/v1/recordings/segments",
+        headers=headers,
+        params={
+            "camera_id": camera_id,
+            "start": start,
+            "end": end,
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "start must be before end"
+
+
 def test_recordings_query_hides_expired_segments_unless_requested(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -340,6 +402,78 @@ def test_recordings_query_hides_expired_segments_unless_requested(
             "missing_coverage",
         ),
     ]
+
+
+def test_recordings_segments_query_hides_expired_status_summary_unless_requested(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers = build_admin_client(monkeypatch, tmp_path)
+    base = datetime(2026, 3, 28, 12, 0, tzinfo=UTC)
+
+    with SessionLocal() as session:
+        camera = create_camera(session, slug="expired-status-cam-01", source_uri=str(tmp_path / "expired-status.mp4"))
+        stream_session = create_stream_session(
+            session,
+            camera_id=camera.id,
+            source_uri=str(tmp_path / "expired-status.mp4"),
+        )
+        expired_segment = add_segment(
+            session,
+            camera_id=camera.id,
+            stream_session_id=stream_session.id,
+            segment_index=0,
+            start_timestamp=base,
+            end_timestamp=base + timedelta(seconds=10),
+            status="expired",
+            integrity_flag="ok",
+            local_path=tmp_path / "expired-status-segment",
+            retention_expires_at=base + timedelta(days=1),
+            last_error="expired segment metadata",
+        )
+        session.commit()
+        camera_id = camera.id
+        expired_segment_id = expired_segment.id
+
+    hidden = client.get(
+        "/api/v1/recordings/segments",
+        headers=headers,
+        params={
+            "camera_id": camera_id,
+            "start": "2026-03-28T12:00:00Z",
+            "end": "2026-03-28T12:00:15Z",
+        },
+    )
+    shown = client.get(
+        "/api/v1/recordings/segments",
+        headers=headers,
+        params={
+            "camera_id": camera_id,
+            "start": "2026-03-28T12:00:00Z",
+            "end": "2026-03-28T12:00:15Z",
+            "include_expired": "true",
+        },
+    )
+
+    assert hidden.status_code == 200
+    hidden_status = hidden.json()["status"]
+    assert hidden_status["camera_id"] == camera_id
+    assert hidden_status["health_state"] == "idle"
+    assert hidden_status["latest_segment_id"] is None
+    assert hidden_status["latest_segment_status"] is None
+    assert hidden_status["latest_integrity_flag"] is None
+    assert hidden_status["latest_error"] is None
+    assert hidden_status["last_finalized_at"] is None
+    assert hidden_status["next_expiry_at"] is None
+
+    assert shown.status_code == 200
+    shown_status = shown.json()["status"]
+    assert shown_status["latest_segment_id"] == expired_segment_id
+    assert shown_status["latest_segment_status"] == "expired"
+    assert shown_status["latest_integrity_flag"] == "ok"
+    assert shown_status["latest_error"] == "expired segment metadata"
+    assert parse_api_datetime(shown_status["last_finalized_at"]) == base + timedelta(seconds=10)
+    assert parse_api_datetime(shown_status["next_expiry_at"]) is None
 
 
 def test_recordings_status_endpoints_return_per_camera_status(

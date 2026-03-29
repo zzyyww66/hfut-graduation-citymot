@@ -4,6 +4,7 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from apps.api.db.models.devices import Camera
 from apps.api.db.models.recordings import RecordingSegment
 from apps.api.db.session import build_engine
 from apps.api.settings import get_settings
@@ -263,6 +264,16 @@ def list_recording_segments(
     return list(db.scalars(statement).all())
 
 
+def ensure_camera_exists(db: Session, camera_id: int) -> None:
+    camera_exists = db.scalar(
+        select(Camera.id)
+        .where(Camera.id == camera_id)
+        .limit(1)
+    )
+    if camera_exists is None:
+        raise ValueError(f"Camera {camera_id} does not exist")
+
+
 def build_recording_gaps(
     *,
     start: datetime,
@@ -322,13 +333,23 @@ def _get_runtime_snapshot(camera_id: int):
     return get_ingestion_runtime_manager().get_recording_snapshot(camera_id)
 
 
-def get_camera_recording_status(db: Session, camera_id: int) -> dict[str, object]:
+def get_camera_recording_status(
+    db: Session,
+    camera_id: int,
+    *,
+    include_expired: bool = True,
+) -> dict[str, object]:
+    ensure_camera_exists(db, camera_id)
     runtime_snapshot = _get_runtime_snapshot(camera_id)
-    latest_segment = db.scalars(
+    latest_segment_statement = (
         select(RecordingSegment)
         .where(RecordingSegment.camera_id == camera_id)
         .order_by(RecordingSegment.end_timestamp.desc(), RecordingSegment.id.desc())
-    ).first()
+    )
+    if not include_expired:
+        latest_segment_statement = latest_segment_statement.where(RecordingSegment.status != "expired")
+
+    latest_segment = db.scalars(latest_segment_statement).first()
 
     if latest_segment is None:
         writer_active = False if runtime_snapshot is None else runtime_snapshot.writer_active
