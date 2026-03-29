@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -103,6 +103,14 @@ type RecordingQuery = {
   status: CameraRecordingStatus;
 };
 
+type RecordingQueryReply = RecordingQuery | Response | Promise<Response>;
+
+type MockApiError = {
+  detail: string;
+  status?: number;
+  statusText?: string;
+};
+
 function createSession(overrides: Partial<MockSession> = {}): MockSession {
   return {
     access_token: "session-token",
@@ -148,20 +156,22 @@ function createDevicesFetchMock({
   streamSessions = [],
   recordingStatuses = [],
   recordingQueries = [],
+  recordingStatusError = null,
 }: {
   session?: MockSession;
   edgeNodes?: EdgeNode[];
   cameras?: Camera[];
   streamSessions?: StreamSession[];
   recordingStatuses?: CameraRecordingStatus[];
-  recordingQueries?: RecordingQuery[];
+  recordingQueries?: RecordingQueryReply[];
+  recordingStatusError?: MockApiError | null;
 } = {}) {
   const state = {
     edgeNodes: [...edgeNodes],
     cameras: [...cameras],
     streamSessions: [...streamSessions],
     recordingStatuses: [...recordingStatuses],
-    recordingQueries: [...recordingQueries],
+    recordingQueries: [...recordingQueries] as RecordingQueryReply[],
     recordingSegmentRequests: [] as Array<{
       cameraId: number;
       start: string;
@@ -382,6 +392,16 @@ function createDevicesFetchMock({
     }
 
     if (path === "/api/v1/recordings/statuses" && method === "GET") {
+      if (recordingStatusError !== null) {
+        return jsonResponse(
+          { detail: recordingStatusError.detail },
+          {
+            status: recordingStatusError.status ?? 503,
+            statusText: recordingStatusError.statusText ?? "Service Unavailable",
+          },
+        );
+      }
+
       const requestedCameraIds = parsedUrl.searchParams
         .getAll("camera_ids")
         .map((cameraId) => Number(cameraId));
@@ -406,15 +426,25 @@ function createDevicesFetchMock({
         includeExpired,
       });
 
-      if (state.recordingQueries.length > 1) {
-        return jsonResponse(state.recordingQueries.shift()!);
+      const nextReply =
+        state.recordingQueries.length > 1
+          ? state.recordingQueries.shift()!
+          : state.recordingQueries[0] ?? buildDefaultRecordingQuery(cameraId);
+
+      if (nextReply instanceof Response) {
+        return nextReply;
       }
 
-      if (state.recordingQueries.length === 1) {
-        return jsonResponse(state.recordingQueries[0]);
+      if (
+        typeof nextReply === "object" &&
+        nextReply !== null &&
+        "then" in nextReply &&
+        typeof nextReply.then === "function"
+      ) {
+        return nextReply;
       }
 
-      return jsonResponse(buildDefaultRecordingQuery(cameraId));
+      return jsonResponse(nextReply);
     }
 
     const startMatch = path.match(/^\/api\/v1\/devices\/cameras\/(\d+)\/start$/);
@@ -903,6 +933,335 @@ describe("DevicesPage", () => {
     expect(await within(recordingPanel).findByText("missing_coverage")).toBeInTheDocument();
     expect(within(recordingPanel).getByText("degraded_segment")).toBeInTheDocument();
     expect(within(recordingPanel).getByText("segment write failed")).toBeInTheDocument();
+  });
+
+  test("keeps /devices usable when recording status loading fails", async () => {
+    createDevicesFetchMock({
+      cameras: [
+        {
+          id: 7,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: null,
+          source_type: "rtsp",
+          source_uri: "rtsp://north-gate/live",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-29T08:05:00Z",
+        },
+      ],
+      streamSessions: [
+        {
+          id: 21,
+          camera_id: 7,
+          status: "running",
+          health_state: "healthy",
+          reconnect_attempts: 0,
+          reconnect_backoff_seconds: 15,
+          normalized_source: { resolved_uri: "rtsp://north-gate/live" },
+          last_error: null,
+          started_at: "2026-03-29T08:15:00Z",
+          last_heartbeat_at: "2026-03-29T08:15:05Z",
+          stopped_at: null,
+        },
+      ],
+      recordingStatusError: {
+        detail: "recording status unavailable",
+      },
+    });
+
+    renderAppAtDevices(createSession());
+
+    expect(
+      await screen.findByRole("button", { name: "Stop session for North Gate" }),
+    ).toBeInTheDocument();
+    const recordingPanel = await screen.findByRole("region", { name: "Recording health" });
+
+    expect(within(recordingPanel).getByText("recording status unavailable")).toBeInTheDocument();
+    expect(screen.queryAllByText("recording status unavailable")).toHaveLength(1);
+    expect(screen.getByLabelText("Camera slug")).toBeEnabled();
+  });
+
+  test("ignores stale recording query responses after the selected camera changes", async () => {
+    const firstQueryResponse = deferredResponse();
+    const secondQueryResponse = deferredResponse();
+    const { state } = createDevicesFetchMock({
+      cameras: [
+        {
+          id: 7,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: null,
+          source_type: "file",
+          source_uri: "/videos/north-gate.mp4",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-29T08:05:00Z",
+        },
+        {
+          id: 8,
+          slug: "yard-overview",
+          name: "Yard Overview",
+          edge_node_id: null,
+          source_type: "file",
+          source_uri: "/videos/yard-overview.mp4",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-29T08:06:00Z",
+        },
+      ],
+      recordingStatuses: [
+        {
+          camera_id: 7,
+          health_state: "recording",
+          writer_active: true,
+          active_segment_id: 201,
+          latest_segment_id: 201,
+          latest_segment_status: "finalized",
+          latest_integrity_flag: "ok",
+          latest_error: null,
+          last_finalized_at: "2026-03-29T08:15:10Z",
+          retention_days: 7,
+          next_expiry_at: "2026-04-05T08:15:00Z",
+        },
+        {
+          camera_id: 8,
+          health_state: "recording",
+          writer_active: true,
+          active_segment_id: 301,
+          latest_segment_id: 301,
+          latest_segment_status: "finalized",
+          latest_integrity_flag: "ok",
+          latest_error: null,
+          last_finalized_at: "2026-03-29T08:16:10Z",
+          retention_days: 7,
+          next_expiry_at: "2026-04-05T08:16:00Z",
+        },
+      ],
+      recordingQueries: [firstQueryResponse.promise, secondQueryResponse.promise],
+    });
+
+    renderAppAtDevices(createSession());
+
+    const recordingPanel = await screen.findByRole("region", { name: "Recording health" });
+
+    await waitFor(() => {
+      expect(state.recordingSegmentRequests).toHaveLength(1);
+    });
+    expect(state.recordingSegmentRequests[0].cameraId).toBe(7);
+
+    fireEvent.click(within(recordingPanel).getByRole("button", { name: "Yard Overview" }));
+
+    await waitFor(() => {
+      expect(state.recordingSegmentRequests).toHaveLength(2);
+    });
+    expect(state.recordingSegmentRequests[1].cameraId).toBe(8);
+
+    await act(async () => {
+      secondQueryResponse.resolve(
+        jsonResponse({
+          camera_id: 8,
+          segments: [
+            {
+              id: 301,
+              camera_id: 8,
+              stream_session_id: 31,
+              segment_index: 0,
+              start_timestamp: "2026-03-29T08:16:00Z",
+              end_timestamp: "2026-03-29T08:16:10Z",
+              local_path: "/tmp/yard-segment",
+              container: "jpeg_sequence",
+              codec: "jpeg",
+              fps: 4,
+              frame_count: 40,
+              duration_seconds: 10,
+              status: "finalized",
+              integrity_flag: "ok",
+              last_error: null,
+              retention_expires_at: "2026-04-05T08:16:00Z",
+            },
+          ],
+          gaps: [],
+          status: {
+            camera_id: 8,
+            health_state: "recording",
+            writer_active: true,
+            active_segment_id: 301,
+            latest_segment_id: 301,
+            latest_segment_status: "finalized",
+            latest_integrity_flag: "ok",
+            latest_error: null,
+            last_finalized_at: "2026-03-29T08:16:10Z",
+            retention_days: 7,
+            next_expiry_at: "2026-04-05T08:16:00Z",
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(await within(recordingPanel).findByText("/tmp/yard-segment")).toBeInTheDocument();
+
+    await act(async () => {
+      firstQueryResponse.resolve(
+        jsonResponse({
+          camera_id: 7,
+          segments: [
+            {
+              id: 201,
+              camera_id: 7,
+              stream_session_id: 21,
+              segment_index: 0,
+              start_timestamp: "2026-03-29T08:15:00Z",
+              end_timestamp: "2026-03-29T08:15:10Z",
+              local_path: "/tmp/north-segment",
+              container: "jpeg_sequence",
+              codec: "jpeg",
+              fps: 4,
+              frame_count: 40,
+              duration_seconds: 10,
+              status: "finalized",
+              integrity_flag: "ok",
+              last_error: null,
+              retention_expires_at: "2026-04-05T08:15:00Z",
+            },
+          ],
+          gaps: [],
+          status: {
+            camera_id: 7,
+            health_state: "recording",
+            writer_active: true,
+            active_segment_id: 201,
+            latest_segment_id: 201,
+            latest_segment_status: "finalized",
+            latest_integrity_flag: "ok",
+            latest_error: null,
+            last_finalized_at: "2026-03-29T08:15:10Z",
+            retention_days: 7,
+            next_expiry_at: "2026-04-05T08:15:00Z",
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(within(recordingPanel).getByText("/tmp/yard-segment")).toBeInTheDocument();
+      expect(within(recordingPanel).queryByText("/tmp/north-segment")).not.toBeInTheDocument();
+    });
+  });
+
+  test("uses live recording status updates for the selected camera details after a query", async () => {
+    const { fetchMock, state } = createDevicesFetchMock({
+      cameras: [
+        {
+          id: 7,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: null,
+          source_type: "file",
+          source_uri: "/videos/north-gate.mp4",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-29T08:05:00Z",
+        },
+      ],
+      recordingStatuses: [
+        {
+          camera_id: 7,
+          health_state: "recording",
+          writer_active: true,
+          active_segment_id: 201,
+          latest_segment_id: 201,
+          latest_segment_status: "finalized",
+          latest_integrity_flag: "ok",
+          latest_error: null,
+          last_finalized_at: "2026-03-29T08:15:10Z",
+          retention_days: 7,
+          next_expiry_at: "2026-04-05T08:15:00Z",
+        },
+      ],
+      recordingQueries: [
+        {
+          camera_id: 7,
+          segments: [
+            {
+              id: 201,
+              camera_id: 7,
+              stream_session_id: 21,
+              segment_index: 0,
+              start_timestamp: "2026-03-29T08:15:00Z",
+              end_timestamp: "2026-03-29T08:15:10Z",
+              local_path: "/tmp/segment-201",
+              container: "jpeg_sequence",
+              codec: "jpeg",
+              fps: 4,
+              frame_count: 40,
+              duration_seconds: 10,
+              status: "finalized",
+              integrity_flag: "ok",
+              last_error: null,
+              retention_expires_at: "2026-04-05T08:15:00Z",
+            },
+          ],
+          gaps: [],
+          status: {
+            camera_id: 7,
+            health_state: "recording",
+            writer_active: true,
+            active_segment_id: 201,
+            latest_segment_id: 201,
+            latest_segment_status: "finalized",
+            latest_integrity_flag: "ok",
+            latest_error: null,
+            last_finalized_at: "2026-03-29T08:15:10Z",
+            retention_days: 7,
+            next_expiry_at: "2026-04-05T08:15:00Z",
+          },
+        },
+      ],
+    });
+
+    renderAppAtDevices(createSession());
+
+    const recordingPanel = await screen.findByRole("region", { name: "Recording health" });
+
+    expect(await within(recordingPanel).findByText("/tmp/segment-201")).toBeInTheDocument();
+
+    state.recordingStatuses = [
+      {
+        camera_id: 7,
+        health_state: "degraded",
+        writer_active: false,
+        active_segment_id: null,
+        latest_segment_id: 202,
+        latest_segment_status: "failed",
+        latest_integrity_flag: "corrupt",
+        latest_error: "disk full",
+        last_finalized_at: "2026-03-29T08:18:00Z",
+        retention_days: 7,
+        next_expiry_at: "2026-04-05T08:15:00Z",
+      },
+    ];
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(10);
+      const healthField = within(recordingPanel).getByText("Health").closest("div");
+      const latestSegmentField = within(recordingPanel).getByText("Latest segment").closest("div");
+
+      expect(healthField).not.toBeNull();
+      expect(latestSegmentField).not.toBeNull();
+      expect(within(healthField!).getByText("degraded")).toBeInTheDocument();
+      expect(within(latestSegmentField!).getByText("failed")).toBeInTheDocument();
+    }, {
+      timeout: 2000,
+    });
+
+    expect(within(recordingPanel).getByText("disk full")).toBeInTheDocument();
   });
 
   test("renders the devices workspace as read-only without device manage permission", async () => {

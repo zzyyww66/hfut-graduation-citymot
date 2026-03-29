@@ -137,6 +137,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [streamSessions, setStreamSessions] = useState<StreamSession[]>([]);
   const [recordingStatuses, setRecordingStatuses] = useState<CameraRecordingStatus[]>([]);
+  const [recordingStatusError, setRecordingStatusError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [pageError, setPageError] = useState<string | null>(null);
   const [isEdgeNodeSubmitting, setIsEdgeNodeSubmitting] = useState(false);
@@ -153,19 +154,25 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   const [recordingQueryEnd, setRecordingQueryEnd] = useState("");
   const [recordingSegments, setRecordingSegments] = useState<RecordingSegment[]>([]);
   const [recordingGaps, setRecordingGaps] = useState<RecordingGap[]>([]);
-  const [recordingQueryStatus, setRecordingQueryStatus] =
-    useState<CameraRecordingStatus | null>(null);
   const [recordingQueryError, setRecordingQueryError] = useState<string | null>(null);
+  const [recordingQueryLatestError, setRecordingQueryLatestError] = useState<string | null>(null);
   const [isRecordingQueryLoading, setIsRecordingQueryLoading] = useState(false);
   const autoLoadedRecordingKeyRef = useRef<string | null>(null);
+  const recordingQueryRequestIdRef = useRef(0);
   const controlsDisabled = isLoading;
   const mutationControlsDisabled = controlsDisabled || !canManageDevices;
 
+  function invalidateRecordingQueryRequests() {
+    recordingQueryRequestIdRef.current += 1;
+    setIsRecordingQueryLoading(false);
+  }
+
   function resetRecordingQueryState() {
+    invalidateRecordingQueryRequests();
     setRecordingSegments([]);
     setRecordingGaps([]);
-    setRecordingQueryStatus(null);
     setRecordingQueryError(null);
+    setRecordingQueryLatestError(null);
   }
 
   function syncRecordingSelection(nextCameras: Camera[]) {
@@ -178,18 +185,33 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
       return;
     }
 
-    setSelectedRecordingCameraId((current) => resolveSelectedCameraId(current, nextCameras));
+    const nextSelectedCameraId = resolveSelectedCameraId(selectedRecordingCameraId, nextCameras);
+
+    if (nextSelectedCameraId !== selectedRecordingCameraId) {
+      autoLoadedRecordingKeyRef.current = null;
+      resetRecordingQueryState();
+    }
+
+    setSelectedRecordingCameraId(nextSelectedCameraId);
   }
 
   async function loadRecordingStatusSnapshot(nextCameras: Camera[]) {
     if (nextCameras.length === 0) {
-      return [];
+      setRecordingStatuses([]);
+      setRecordingStatusError(null);
+      return;
     }
 
-    return listRecordingStatuses(
-      nextCameras.map((camera) => camera.id),
-      { accessToken },
-    );
+    try {
+      const nextRecordingStatuses = await listRecordingStatuses(
+        nextCameras.map((camera) => camera.id),
+        { accessToken },
+      );
+      setRecordingStatuses(nextRecordingStatuses);
+      setRecordingStatusError(null);
+    } catch (error) {
+      setRecordingStatusError(formatErrorMessage(error));
+    }
   }
 
   async function loadRecordingQuery(
@@ -197,26 +219,37 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
     start: string,
     end: string,
   ) {
+    const requestId = recordingQueryRequestIdRef.current + 1;
+    recordingQueryRequestIdRef.current = requestId;
     setIsRecordingQueryLoading(true);
     setRecordingQueryError(null);
 
     try {
       const result = await queryRecordingSegments(cameraId, start, end, { accessToken });
+      if (recordingQueryRequestIdRef.current !== requestId) {
+        return;
+      }
       setRecordingSegments(result.segments);
       setRecordingGaps(result.gaps);
-      setRecordingQueryStatus(result.status);
+      setRecordingQueryLatestError(result.status.latest_error);
     } catch (error) {
+      if (recordingQueryRequestIdRef.current !== requestId) {
+        return;
+      }
       setRecordingSegments([]);
       setRecordingGaps([]);
-      setRecordingQueryStatus(null);
       setRecordingQueryError(formatErrorMessage(error));
+      setRecordingQueryLatestError(null);
     } finally {
-      setIsRecordingQueryLoading(false);
+      if (recordingQueryRequestIdRef.current === requestId) {
+        setIsRecordingQueryLoading(false);
+      }
     }
   }
 
   async function loadSnapshot() {
     setPageError(null);
+    setRecordingStatusError(null);
 
     try {
       const [nextEdgeNodes, nextCameras, nextStreamSessions] = await Promise.all([
@@ -224,12 +257,11 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         listCameras({ accessToken }),
         listStreamSessions({ accessToken }),
       ]);
-      const nextRecordingStatuses = await loadRecordingStatusSnapshot(nextCameras);
       setEdgeNodes(nextEdgeNodes.sort(compareByName));
       setCameras(nextCameras.sort(compareByName));
       setStreamSessions(nextStreamSessions);
-      setRecordingStatuses(nextRecordingStatuses);
       syncRecordingSelection(nextCameras);
+      void loadRecordingStatusSnapshot(nextCameras);
     } catch (error) {
       setPageError(formatErrorMessage(error));
     } finally {
@@ -243,11 +275,10 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         listCameras({ accessToken }),
         listStreamSessions({ accessToken }),
       ]);
-      const nextRecordingStatuses = await loadRecordingStatusSnapshot(nextCameras);
       setCameras(nextCameras.sort(compareByName));
       setStreamSessions(nextStreamSessions);
-      setRecordingStatuses(nextRecordingStatuses);
       syncRecordingSelection(nextCameras);
+      void loadRecordingStatusSnapshot(nextCameras);
       setPageError(null);
     } catch (error) {
       setPageError(formatErrorMessage(error));
@@ -315,9 +346,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   const selectedRecordingStatus =
     selectedRecordingCameraId === null
       ? undefined
-      : recordingQueryStatus?.camera_id === selectedRecordingCameraId
-        ? recordingQueryStatus
-        : recordingStatusByCameraId.get(selectedRecordingCameraId);
+      : recordingStatusByCameraId.get(selectedRecordingCameraId);
 
   useEffect(() => {
     if (isLoading || selectedRecordingCameraId === null) {
@@ -1109,7 +1138,12 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                   controlsDisabled || selectedRecordingCameraId === null || isRecordingQueryLoading
                 }
                 value={recordingQueryStart}
-                onChange={(event) => setRecordingQueryStart(event.target.value)}
+                onChange={(event) => {
+                  invalidateRecordingQueryRequests();
+                  setRecordingQueryError(null);
+                  setRecordingQueryLatestError(null);
+                  setRecordingQueryStart(event.target.value);
+                }}
               />
             </label>
             <label className="devices-field">
@@ -1120,7 +1154,12 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                   controlsDisabled || selectedRecordingCameraId === null || isRecordingQueryLoading
                 }
                 value={recordingQueryEnd}
-                onChange={(event) => setRecordingQueryEnd(event.target.value)}
+                onChange={(event) => {
+                  invalidateRecordingQueryRequests();
+                  setRecordingQueryError(null);
+                  setRecordingQueryLatestError(null);
+                  setRecordingQueryEnd(event.target.value);
+                }}
               />
             </label>
             <div className="devices-actions">
@@ -1178,8 +1217,14 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
             </>
           ) : null}
 
+          {recordingStatusError ? (
+            <p className="devices-list__alert">{recordingStatusError}</p>
+          ) : null}
           {recordingQueryError ? (
             <p className="devices-list__alert">{recordingQueryError}</p>
+          ) : null}
+          {recordingQueryLatestError ? (
+            <p className="devices-list__alert">{recordingQueryLatestError}</p>
           ) : null}
           {selectedRecordingStatus?.latest_error ? (
             <p className="devices-list__alert">{selectedRecordingStatus.latest_error}</p>
