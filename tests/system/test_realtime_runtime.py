@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import cv2
+import numpy as np
+import pytest
+from sqlalchemy import select
+
+from apps.api.db.models import RecordingSegment
+from apps.api.db.session import SessionLocal
+from apps.api.devices.runtime import reset_ingestion_runtime_manager
+from apps.api.settings import get_settings
+from tests.system.test_realtime_api import build_operator_client
+from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload
+
+
+@pytest.fixture(autouse=True)
+def clear_settings_cache() -> None:
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def restore_session_local_bind() -> None:
+    original_bind = SessionLocal.kw.get("bind")
+    yield
+    SessionLocal.configure(bind=original_bind)
+
+
+@pytest.fixture(autouse=True)
+def reset_runtime_manager() -> None:
+    reset_ingestion_runtime_manager()
+    yield
+    reset_ingestion_runtime_manager()
+
+
+def _write_real_segment_artifacts(segment: RecordingSegment, *, camera_slug: str) -> None:
+    segment_dir = Path(segment.local_path)
+    segment_dir.mkdir(parents=True, exist_ok=True)
+    for frame_index in range(4):
+        frame = np.full((48, 72, 3), 48 + (frame_index * 20), dtype=np.uint8)
+        written = cv2.imwrite(str(segment_dir / f"frame-{frame_index:06d}.jpg"), frame)
+        assert written is True
+
+    metadata = {
+        "camera_id": segment.camera_id,
+        "stream_session_id": segment.stream_session_id,
+        "segment_index": segment.segment_index,
+        "start_timestamp": segment.start_timestamp.isoformat(),
+        "end_timestamp": segment.end_timestamp.isoformat(),
+        "frame_count": segment.frame_count,
+        "fps": segment.fps,
+        "status": segment.status,
+        "integrity_flag": segment.integrity_flag,
+        "camera_slug": camera_slug,
+    }
+    (segment_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
+
+def test_realtime_dashboard_snapshot_exposes_usable_primary_hls_and_runtime_media_events(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        segment = session.scalar(
+            select(RecordingSegment).where(
+                RecordingSegment.camera_id == camera_id,
+                RecordingSegment.stream_session_id == stream_session_id,
+            )
+        )
+        assert segment is not None
+        segment.local_path = str(
+            tmp_path
+            / "recordings"
+            / "demo-01"
+            / "2026/03/30/08"
+            / str(stream_session_id)
+            / "segment-000000"
+        )
+        session.add(segment)
+        session.commit()
+        session.refresh(segment)
+        _write_real_segment_artifacts(segment, camera_slug="demo-01")
+
+    payload = build_ingest_payload(camera_id, stream_session_id)
+    payload["frames"][0]["events"] = [
+        {
+            "event_type": "intrusion_detected",
+            "severity": "critical",
+            "title": "Intrusion detected",
+            "detail": "Main camera should take focus and expose a usable primary playlist",
+            "focus_recommended": True,
+            "focus_reason": "result:intrusion_detected",
+        }
+    ]
+    ingest_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=payload,
+    )
+    assert ingest_response.status_code == 202
+
+    snapshot_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert snapshot_response.status_code == 200
+    body = snapshot_response.json()
+    primary_media = next(item for item in body["media"] if item["camera_id"] == camera_id and item["profile"] == "primary")
+    assert primary_media["status"] == "ready"
+
+    playlist_response = client.get(primary_media["playlist_url"])
+    assert playlist_response.status_code == 200
+    assert "#EXTM3U" in playlist_response.text
+
+    focused_channel = next(item for item in body["channels"] if item["camera_id"] == camera_id)
+    history_query = parse_qs(urlparse(focused_channel["history_handoff_url"]).query)
+    assert history_query["camera_id"] == [str(camera_id)]
+    assert history_query["anchor_at"] and history_query["anchor_at"][0].endswith("Z")
+
+    media_event = next(
+        event
+        for event in body["events"]
+        if event["source_kind"] == "platform" and event["event_type"] == "realtime_media_unavailable"
+    )
+    assert media_event["camera_id"] != camera_id
+    assert "media" in media_event["detail"].lower()

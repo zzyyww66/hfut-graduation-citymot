@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from pathlib import Path
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_permission
@@ -15,8 +17,13 @@ from apps.api.realtime.schemas import (
     RealtimeFocusStateRead,
     RealtimeFocusUpdate,
 )
-from apps.api.realtime.service import build_dashboard_snapshot, query_realtime_overlay, update_focus_preference
-from apps.api.realtime.tickets import decode_ws_ticket
+from apps.api.realtime.service import (
+    build_dashboard_snapshot,
+    query_realtime_overlay,
+    resolve_realtime_media_asset,
+    update_focus_preference,
+)
+from apps.api.realtime.tickets import TicketPayload, decode_media_ticket, decode_ws_ticket
 from apps.api.results.schemas import ResultOverlayRead
 
 router = APIRouter(prefix="/realtime", tags=["realtime"])
@@ -24,6 +31,45 @@ router = APIRouter(prefix="/realtime", tags=["realtime"])
 
 def _not_found(error: ValueError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+
+
+def _media_forbidden(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+def _media_service_unavailable(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+
+
+def _media_type_for_asset(asset_name: str) -> str:
+    suffix = Path(asset_name).suffix.lower()
+    if suffix == ".m3u8":
+        return "application/vnd.apple.mpegurl"
+    if suffix == ".ts":
+        return "video/mp2t"
+    if suffix == ".mp4":
+        return "video/mp4"
+    return "application/octet-stream"
+
+
+def _validate_media_ticket_scope(
+    *,
+    ticket: str | None,
+    camera_id: int,
+    profile: str,
+) -> TicketPayload:
+    if ticket is None:
+        raise _media_forbidden("Missing realtime media ticket")
+
+    try:
+        payload = decode_media_ticket(ticket)
+    except (jwt.InvalidTokenError, ValueError) as error:
+        raise _media_forbidden("Invalid realtime media ticket") from error
+
+    if payload.camera_id != camera_id or payload.profile != profile:
+        raise _media_forbidden("Realtime media ticket scope does not match requested asset")
+
+    return payload
 
 
 async def _stream_subscription_messages(
@@ -114,3 +160,50 @@ def get_realtime_overlay(
         return query_realtime_overlay(db, camera_id=camera_id, start=start, end=end)
     except ValueError as error:
         raise _not_found(error) from error
+
+
+@router.get("/media/cameras/{camera_id}/{profile}/index.m3u8")
+def get_realtime_media_playlist(
+    camera_id: int,
+    profile: str,
+    ticket: str | None = None,
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    payload = _validate_media_ticket_scope(ticket=ticket, camera_id=camera_id, profile=profile)
+    try:
+        asset_path = resolve_realtime_media_asset(
+            db,
+            camera_id=camera_id,
+            profile=profile,
+            stream_session_id=payload.stream_session_id,
+            asset_name="index.m3u8",
+        )
+    except ValueError as error:
+        raise _not_found(error) from error
+    except RuntimeError as error:
+        raise _media_service_unavailable(str(error)) from error
+    return FileResponse(asset_path, media_type=_media_type_for_asset(asset_path.name))
+
+
+@router.get("/media/cameras/{camera_id}/{profile}/{asset_name}")
+def get_realtime_media_asset(
+    camera_id: int,
+    profile: str,
+    asset_name: str,
+    ticket: str | None = None,
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    payload = _validate_media_ticket_scope(ticket=ticket, camera_id=camera_id, profile=profile)
+    try:
+        asset_path = resolve_realtime_media_asset(
+            db,
+            camera_id=camera_id,
+            profile=profile,
+            stream_session_id=payload.stream_session_id,
+            asset_name=asset_name,
+        )
+    except ValueError as error:
+        raise _not_found(error) from error
+    except RuntimeError as error:
+        raise _media_service_unavailable(str(error)) from error
+    return FileResponse(asset_path, media_type=_media_type_for_asset(asset_path.name))

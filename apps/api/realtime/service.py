@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Iterable
 
 from sqlalchemy import and_, desc, func, or_, select
@@ -16,6 +17,7 @@ from apps.api.results.service import list_camera_result_statuses, query_camera_r
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
 from apps.api.realtime.event_hub import publish_focus_updated
 from apps.api.realtime.focus import FocusCandidate, FocusPolicy, resolve_focus_transition
+from apps.api.realtime.media import RecordingSegmentHlsProvider
 from apps.api.realtime.schemas import (
     RealtimeChannelSummaryRead,
     RealtimeDashboardSnapshotRead,
@@ -195,11 +197,13 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
         now=now,
     )
     media = build_media_descriptors(
+        db=db,
         user_id=user_id,
         channels=channels,
         focus_camera_id=focus.camera_id,
         now=now,
     )
+    events = merge_realtime_events(events, build_media_runtime_events(channels=channels, media=media, now=now))
     return RealtimeDashboardSnapshotRead(
         channels=channels,
         focus=focus,
@@ -355,15 +359,35 @@ def build_channel_summaries(
 
 def build_media_descriptors(
     *,
+    db: Session,
     user_id: int,
     channels: list[RealtimeChannelSummaryRead],
     focus_camera_id: int | None,
     now: datetime,
 ) -> list[RealtimeMediaDescriptorRead]:
     ttl_seconds = get_settings().realtime_media_ticket_ttl_seconds
+    media_provider = RecordingSegmentHlsProvider()
     descriptors: list[RealtimeMediaDescriptorRead] = []
     for channel in channels:
         profile = "primary" if channel.camera_id == focus_camera_id else "tile"
+        status = "unavailable"
+        if channel.active_stream_session_id is not None:
+            try:
+                media_state = media_provider.materialize(
+                    db,
+                    camera_id=channel.camera_id,
+                    camera_slug=channel.camera_slug,
+                    stream_session_id=channel.active_stream_session_id,
+                )
+            except Exception:
+                LOGGER.exception(
+                    "Failed to refresh realtime media for camera %s stream session %s",
+                    channel.camera_id,
+                    channel.active_stream_session_id,
+                )
+                status = "degraded"
+            else:
+                status = media_state.profiles[profile].status
         descriptors.append(
             RealtimeMediaDescriptorRead(
                 camera_id=channel.camera_id,
@@ -374,10 +398,53 @@ def build_media_descriptors(
                 ),
                 expires_at=now + timedelta(seconds=ttl_seconds),
                 latency_class="live-window",
-                status="ready" if channel.active_stream_session_id is not None else "unavailable",
+                status=status,
             )
         )
     return descriptors
+
+
+def build_media_runtime_events(
+    *,
+    channels: list[RealtimeChannelSummaryRead],
+    media: list[RealtimeMediaDescriptorRead],
+    now: datetime,
+) -> list[RealtimeEventRead]:
+    channels_by_camera = {channel.camera_id: channel for channel in channels}
+    events: list[RealtimeEventRead] = []
+    for descriptor in media:
+        if descriptor.status == "ready":
+            continue
+
+        channel = channels_by_camera.get(descriptor.camera_id)
+        if channel is None or channel.active_stream_session_id is None:
+            continue
+
+        severity = "critical" if descriptor.status == "degraded" else "warning"
+        events.append(
+            RealtimeEventRead(
+                event_id=f"runtime-media-{descriptor.camera_id}-{descriptor.profile}",
+                camera_id=descriptor.camera_id,
+                event_type="realtime_media_unavailable",
+                source_kind="platform",
+                severity=severity,
+                occurred_at=now,
+                title=f"{channel.display_name} realtime media {descriptor.status}",
+                detail=(
+                    f"{descriptor.profile} media is {descriptor.status} for "
+                    f"{channel.display_name} (stream status: {channel.stream_status})."
+                ),
+                focus_recommended=False,
+                focus_reason=None,
+            )
+        )
+    return events
+
+
+def merge_realtime_events(*event_groups: list[RealtimeEventRead]) -> list[RealtimeEventRead]:
+    combined = [event for group in event_groups for event in group]
+    combined.sort(key=lambda item: (item.occurred_at, item.event_id), reverse=True)
+    return combined[: get_settings().realtime_event_limit]
 
 
 def _normalize_result_event_severity(event: dict[str, object]) -> str:
@@ -556,3 +623,24 @@ def query_realtime_overlay(
 def build_history_handoff(camera_id: int, *, anchor_at: datetime | None) -> str:
     resolved_anchor_at = datetime.now(UTC) if anchor_at is None else _normalize_utc(anchor_at)
     return f"/history?camera_id={camera_id}&anchor_at={_isoformat_z(resolved_anchor_at)}"
+
+
+def resolve_realtime_media_asset(
+    db: Session,
+    *,
+    camera_id: int,
+    profile: str,
+    stream_session_id: int | None,
+    asset_name: str,
+) -> Path:
+    camera = db.get(Camera, camera_id)
+    if camera is None:
+        raise ValueError(f"Camera {camera_id} does not exist")
+    return RecordingSegmentHlsProvider().resolve_asset_path(
+        db,
+        camera_id=camera.id,
+        camera_slug=camera.slug,
+        stream_session_id=stream_session_id,
+        profile=profile,
+        asset_name=asset_name,
+    )
