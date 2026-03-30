@@ -131,3 +131,72 @@ def test_realtime_dashboard_snapshot_exposes_usable_primary_hls_and_runtime_medi
     )
     assert media_event["camera_id"] != camera_id
     assert "media" in media_event["detail"].lower()
+
+
+def test_realtime_dashboard_snapshot_marks_unusable_primary_media_unavailable_and_emits_platform_event(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        segment = session.scalar(
+            select(RecordingSegment).where(
+                RecordingSegment.camera_id == camera_id,
+                RecordingSegment.stream_session_id == stream_session_id,
+            )
+        )
+        assert segment is not None
+        segment.local_path = str(
+            tmp_path
+            / "recordings"
+            / "demo-01"
+            / "2026/03/30/08"
+            / str(stream_session_id)
+            / "segment-000000"
+        )
+        segment.status = "failed"
+        segment.integrity_flag = "corrupt"
+        session.add(segment)
+        session.commit()
+        session.refresh(segment)
+        _write_real_segment_artifacts(segment, camera_slug="demo-01")
+
+    payload = build_ingest_payload(camera_id, stream_session_id)
+    payload["frames"][0]["events"] = [
+        {
+            "event_type": "intrusion_detected",
+            "severity": "critical",
+            "title": "Intrusion detected",
+            "detail": "Main camera has unusable recorded media and should degrade locally",
+            "focus_recommended": True,
+            "focus_reason": "result:intrusion_detected",
+        }
+    ]
+    ingest_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=payload,
+    )
+    assert ingest_response.status_code == 202
+
+    snapshot_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert snapshot_response.status_code == 200
+    body = snapshot_response.json()
+    primary_media = next(item for item in body["media"] if item["camera_id"] == camera_id and item["profile"] == "primary")
+    assert primary_media["status"] == "unavailable"
+
+    playlist_response = client.get(primary_media["playlist_url"])
+    assert playlist_response.status_code == 404
+
+    media_event = next(
+        event
+        for event in body["events"]
+        if event["source_kind"] == "platform"
+        and event["event_type"] == "realtime_media_unavailable"
+        and event["camera_id"] == camera_id
+    )
+    assert media_event["severity"] == "warning"
+    assert "primary media is unavailable" in media_event["detail"].lower()

@@ -76,6 +76,16 @@ class _SourceSegment:
                 return max((end_at - start_at).total_seconds(), 0.001)
         return max(float(self.row.duration_seconds), 0.001)
 
+    @property
+    def status(self) -> str:
+        raw_value = self.metadata.get("status", self.row.status)
+        return str(raw_value)
+
+    @property
+    def integrity_flag(self) -> str:
+        raw_value = self.metadata.get("integrity_flag", self.row.integrity_flag)
+        return str(raw_value)
+
 
 class RecordingSegmentHlsProvider:
     def __init__(
@@ -318,7 +328,8 @@ class RecordingSegmentHlsProvider:
             .where(
                 RecordingSegment.camera_id == camera_id,
                 RecordingSegment.stream_session_id == stream_session_id,
-                RecordingSegment.status != "expired",
+                RecordingSegment.status == "finalized",
+                RecordingSegment.integrity_flag == "ok",
                 RecordingSegment.frame_count > 0,
             )
             .order_by(RecordingSegment.segment_index.desc(), RecordingSegment.id.desc())
@@ -330,13 +341,14 @@ class RecordingSegmentHlsProvider:
             directory = Path(row.local_path)
             if not directory.exists() or not directory.is_dir():
                 continue
-            segments.append(
-                _SourceSegment(
-                    row=row,
-                    directory=directory,
-                    metadata=self._read_metadata(directory),
-                )
+            source_segment = _SourceSegment(
+                row=row,
+                directory=directory,
+                metadata=self._read_metadata(directory),
             )
+            if source_segment.status != "finalized" or source_segment.integrity_flag != "ok":
+                continue
+            segments.append(source_segment)
         return segments
 
     def _read_metadata(self, directory: Path) -> dict[str, Any]:

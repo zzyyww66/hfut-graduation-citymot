@@ -46,6 +46,8 @@ def _write_segment_frames(
     stream_session_id: int,
     start_timestamp: datetime,
     end_timestamp: datetime,
+    status: str = "finalized",
+    integrity_flag: str = "ok",
     frame_count: int = 4,
     fps: float = 2.0,
 ) -> None:
@@ -63,13 +65,18 @@ def _write_segment_frames(
         "end_timestamp": end_timestamp.isoformat(),
         "frame_count": frame_count,
         "fps": fps,
-        "status": "finalized",
-        "integrity_flag": "ok",
+        "status": status,
+        "integrity_flag": integrity_flag,
     }
     (segment_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
 
-def _seed_realtime_media_camera(tmp_path: Path) -> tuple[int, int, str]:
+def _seed_realtime_media_camera(
+    tmp_path: Path,
+    *,
+    status: str = "finalized",
+    integrity_flag: str = "ok",
+) -> tuple[int, int, str]:
     start_timestamp = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
     end_timestamp = start_timestamp + timedelta(seconds=2)
 
@@ -108,6 +115,8 @@ def _seed_realtime_media_camera(tmp_path: Path) -> tuple[int, int, str]:
             stream_session_id=stream_session.id,
             start_timestamp=start_timestamp,
             end_timestamp=end_timestamp,
+            status=status,
+            integrity_flag=integrity_flag,
         )
         session.add(
             RecordingSegment(
@@ -122,8 +131,8 @@ def _seed_realtime_media_camera(tmp_path: Path) -> tuple[int, int, str]:
                 fps=2.0,
                 frame_count=4,
                 duration_seconds=2.0,
-                status="finalized",
-                integrity_flag="ok",
+                status=status,
+                integrity_flag=integrity_flag,
             )
         )
         session.commit()
@@ -158,6 +167,39 @@ def test_recording_segment_hls_provider_materializes_tile_and_primary_playlists(
     assert (stream_root / "tile" / "index.m3u8").exists()
     assert (stream_root / "primary" / "index.m3u8").exists()
     assert "#EXTM3U" in (stream_root / "primary" / "index.m3u8").read_text(encoding="utf-8")
+
+
+def test_recording_segment_hls_provider_rejects_failed_or_corrupt_segments(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(
+        tmp_path,
+        status="failed",
+        integrity_flag="corrupt",
+    )
+
+    from apps.api.realtime.media import RecordingSegmentHlsProvider
+
+    provider = RecordingSegmentHlsProvider()
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        media_state = provider.materialize(
+            session,
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session_id,
+        )
+
+    stream_root = tmp_path / "hls" / camera_slug / str(stream_session_id)
+    assert media_state.stream_root == stream_root
+    assert media_state.profiles["tile"].status == "unavailable"
+    assert media_state.profiles["primary"].status == "unavailable"
+    assert media_state.profiles["primary"].asset_names == ()
+    assert not (stream_root / "primary" / "index.m3u8").exists()
 
 
 def test_realtime_media_routes_serve_ticket_scoped_playlist_and_assets(
