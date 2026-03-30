@@ -69,6 +69,7 @@ def _collapse_active_stream_sessions(
 
 def start_stream_session(db: Session, camera_id: int) -> StreamSession:
     runtime_manager = get_ingestion_runtime_manager()
+    settings = get_settings()
     camera = db.scalar(_select_camera_for_mutation(camera_id, db))
     if camera is None:
         raise ValueError(f"Camera {camera_id} does not exist")
@@ -85,10 +86,15 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
                     normalized_source=normalized_source,
                     adapter=get_source_adapter(camera.source_type),
                     reconnect_backoff_seconds=existing_stream_session.reconnect_backoff_seconds,
-                    health_poll_interval_seconds=get_settings().stream_health_poll_interval_seconds,
-                    recordings_root=str(get_settings().recordings_root),
-                    recording_segment_duration_seconds=get_settings().recording_segment_duration_seconds,
-                    recording_retention_days=get_settings().recording_retention_days,
+                    health_poll_interval_seconds=settings.stream_health_poll_interval_seconds,
+                    recordings_root=str(settings.recordings_root),
+                    recording_segment_duration_seconds=settings.recording_segment_duration_seconds,
+                    recording_retention_days=settings.recording_retention_days,
+                    result_manifest_path=str(settings.result_manifest_path),
+                    result_replay_batch_size=settings.result_replay_batch_size,
+                    result_replay_tick_seconds=settings.result_replay_tick_seconds,
+                    edge_ingest_api_base_url=settings.edge_ingest_api_base_url,
+                    edge_ingest_token=settings.edge_ingest_token.get_secret_value(),
                     database_url=_database_url_for_session(db),
                 )
             )
@@ -126,10 +132,15 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
             normalized_source=normalized_source,
             adapter=source_adapter,
             reconnect_backoff_seconds=stream_session.reconnect_backoff_seconds,
-            health_poll_interval_seconds=get_settings().stream_health_poll_interval_seconds,
-            recordings_root=str(get_settings().recordings_root),
-            recording_segment_duration_seconds=get_settings().recording_segment_duration_seconds,
-            recording_retention_days=get_settings().recording_retention_days,
+            health_poll_interval_seconds=settings.stream_health_poll_interval_seconds,
+            recordings_root=str(settings.recordings_root),
+            recording_segment_duration_seconds=settings.recording_segment_duration_seconds,
+            recording_retention_days=settings.recording_retention_days,
+            result_manifest_path=str(settings.result_manifest_path),
+            result_replay_batch_size=settings.result_replay_batch_size,
+            result_replay_tick_seconds=settings.result_replay_tick_seconds,
+            edge_ingest_api_base_url=settings.edge_ingest_api_base_url,
+            edge_ingest_token=settings.edge_ingest_token.get_secret_value(),
             database_url=_database_url_for_session(db),
         )
     )

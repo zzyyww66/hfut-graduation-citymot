@@ -12,6 +12,12 @@ from apps.api.db.models.devices import Camera, StreamSession
 from apps.api.db.session import build_engine
 from apps.api.devices.adapters import NormalizedSource, SourceAdapter, SourceProbe
 from apps.api.recordings.recorder import RecorderDescriptor, SegmentRecorder
+from apps.api.results.publisher import ResultIngestPublisher, build_result_ingest_publisher
+from apps.api.results.runtime import (
+    ResultRuntimeSnapshot,
+    StructuredResultReplayer,
+    get_replay_dataset_coordinator,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -37,6 +43,11 @@ class RuntimeSessionDescriptor:
     recordings_root: str
     recording_segment_duration_seconds: int
     recording_retention_days: int
+    result_manifest_path: str
+    result_replay_batch_size: int
+    result_replay_tick_seconds: float
+    edge_ingest_api_base_url: str
+    edge_ingest_token: str
     database_url: str
 
 
@@ -78,6 +89,25 @@ class _SessionWorker:
                 database_url=descriptor.database_url,
             )
         )
+        self._result_publisher: ResultIngestPublisher | None = None
+        self._result_replayer: StructuredResultReplayer | None = None
+        self._result_snapshot: ResultRuntimeSnapshot | None = None
+        if descriptor.normalized_source.source_type == "simulated_edge":
+            self._result_publisher = build_result_ingest_publisher(
+                api_base_url=descriptor.edge_ingest_api_base_url,
+                edge_ingest_token=descriptor.edge_ingest_token,
+            )
+            self._result_replayer = StructuredResultReplayer(
+                manifest_path=Path(descriptor.result_manifest_path),
+                camera_id=descriptor.camera_id,
+                camera_slug=descriptor.camera_slug,
+                stream_session_id=descriptor.stream_session_id,
+                batch_size=descriptor.result_replay_batch_size,
+                replay_tick_seconds=descriptor.result_replay_tick_seconds,
+                publisher=self._result_publisher,
+                coordinator=get_replay_dataset_coordinator(),
+            )
+            self._result_snapshot = self._result_replayer.snapshot
 
     def start(self) -> None:
         self._thread.start()
@@ -97,6 +127,9 @@ class _SessionWorker:
 
     def recording_snapshot(self) -> RecordingRuntimeSnapshot:
         return self._recording_snapshot
+
+    def result_snapshot(self) -> ResultRuntimeSnapshot | None:
+        return self._result_snapshot
 
     def _persist_runtime_state(
         self,
@@ -140,6 +173,31 @@ class _SessionWorker:
             last_recorder_error=last_recorder_error,
             latest_finalized_at=self._recorder.latest_finalized_at,
         )
+
+    def _publish_due_results(self, now: datetime) -> None:
+        if self._result_replayer is None:
+            return
+        try:
+            self._result_snapshot = self._result_replayer.publish_due(now)
+        except Exception as error:  # pragma: no cover - defensive path
+            LOGGER.exception(
+                "Camera %s stream session %s result replay failed unexpectedly",
+                self.descriptor.camera_id,
+                self.descriptor.stream_session_id,
+            )
+            previous = self._result_snapshot
+            self._result_snapshot = ResultRuntimeSnapshot(
+                camera_id=self.descriptor.camera_id,
+                dataset_slug=None if previous is None else previous.dataset_slug,
+                replay_state="degraded",
+                publisher_active=False,
+                latest_batch_sequence=None if previous is None else previous.latest_batch_sequence,
+                latest_frame_timestamp=None if previous is None else previous.latest_frame_timestamp,
+                last_successful_ingest_at=None if previous is None else previous.last_successful_ingest_at,
+                latest_duplicate_delivery_count=0 if previous is None else previous.latest_duplicate_delivery_count,
+                alignment_warning_count=0 if previous is None else previous.alignment_warning_count,
+                last_publish_error=str(error),
+            )
 
     def _retry_delay_seconds(self) -> float:
         return float(self.descriptor.reconnect_backoff_seconds)
@@ -284,7 +342,9 @@ class _SessionWorker:
                     continue
 
                 try:
-                    self._recorder.append_frame(frame, captured_at=datetime.now(UTC))
+                    current_time = datetime.now(UTC)
+                    self._publish_due_results(current_time)
+                    self._recorder.append_frame(frame, captured_at=current_time)
                     self._set_recording_snapshot(last_recorder_error=None)
                 except OSError as error:
                     recorder_error = self._finalize_recorder(
@@ -346,6 +406,10 @@ class _SessionWorker:
                 stopped_at=now,
             )
             self._mark_initial_state_ready()
+            if self._result_replayer is not None:
+                self._result_replayer.close()
+            if self._result_publisher is not None:
+                self._result_publisher.close()
             self._engine.dispose()
 
 
@@ -385,6 +449,11 @@ class IngestionRuntimeManager:
         with self._lock:
             worker = self._workers.get(camera_id)
             return None if worker is None else worker.recording_snapshot()
+
+    def get_result_snapshot(self, camera_id: int) -> ResultRuntimeSnapshot | None:
+        with self._lock:
+            worker = self._workers.get(camera_id)
+            return None if worker is None else worker.result_snapshot()
 
     def stop_all(self) -> None:
         with self._lock:
