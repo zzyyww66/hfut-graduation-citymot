@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+
+class RealtimeChannelSummaryRead(BaseModel):
+    camera_id: int
+    camera_slug: str
+    display_name: str
+    active_stream_session_id: int | None = None
+    stream_status: str
+    recording_health: str
+    result_freshness: str
+    alert_count: int
+    latest_error: str | None = None
+    history_handoff_url: str
+    focused: bool
+
+
+class RealtimeFocusStateRead(BaseModel):
+    mode: Literal["manual_locked", "manual_with_auto_follow", "auto_follow"]
+    camera_id: int | None = None
+    locked_camera_id: int | None = None
+    return_camera_id: int | None = None
+    auto_follow_enabled: bool
+    last_switch_reason: str | None = None
+    cooldown_active: bool
+
+
+class RealtimeEventRead(BaseModel):
+    event_id: str
+    camera_id: int | None = None
+    event_type: str
+    source_kind: Literal["result", "platform"]
+    severity: Literal["info", "warning", "critical"]
+    occurred_at: datetime
+    title: str
+    detail: str | None = None
+    focus_recommended: bool
+    focus_reason: str | None = None
+
+
+class RealtimeMediaDescriptorRead(BaseModel):
+    camera_id: int
+    profile: Literal["tile", "primary"]
+    playlist_url: str
+    expires_at: datetime
+    latency_class: str
+    status: str
+
+
+class RealtimeDashboardSnapshotRead(BaseModel):
+    channels: list[RealtimeChannelSummaryRead]
+    focus: RealtimeFocusStateRead
+    events: list[RealtimeEventRead]
+    media: list[RealtimeMediaDescriptorRead]
+    server_time: datetime
+    ws_ticket: str
+
+
+class RealtimeFocusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["manual_locked", "manual_with_auto_follow", "auto_follow"]
+    camera_id: int | None = None
+    auto_follow_enabled: bool = True
+
