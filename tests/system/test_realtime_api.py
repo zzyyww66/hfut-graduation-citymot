@@ -194,6 +194,7 @@ def insert_platform_runtime_event(
     camera_id: int | None,
     stream_session_id: int | None,
     event_type: str = "recorder_stale",
+    severity: str = "warning",
     title: str = "Recorder is stale",
     detail: str = "No finalized recording segment landed in the last interval",
     focus_recommended: bool = True,
@@ -207,7 +208,7 @@ def insert_platform_runtime_event(
                 stream_session_id=stream_session_id,
                 event_type=event_type,
                 source_kind="platform",
-                severity="warning",
+                severity=severity,
                 title=title,
                 detail=detail,
                 focus_recommended=focus_recommended,
@@ -309,6 +310,44 @@ def test_realtime_dashboard_snapshot_keeps_sparse_recent_result_event_after_many
     assert result_event["camera_id"] == camera_id
 
 
+def test_realtime_dashboard_snapshot_prefers_higher_priority_event_over_newer_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    warning_camera_id = camera_ids[1]
+    critical_camera_id = camera_ids[2]
+    warning_session_id = lookup_active_stream_session_id(warning_camera_id)
+    critical_session_id = lookup_active_stream_session_id(critical_camera_id)
+
+    insert_platform_runtime_event(
+        camera_id=warning_camera_id,
+        stream_session_id=warning_session_id,
+        event_type="alignment_warning",
+        severity="warning",
+        title="Fresh warning",
+        detail="A newer warning landed on camera 2",
+        focus_reason="platform:warning",
+        occurred_at=datetime(2026, 3, 30, 8, 30, 6, tzinfo=UTC),
+    )
+    insert_platform_runtime_event(
+        camera_id=critical_camera_id,
+        stream_session_id=critical_session_id,
+        event_type="stream_failure",
+        severity="critical",
+        title="Slightly older critical event",
+        detail="A critical failure landed slightly earlier on camera 3",
+        focus_reason="platform:critical",
+        occurred_at=datetime(2026, 3, 30, 8, 30, 5, tzinfo=UTC),
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["focus"]["camera_id"] == critical_camera_id
+
+
 def test_realtime_dashboard_snapshot_persists_auto_focus_state_across_repeated_snapshots(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -375,6 +414,80 @@ def test_realtime_dashboard_snapshot_persists_auto_focus_state_across_repeated_s
     assert second_preference is not None
     assert second_preference.locked_camera_id == first_auto_camera_id
     assert second_preference.last_focus_changed_at == first_focus_changed_at
+
+
+def test_realtime_dashboard_snapshot_allows_switch_when_old_warning_ages_out_of_event_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    stale_warning_camera_id = camera_ids[1]
+    fresh_warning_camera_id = camera_ids[2]
+    stale_warning_session_id = lookup_active_stream_session_id(stale_warning_camera_id)
+    fresh_warning_session_id = lookup_active_stream_session_id(fresh_warning_camera_id)
+
+    first_event_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=build_camera_ingest_payload(
+            camera_id=stale_warning_camera_id,
+            camera_slug="demo-02",
+            stream_session_id=stale_warning_session_id,
+            frame_timestamp_ms=1000,
+            batch_sequence=31,
+            detail="Old warning that should age out of the realtime event window",
+        ),
+    )
+    assert first_event_response.status_code == 202
+
+    first_snapshot = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert first_snapshot.status_code == 200
+    assert first_snapshot.json()["focus"]["camera_id"] == stale_warning_camera_id
+
+    with SessionLocal() as session:
+        operator_user_id = session.scalar(select(User.id).where(User.email == "operator@citymot.io"))
+        preference = session.scalar(
+            select(RealtimeOperatorPreference).where(RealtimeOperatorPreference.user_id == operator_user_id)
+        )
+        assert preference is not None
+        preference.last_focus_changed_at = datetime(2026, 3, 30, 8, 29, 0, tzinfo=UTC)
+        session.add(preference)
+
+        for offset in range(40):
+            session.add(
+                PlatformRuntimeEvent(
+                    camera_id=None,
+                    stream_session_id=None,
+                    event_type=f"heartbeat-{offset}",
+                    source_kind="platform",
+                    severity="info",
+                    title=f"Heartbeat {offset}",
+                    detail="Background platform heartbeat",
+                    focus_recommended=False,
+                    focus_reason=None,
+                    occurred_at=datetime(2026, 3, 30, 8, 30, 1, 100000, tzinfo=UTC) + timedelta(milliseconds=offset),
+                )
+            )
+        session.commit()
+
+    second_event_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=build_camera_ingest_payload(
+            camera_id=fresh_warning_camera_id,
+            camera_slug="demo-03",
+            stream_session_id=fresh_warning_session_id,
+            frame_timestamp_ms=2000,
+            batch_sequence=41,
+            detail="Fresh warning that should take focus after the old one ages out",
+        ),
+    )
+    assert second_event_response.status_code == 202
+
+    second_snapshot = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert second_snapshot.status_code == 200
+    assert second_snapshot.json()["focus"]["camera_id"] == fresh_warning_camera_id
 
 
 def test_realtime_dashboard_snapshot_includes_global_platform_runtime_events(

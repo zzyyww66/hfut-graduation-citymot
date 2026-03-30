@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Iterable
 
-from sqlalchemy import desc, or_, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import Camera, FrameResult, PlatformRuntimeEvent, RealtimeOperatorPreference, StreamSession
@@ -64,15 +64,28 @@ def _event_priority(event: RealtimeEventRead) -> int:
 
 
 def _build_focus_candidate(events: Iterable[RealtimeEventRead]) -> FocusCandidate | None:
+    best_event: RealtimeEventRead | None = None
     for event in events:
         if event.camera_id is None or not event.focus_recommended:
             continue
-        return FocusCandidate(
-            camera_id=event.camera_id,
-            priority=_event_priority(event),
-            reason=event.focus_reason or f"event:{event.event_type}",
-        )
-    return None
+        if best_event is None:
+            best_event = event
+            continue
+        if (_event_priority(event), event.occurred_at, event.event_id) > (
+            _event_priority(best_event),
+            best_event.occurred_at,
+            best_event.event_id,
+        ):
+            best_event = event
+
+    if best_event is None:
+        return None
+
+    return FocusCandidate(
+        camera_id=best_event.camera_id,
+        priority=_event_priority(best_event),
+        reason=best_event.focus_reason or f"event:{best_event.event_type}",
+    )
 
 
 def _build_current_focus_candidate(
@@ -96,8 +109,6 @@ def _build_current_focus_candidate(
     current_status = result_statuses.get(current_camera_id)
     if current_status is not None and current_status.latest_error is not None:
         return FocusCandidate(camera_id=current_camera_id, priority=100, reason="event:channel_error")
-    if current_status is not None and current_status.alignment_warning_count_total > 0:
-        return FocusCandidate(camera_id=current_camera_id, priority=90, reason="event:alignment_warning")
 
     return FocusCandidate(camera_id=current_camera_id, priority=50, reason="steady_state")
 
@@ -371,15 +382,30 @@ def _list_recent_result_events(
         return []
 
     events: list[RealtimeEventRead] = []
-    frame_batch_size = max(limit * 4, 100)
-    offset = 0
+    frame_batch_size = max(limit, 10)
+    cursor_timestamp: datetime | None = None
+    cursor_id: int | None = None
 
     while len(events) < limit:
+        frame_filters = [
+            FrameResult.camera_id.in_(camera_ids),
+            func.json_array_length(FrameResult.raw_events) > 0,
+        ]
+        if cursor_timestamp is not None and cursor_id is not None:
+            frame_filters.append(
+                or_(
+                    FrameResult.absolute_timestamp < cursor_timestamp,
+                    and_(
+                        FrameResult.absolute_timestamp == cursor_timestamp,
+                        FrameResult.id < cursor_id,
+                    ),
+                )
+            )
+
         frame_rows = db.scalars(
             select(FrameResult)
-            .where(FrameResult.camera_id.in_(camera_ids))
+            .where(*frame_filters)
             .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
-            .offset(offset)
             .limit(frame_batch_size)
         ).all()
         if not frame_rows:
@@ -409,7 +435,8 @@ def _list_recent_result_events(
 
         if len(frame_rows) < frame_batch_size:
             break
-        offset += frame_batch_size
+        cursor_timestamp = frame_rows[-1].absolute_timestamp
+        cursor_id = frame_rows[-1].id
 
     events.sort(key=lambda item: (item.occurred_at, item.event_id), reverse=True)
     return events[:limit]
