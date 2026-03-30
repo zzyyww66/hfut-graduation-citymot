@@ -61,6 +61,7 @@ class _SessionWorker:
             name=f"citymot-ingest-{descriptor.camera_id}",
             daemon=True,
         )
+        self._result_thread: Thread | None = None
         self._reconnect_attempts = 0
         self._last_error: str | None = None
         self._engine = build_engine(descriptor.database_url)
@@ -108,9 +109,16 @@ class _SessionWorker:
                 coordinator=get_replay_dataset_coordinator(),
             )
             self._result_snapshot = self._result_replayer.snapshot
+            self._result_thread = Thread(
+                target=self._run_result_loop,
+                name=f"citymot-replay-{descriptor.camera_id}",
+                daemon=True,
+            )
 
     def start(self) -> None:
         self._thread.start()
+        if self._result_thread is not None:
+            self._result_thread.start()
 
     def await_initial_state(self, timeout_seconds: float = 5.0) -> None:
         if not self._initial_state_ready.wait(timeout=timeout_seconds):
@@ -121,6 +129,8 @@ class _SessionWorker:
     def stop(self) -> None:
         self._stop_event.set()
         self._thread.join(timeout=5.0)
+        if self._result_thread is not None:
+            self._result_thread.join(timeout=5.0)
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
@@ -199,6 +209,17 @@ class _SessionWorker:
                 last_publish_error=str(error),
             )
 
+    def _run_result_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._publish_due_results(datetime.now(UTC))
+            if self._result_snapshot is not None and self._result_snapshot.replay_state in {
+                "completed",
+                "degraded",
+            }:
+                return
+            if self._stop_event.wait(timeout=self.descriptor.result_replay_tick_seconds):
+                return
+
     def _retry_delay_seconds(self) -> float:
         return float(self.descriptor.reconnect_backoff_seconds)
 
@@ -262,8 +283,11 @@ class _SessionWorker:
             last_error=probe.last_error,
             last_heartbeat_at=datetime.now(UTC),
         )
-        if not (status == "running" and probe.stream is not None):
-            self._mark_initial_state_ready()
+        if status == "running" and probe.stream is not None:
+            if self.descriptor.normalized_source.source_type == "simulated_edge":
+                self._mark_initial_state_ready()
+            return
+        self._mark_initial_state_ready()
 
     def _run(self) -> None:
         active_stream = None
@@ -342,9 +366,7 @@ class _SessionWorker:
                     continue
 
                 try:
-                    current_time = datetime.now(UTC)
-                    self._publish_due_results(current_time)
-                    self._recorder.append_frame(frame, captured_at=current_time)
+                    self._recorder.append_frame(frame, captured_at=datetime.now(UTC))
                     self._set_recording_snapshot(last_recorder_error=None)
                 except OSError as error:
                     recorder_error = self._finalize_recorder(

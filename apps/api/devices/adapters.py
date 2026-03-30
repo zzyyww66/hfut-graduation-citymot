@@ -143,6 +143,13 @@ class SimulatedEdgeSourceAdapter(SourceAdapter):
             last_error=f"Simulated edge replay reached the end of stream: {normalized_source.resolved_uri}",
         )
 
+    def _probe_source(self, normalized_source: NormalizedSource) -> SourceProbe:
+        return SourceProbe(
+            health_state="healthy",
+            last_error=None,
+            stream=iter(LazyDataLoader(normalized_source.resolved_uri)),
+        )
+
     def _unavailable_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
         return SourceProbe(
             health_state="source_unavailable",

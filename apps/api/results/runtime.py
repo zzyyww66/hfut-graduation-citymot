@@ -270,6 +270,7 @@ class StructuredResultReplayer:
             raise ReplayDatasetManifestError(f"Replay result file not found: {channel.result_path}") from error
 
         frames: list[ResultFrameIngest] = []
+        previous_timestamp_ms: int | None = None
         for line_number, line in enumerate(raw_lines, start=1):
             if not line.strip():
                 continue
@@ -284,16 +285,23 @@ class StructuredResultReplayer:
                     f"Result record in {channel.result_path} line {line_number} must be an object"
                 )
             try:
+                frame_timestamp_ms = resolve_result_frame_timestamp_ms(raw_record, channel)
+                if previous_timestamp_ms is not None and frame_timestamp_ms < previous_timestamp_ms:
+                    raise ReplayDatasetManifestError(
+                        f"Out of order frame_timestamp_ms in {channel.result_path} line {line_number}: "
+                        f"{frame_timestamp_ms} < {previous_timestamp_ms}"
+                    )
                 frames.append(
                     ResultFrameIngest(
                         frame_index=int(raw_record["frame_index"]),
-                        frame_timestamp_ms=resolve_result_frame_timestamp_ms(raw_record, channel),
+                        frame_timestamp_ms=frame_timestamp_ms,
                         detections=list(raw_record.get("detections", [])),
                         tracks=list(raw_record.get("tracks", [])),
                         track_points=list(raw_record.get("track_points", [])),
                         events=list(raw_record.get("events", [])),
                     )
                 )
+                previous_timestamp_ms = frame_timestamp_ms
             except (KeyError, TypeError, ValueError, ReplayDatasetManifestError) as error:
                 raise ReplayDatasetManifestError(
                     f"Invalid result record in {channel.result_path} line {line_number}: {error}"

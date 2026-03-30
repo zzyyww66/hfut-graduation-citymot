@@ -304,7 +304,7 @@ def test_malformed_result_file_degrades_only_affected_channel(
     assert "json" in bad_snapshot.last_publish_error.lower()
 
 
-def test_out_of_order_replay_file_marks_channel_degraded_after_ingest_conflict(
+def test_out_of_order_replay_file_marks_channel_degraded_even_when_split_across_batches(
     configured_db: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -342,7 +342,7 @@ def test_out_of_order_replay_file_marks_channel_degraded_after_ingest_conflict(
     monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(manifest_path.parent))
     monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
     monkeypatch.setenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", "0.01")
-    monkeypatch.setenv("CITYMOT_RESULT_REPLAY_BATCH_SIZE", "2")
+    monkeypatch.setenv("CITYMOT_RESULT_REPLAY_BATCH_SIZE", "1")
     get_settings.cache_clear()
     install_local_publisher(monkeypatch)
 
@@ -382,6 +382,55 @@ def test_out_of_order_replay_file_marks_channel_degraded_after_ingest_conflict(
     assert persisted_rows == []
     assert degraded_snapshot.last_publish_error is not None
     assert "out of order" in degraded_snapshot.last_publish_error.lower()
+
+
+def test_result_replay_tick_publishes_while_frame_source_is_stalled(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    manifest_path = write_manifest(tmp_path / "result-dataset")
+    monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(manifest_path.parent))
+    monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
+    monkeypatch.setenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", "0.01")
+    monkeypatch.setenv("CITYMOT_RESULT_REPLAY_BATCH_SIZE", "1")
+    get_settings.cache_clear()
+    install_local_publisher(monkeypatch)
+
+    class StalledFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            time.sleep(0.5)
+            while True:
+                yield make_frame()
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", StalledFrameLoader)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="result-node", name="Result Node", node_type="simulated_edge")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo Camera 01",
+            edge_node=edge_node,
+            source_type="simulated_edge",
+            source_uri="videos/demo-01.mp4",
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+        camera_id = camera.id
+
+        started_at = time.monotonic()
+        start_stream_session(session, camera_id)
+        rows = wait_for_frame_results(camera_id, expected_count=1, timeout_seconds=0.4)
+        elapsed = time.monotonic() - started_at
+
+        stop_stream_session(session, camera_id)
+
+    assert rows[0].source_frame_index == 1
+    assert elapsed < 0.4
 
 
 def test_replayer_duplicate_resend_is_idempotent_after_restart_through_publisher(
