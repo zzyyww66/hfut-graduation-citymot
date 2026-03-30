@@ -8,6 +8,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from apps.api.db.models import (
     AnalysisResultVersion,
@@ -96,17 +97,28 @@ def seed_runtime_objects() -> tuple[int, int]:
         return camera.id, stream_session.id
 
 
-def build_payload(camera_id: int, stream_session_id: int) -> ResultIngestBatchCreate:
+def build_payload(
+    camera_id: int,
+    stream_session_id: int,
+    *,
+    result_source_type: str = "realtime",
+    result_version_slug: str = "realtime",
+    batch_sequence: int = 1,
+    dataset_started_at: datetime | None = None,
+    frames: list[ResultFrameIngest] | None = None,
+) -> ResultIngestBatchCreate:
     return ResultIngestBatchCreate(
         camera_id=camera_id,
         camera_slug="demo-01",
         stream_session_id=stream_session_id,
         dataset_slug="city-demo-16",
-        dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
-        result_source_type="realtime",
+        dataset_started_at=dataset_started_at or datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+        result_source_type=result_source_type,
+        result_version_slug=result_version_slug,
         channel_offset_ms=0,
-        batch_sequence=1,
-        frames=[
+        batch_sequence=batch_sequence,
+        frames=frames
+        or [
             ResultFrameIngest(
                 frame_index=1,
                 frame_timestamp_ms=40,
@@ -128,6 +140,7 @@ def test_ingest_result_batch_persists_versioned_frames_tracks_and_points(configu
 
         assert ack.status == "accepted"
         assert ack.result_version_slug == "realtime"
+        assert ack.result_version_id is not None
         assert ack.duplicate_delivery_count == 0
         assert session.scalar(select(AnalysisResultVersion.slug)) == "realtime"
 
@@ -189,6 +202,7 @@ def test_partially_retried_frames_are_safe_noops_at_record_level(configured_db: 
         dataset_slug="city-demo-16",
         dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
         result_source_type="realtime",
+        result_version_slug="realtime",
         channel_offset_ms=0,
         batch_sequence=2,
         frames=[
@@ -218,6 +232,7 @@ def test_out_of_order_frame_timestamps_are_rejected_as_conflict(configured_db: s
         dataset_slug="city-demo-16",
         dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
         result_source_type="realtime",
+        result_version_slug="realtime",
         channel_offset_ms=0,
         batch_sequence=1,
         frames=[
@@ -325,3 +340,237 @@ def test_result_status_and_overlay_queries_include_version_last_ingest_and_dupli
     assert overlay.result_version_slug == "realtime"
     assert overlay.alignment_warning_count_total == 0
     assert overlay.frames[0].tracks[0].track_id == 7
+
+
+def test_ingest_result_batch_supports_distinct_version_slugs_with_same_source_type(configured_db: str) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+
+    with SessionLocal() as session:
+        v1_ack = results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                result_source_type="offline_reanalysis",
+                result_version_slug="offline-reanalysis-v1",
+            ),
+        )
+        v2_ack = results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                result_source_type="offline_reanalysis",
+                result_version_slug="offline-reanalysis-v2",
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=40,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=99, bbox=[1, 2, 3, 4], score=0.5, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+
+    assert v1_ack.result_version_slug == "offline-reanalysis-v1"
+    assert v2_ack.result_version_slug == "offline-reanalysis-v2"
+    assert v1_ack.result_version_id != v2_ack.result_version_id
+
+    with SessionLocal() as session:
+        versions = session.scalars(select(AnalysisResultVersion).order_by(AnalysisResultVersion.slug.asc())).all()
+
+    offline_versions = [version for version in versions if version.slug.startswith("offline-reanalysis-")]
+
+    assert [version.slug for version in offline_versions] == ["offline-reanalysis-v1", "offline-reanalysis-v2"]
+    assert all(version.source_type == "offline_reanalysis" for version in offline_versions)
+
+
+def test_default_status_and_overlay_queries_resolve_one_effective_version_without_mixing(configured_db: str) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+
+    with SessionLocal() as session:
+        old_ack = results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                result_source_type="offline_reanalysis",
+                result_version_slug="offline-reanalysis-v1",
+            ),
+        )
+        results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                result_source_type="offline_reanalysis",
+                result_version_slug="offline-reanalysis-v1",
+            ),
+        )
+        new_ack = results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                result_source_type="offline_reanalysis",
+                result_version_slug="offline-reanalysis-v2",
+                dataset_started_at=datetime(2026, 3, 30, 8, 30, 10, tzinfo=UTC),
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=11,
+                        frame_timestamp_ms=40,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=88, bbox=[11, 12, 13, 14], score=0.7, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        statuses = results_service.list_camera_result_statuses(session, [camera_id], {})
+        overlay = results_service.query_camera_result_overlay(
+            session,
+            camera_id,
+            start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            end=datetime(2026, 3, 30, 8, 31, tzinfo=UTC),
+        )
+
+    assert old_ack.result_version_id != new_ack.result_version_id
+    assert statuses[0].result_version_slug == "offline-reanalysis-v2"
+    assert statuses[0].duplicate_delivery_count_total == 0
+    assert overlay.result_version_slug == "offline-reanalysis-v2"
+    assert len(overlay.frames) == 1
+    assert overlay.frames[0].tracks[0].track_id == 88
+
+
+def test_batch_race_recovery_returns_duplicate_ignored_instead_of_integrity_error(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+    payload = build_payload(
+        camera_id,
+        stream_session_id,
+        result_source_type="offline_reanalysis",
+        result_version_slug="offline-reanalysis-race",
+        batch_sequence=7,
+    )
+    original_insert = results_service._insert_batch_row
+    race_injected = {"done": False}
+
+    def inject_batch_race(db, batch):
+        if not race_injected["done"]:
+            race_injected["done"] = True
+            with SessionLocal() as competing_session:
+                version = results_service.ensure_analysis_result_version(
+                    competing_session,
+                    payload.result_source_type,
+                    payload.result_version_slug,
+                )
+                competing_session.add(
+                    ResultIngestBatch(
+                        analysis_result_version_id=version.id,
+                        camera_id=batch.camera_id,
+                        stream_session_id=batch.stream_session_id,
+                        dataset_slug=batch.dataset_slug,
+                        batch_sequence=batch.batch_sequence,
+                        payload_checksum=batch.payload_checksum,
+                        dataset_started_at=batch.dataset_started_at,
+                        frame_count=batch.frame_count,
+                        duplicate_frame_count=0,
+                        duplicate_delivery_count=0,
+                        alignment_warning_count=0,
+                        status="accepted",
+                        last_received_at=datetime(2026, 3, 30, 8, 30, 20, tzinfo=UTC),
+                    )
+                )
+                competing_session.commit()
+            raise IntegrityError("insert", {}, Exception("simulated batch race"))
+        return original_insert(db, batch)
+
+    monkeypatch.setattr(results_service, "_insert_batch_row", inject_batch_race)
+
+    with SessionLocal() as session:
+        ack = results_service.ingest_result_batch(session, payload)
+
+    assert ack.status == "duplicate_ignored"
+    assert ack.result_version_slug == "offline-reanalysis-race"
+    assert ack.duplicate_delivery_count == 1
+
+
+def test_frame_race_recovery_counts_duplicate_frame_and_accepts_new_frames(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+    payload = build_payload(
+        camera_id,
+        stream_session_id,
+        result_source_type="offline_reanalysis",
+        result_version_slug="offline-reanalysis-frame-race",
+        batch_sequence=3,
+        frames=[
+            ResultFrameIngest(frame_index=1, frame_timestamp_ms=40, detections=[], tracks=[], track_points=[], events=[]),
+            ResultFrameIngest(frame_index=2, frame_timestamp_ms=80, detections=[], tracks=[], track_points=[], events=[]),
+        ],
+    )
+    original_insert = results_service._insert_frame_row
+    race_injected = {"done": False}
+
+    def inject_frame_race(db, frame_row):
+        if not race_injected["done"] and frame_row.source_frame_index == 1:
+            race_injected["done"] = True
+            with SessionLocal() as competing_session:
+                version = results_service.ensure_analysis_result_version(
+                    competing_session,
+                    payload.result_source_type,
+                    payload.result_version_slug,
+                )
+                competing_batch = results_service._find_batch(
+                    competing_session,
+                    version_id=version.id,
+                    camera_id=payload.camera_id,
+                    stream_session_id=payload.stream_session_id,
+                    batch_sequence=payload.batch_sequence,
+                )
+                assert competing_batch is not None
+                competing_session.add(
+                    FrameResult(
+                        analysis_result_version_id=version.id,
+                        ingest_batch_id=competing_batch.id,
+                        camera_id=frame_row.camera_id,
+                        stream_session_id=frame_row.stream_session_id,
+                        dataset_slug=frame_row.dataset_slug,
+                        source_frame_index=frame_row.source_frame_index,
+                        source_timestamp_ms=frame_row.source_timestamp_ms,
+                        absolute_timestamp=frame_row.absolute_timestamp,
+                        alignment_status=frame_row.alignment_status,
+                        raw_detections=frame_row.raw_detections,
+                        raw_events=frame_row.raw_events,
+                    )
+                )
+                competing_session.commit()
+            raise IntegrityError("insert", {}, Exception("simulated frame race"))
+        return original_insert(db, frame_row)
+
+    monkeypatch.setattr(results_service, "_insert_frame_row", inject_frame_race)
+
+    with SessionLocal() as session:
+        ack = results_service.ingest_result_batch(session, payload)
+
+    assert ack.status == "accepted"
+    assert ack.duplicate_frame_count == 1
+
+    with SessionLocal() as session:
+        frames = session.scalars(
+            select(FrameResult)
+            .where(FrameResult.camera_id == camera_id)
+            .order_by(FrameResult.source_frame_index.asc())
+        ).all()
+
+    assert [frame.source_frame_index for frame in frames] == [1, 2]

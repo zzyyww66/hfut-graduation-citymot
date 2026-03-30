@@ -43,6 +43,7 @@ class ResultIngestBatchCreate(BaseModel):
     dataset_slug: str
     dataset_started_at: datetime
     result_source_type: Literal["realtime", "offline_reanalysis"] = "realtime"
+    result_version_slug: str | None = None
     channel_offset_ms: int = 0
     batch_sequence: int
     frames: list[ResultFrameIngest] = Field(default_factory=list)
