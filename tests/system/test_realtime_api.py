@@ -127,20 +127,73 @@ def seed_additional_realtime_channels() -> list[int]:
         return camera_ids
 
 
-def insert_platform_runtime_event(camera_id: int, stream_session_id: int) -> None:
+def lookup_active_stream_session_id(camera_id: int) -> int:
+    with SessionLocal() as session:
+        stream_session_id = session.scalar(
+            select(StreamSession.id).where(
+                StreamSession.camera_id == camera_id,
+                StreamSession.stopped_at.is_(None),
+            )
+        )
+    assert stream_session_id is not None
+    return int(stream_session_id)
+
+
+def build_camera_ingest_payload(
+    *,
+    camera_id: int,
+    camera_slug: str,
+    stream_session_id: int,
+    frame_timestamp_ms: int,
+    batch_sequence: int,
+    event_type: str = "alignment_warning",
+    title: str = "Alignment warning",
+    detail: str = "Frame arrived slightly outside the recording window",
+) -> dict[str, object]:
+    payload = build_ingest_payload(
+        camera_id,
+        stream_session_id,
+        batch_sequence=batch_sequence,
+    )
+    payload["camera_slug"] = camera_slug
+    payload["frames"][0]["frame_timestamp_ms"] = frame_timestamp_ms
+    payload["frames"][0]["events"] = [
+        {
+            "event_type": event_type,
+            "severity": "warning",
+            "title": title,
+            "detail": detail,
+            "focus_recommended": True,
+            "focus_reason": f"result:{event_type}",
+        }
+    ]
+    return payload
+
+
+def insert_platform_runtime_event(
+    *,
+    camera_id: int | None,
+    stream_session_id: int | None,
+    event_type: str = "recorder_stale",
+    title: str = "Recorder is stale",
+    detail: str = "No finalized recording segment landed in the last interval",
+    focus_recommended: bool = True,
+    focus_reason: str | None = "recorder_stale",
+    occurred_at: datetime | None = None,
+) -> None:
     with SessionLocal() as session:
         session.add(
             PlatformRuntimeEvent(
                 camera_id=camera_id,
                 stream_session_id=stream_session_id,
-                event_type="recorder_stale",
+                event_type=event_type,
                 source_kind="platform",
                 severity="warning",
-                title="Recorder is stale",
-                detail="No finalized recording segment landed in the last interval",
-                focus_recommended=True,
-                focus_reason="recorder_stale",
-                occurred_at=datetime(2026, 3, 30, 8, 30, 5, tzinfo=UTC),
+                title=title,
+                detail=detail,
+                focus_recommended=focus_recommended,
+                focus_reason=focus_reason,
+                occurred_at=occurred_at or datetime(2026, 3, 30, 8, 30, 5, tzinfo=UTC),
             )
         )
         session.commit()
@@ -168,7 +221,7 @@ def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_han
         json=payload,
     )
     assert ingest_response.status_code == 202
-    insert_platform_runtime_event(camera_id, stream_session_id)
+    insert_platform_runtime_event(camera_id=camera_id, stream_session_id=stream_session_id)
 
     response = client.get("/api/v1/realtime/dashboard", headers=headers)
 
@@ -188,6 +241,103 @@ def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_han
     assert sum(1 for item in body["media"] if item["profile"] == "tile") == len(body["channels"]) - 1
     assert {item["camera_id"] for item in body["media"]} == set(camera_ids)
     assert isinstance(body["ws_ticket"], str) and body["ws_ticket"]
+
+
+def test_realtime_dashboard_snapshot_persists_auto_focus_state_across_repeated_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    first_auto_camera_id = camera_ids[1]
+    same_priority_camera_id = camera_ids[2]
+    first_session_id = lookup_active_stream_session_id(first_auto_camera_id)
+    second_session_id = lookup_active_stream_session_id(same_priority_camera_id)
+
+    first_event_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=build_camera_ingest_payload(
+            camera_id=first_auto_camera_id,
+            camera_slug="demo-02",
+            stream_session_id=first_session_id,
+            frame_timestamp_ms=1000,
+            batch_sequence=11,
+        ),
+    )
+    assert first_event_response.status_code == 202
+
+    first_snapshot = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert first_snapshot.status_code == 200
+    first_body = first_snapshot.json()
+    assert first_body["focus"]["camera_id"] == first_auto_camera_id
+
+    with SessionLocal() as session:
+        operator_user_id = session.scalar(select(User.id).where(User.email == "operator@citymot.io"))
+        first_preference = session.scalar(
+            select(RealtimeOperatorPreference).where(RealtimeOperatorPreference.user_id == operator_user_id)
+        )
+
+    assert first_preference is not None
+    first_focus_changed_at = first_preference.last_focus_changed_at
+    assert first_focus_changed_at is not None
+
+    second_event_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=build_camera_ingest_payload(
+            camera_id=same_priority_camera_id,
+            camera_slug="demo-03",
+            stream_session_id=second_session_id,
+            frame_timestamp_ms=2000,
+            batch_sequence=22,
+            detail="A second warning arrived on another camera immediately after the first switch",
+        ),
+    )
+    assert second_event_response.status_code == 202
+
+    second_snapshot = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert second_snapshot.status_code == 200
+    second_body = second_snapshot.json()
+    assert second_body["focus"]["camera_id"] == first_auto_camera_id
+    assert second_body["focus"]["cooldown_active"] is True
+
+    with SessionLocal() as session:
+        second_preference = session.scalar(
+            select(RealtimeOperatorPreference).where(RealtimeOperatorPreference.user_id == operator_user_id)
+        )
+
+    assert second_preference is not None
+    assert second_preference.locked_camera_id == first_auto_camera_id
+    assert second_preference.last_focus_changed_at == first_focus_changed_at
+
+
+def test_realtime_dashboard_snapshot_includes_global_platform_runtime_events(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    insert_platform_runtime_event(
+        camera_id=None,
+        stream_session_id=None,
+        event_type="system_warning",
+        title="System warning",
+        detail="Disk usage is high across the cluster",
+        focus_recommended=False,
+        focus_reason=None,
+        occurred_at=datetime(2026, 3, 30, 8, 31, 0, tzinfo=UTC),
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    global_platform_event = next(
+        event
+        for event in body["events"]
+        if event["source_kind"] == "platform" and event["event_type"] == "system_warning"
+    )
+    assert global_platform_event["camera_id"] is None
+    assert global_platform_event["title"] == "System warning"
 
 
 def test_realtime_focus_patch_persists_operator_preference(

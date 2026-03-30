@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Iterable
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import Camera, FrameResult, PlatformRuntimeEvent, RealtimeOperatorPreference, StreamSession
@@ -75,6 +75,79 @@ def _build_focus_candidate(events: Iterable[RealtimeEventRead]) -> FocusCandidat
     return None
 
 
+def _build_current_focus_candidate(
+    *,
+    current_camera_id: int | None,
+    recent_events: Iterable[RealtimeEventRead],
+    result_statuses: dict[int, CameraResultStatusRead],
+) -> FocusCandidate:
+    if current_camera_id is None:
+        return FocusCandidate(camera_id=None, priority=0, reason="steady_state")
+
+    for event in recent_events:
+        if event.camera_id != current_camera_id or not event.focus_recommended:
+            continue
+        return FocusCandidate(
+            camera_id=current_camera_id,
+            priority=_event_priority(event),
+            reason=event.focus_reason or f"event:{event.event_type}",
+        )
+
+    current_status = result_statuses.get(current_camera_id)
+    if current_status is not None and current_status.latest_error is not None:
+        return FocusCandidate(camera_id=current_camera_id, priority=100, reason="event:channel_error")
+    if current_status is not None and current_status.alignment_warning_count_total > 0:
+        return FocusCandidate(camera_id=current_camera_id, priority=90, reason="event:alignment_warning")
+
+    return FocusCandidate(camera_id=current_camera_id, priority=50, reason="steady_state")
+
+
+def _persist_effective_focus_state(
+    db: Session,
+    *,
+    preference: RealtimeOperatorPreference | None,
+    user_id: int,
+    mode: str,
+    auto_follow_enabled: bool,
+    current_camera_id: int | None,
+    manual_camera_id: int | None,
+    switched_at: datetime,
+) -> None:
+    if current_camera_id is None and preference is None:
+        return
+
+    preference_row = preference
+    if preference_row is None:
+        preference_row = RealtimeOperatorPreference(
+            user_id=user_id,
+            focus_mode=mode,
+            auto_follow_enabled=auto_follow_enabled,
+        )
+
+    changed = False
+    if preference_row.focus_mode != mode:
+        preference_row.focus_mode = mode
+        changed = True
+    if preference_row.auto_follow_enabled != auto_follow_enabled:
+        preference_row.auto_follow_enabled = auto_follow_enabled
+        changed = True
+    if preference_row.last_manual_camera_id != manual_camera_id:
+        preference_row.last_manual_camera_id = manual_camera_id
+        changed = True
+
+    if preference_row.locked_camera_id != current_camera_id:
+        preference_row.locked_camera_id = current_camera_id
+        preference_row.last_focus_changed_at = switched_at
+        changed = True
+    elif current_camera_id is not None and preference_row.last_focus_changed_at is None:
+        preference_row.last_focus_changed_at = switched_at
+        changed = True
+
+    if preference is None or changed:
+        db.add(preference_row)
+        db.commit()
+
+
 def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnapshotRead:
     now = datetime.now(UTC)
     cameras = list_cameras(db)
@@ -143,21 +216,31 @@ def resolve_focus_state(
     fallback_camera_id = cameras[0].id if cameras else None
     locked_camera_id = None if preference is None else preference.locked_camera_id
     manual_camera_id = None if preference is None else preference.last_manual_camera_id
+    if manual_camera_id not in camera_ids:
+        manual_camera_id = None
 
-    current_camera_id = locked_camera_id if locked_camera_id in camera_ids else fallback_camera_id
-    current_reason = "steady_state"
-    current_status = None if current_camera_id is None else result_statuses.get(current_camera_id)
-    if current_status is not None and current_status.latest_error is not None:
-        current_reason = "event:channel_error"
+    current_camera_id = locked_camera_id if locked_camera_id in camera_ids else None
+    if current_camera_id is None and manual_camera_id is not None:
+        current_camera_id = manual_camera_id
+    if current_camera_id is None:
+        current_camera_id = fallback_camera_id
 
     transition = resolve_focus_transition(
         policy=FocusPolicy(minimum_dwell_seconds=8, manual_cooldown_seconds=10),
         mode=mode,
-        current=FocusCandidate(camera_id=current_camera_id, priority=50, reason=current_reason),
+        current=_build_current_focus_candidate(
+            current_camera_id=current_camera_id,
+            recent_events=recent_events,
+            result_statuses=result_statuses,
+        ),
         incoming=_build_focus_candidate(recent_events),
         manual_camera_id=manual_camera_id,
-        last_switched_at=None if preference is None else preference.last_focus_changed_at,
-        last_manual_at=None if preference is None else preference.last_manual_override_at,
+        last_switched_at=(
+            None if preference is None or preference.last_focus_changed_at is None else _normalize_utc(preference.last_focus_changed_at)
+        ),
+        last_manual_at=(
+            None if preference is None or preference.last_manual_override_at is None else _normalize_utc(preference.last_manual_override_at)
+        ),
         auto_follow_enabled=auto_follow_enabled,
         now=now,
     )
@@ -165,6 +248,17 @@ def resolve_focus_state(
     resolved_camera_id = transition.camera_id if transition.camera_id in camera_ids else fallback_camera_id
     if cameras and resolved_camera_id is None:
         resolved_camera_id = fallback_camera_id
+
+    _persist_effective_focus_state(
+        db,
+        preference=preference,
+        user_id=user_id,
+        mode=mode,
+        auto_follow_enabled=auto_follow_enabled,
+        current_camera_id=resolved_camera_id,
+        manual_camera_id=manual_camera_id,
+        switched_at=now,
+    )
 
     return RealtimeFocusStateRead(
         mode=mode,
@@ -304,13 +398,18 @@ def list_recent_realtime_events(
     *,
     camera_ids: list[int],
 ) -> list[RealtimeEventRead]:
-    if not camera_ids:
-        return []
-
     event_limit = get_settings().realtime_event_limit
+    if camera_ids:
+        platform_filter = or_(
+            PlatformRuntimeEvent.camera_id.in_(camera_ids),
+            PlatformRuntimeEvent.camera_id.is_(None),
+        )
+    else:
+        platform_filter = PlatformRuntimeEvent.camera_id.is_(None)
+
     platform_rows = db.scalars(
         select(PlatformRuntimeEvent)
-        .where(PlatformRuntimeEvent.camera_id.in_(camera_ids))
+        .where(platform_filter)
         .order_by(desc(PlatformRuntimeEvent.occurred_at), desc(PlatformRuntimeEvent.id))
         .limit(event_limit)
     ).all()
@@ -387,4 +486,3 @@ def query_realtime_overlay(
 def build_history_handoff(camera_id: int, *, anchor_at: datetime | None) -> str:
     resolved_anchor_at = datetime.now(UTC) if anchor_at is None else _normalize_utc(anchor_at)
     return f"/history?camera_id={camera_id}&anchor_at={_isoformat_z(resolved_anchor_at)}"
-
