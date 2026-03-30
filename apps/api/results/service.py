@@ -33,6 +33,9 @@ class ResultIngestConflictError(ValueError):
     """Raised when an ingest batch conflicts with existing persisted state."""
 
 
+CANONICAL_REALTIME_RESULT_VERSION_SLUG = "realtime"
+
+
 def _result_version_slug(source_type: str, result_version_slug: str | None = None) -> str:
     return result_version_slug or source_type
 
@@ -277,30 +280,15 @@ def _resolve_effective_version_id_for_camera(
     start: datetime | None = None,
     end: datetime | None = None,
 ) -> int | None:
+    del camera_id, start, end
     if result_version_id is not None:
         return result_version_id
 
-    if start is not None and end is not None:
-        latest_frame = db.scalar(
-            select(FrameResult)
-            .where(
-                FrameResult.camera_id == camera_id,
-                FrameResult.absolute_timestamp >= start,
-                FrameResult.absolute_timestamp <= end,
-            )
-            .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
+    return db.scalar(
+        select(AnalysisResultVersion.id).where(
+            AnalysisResultVersion.slug == CANONICAL_REALTIME_RESULT_VERSION_SLUG
         )
-        if latest_frame is not None:
-            return latest_frame.analysis_result_version_id
-
-    latest_batch = db.scalar(
-        select(ResultIngestBatch)
-        .where(ResultIngestBatch.camera_id == camera_id)
-        .order_by(desc(ResultIngestBatch.last_received_at), desc(ResultIngestBatch.id))
     )
-    if latest_batch is None:
-        return None
-    return latest_batch.analysis_result_version_id
 
 
 def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> ResultIngestBatchRead:
@@ -318,6 +306,15 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
             if camera.slug != payload.camera_slug:
                 raise ResultIngestConflictError(
                     f"Camera slug '{payload.camera_slug}' does not match camera {payload.camera_id}"
+                )
+            stream_session = db.get(StreamSession, payload.stream_session_id)
+            if stream_session is None or stream_session.camera_id != payload.camera_id:
+                raise ResultIngestConflictError(
+                    f"Stream session {payload.stream_session_id} does not belong to camera {payload.camera_id}"
+                )
+            if stream_session.status == "stopped" or stream_session.stopped_at is not None:
+                raise ResultIngestConflictError(
+                    f"Stream session {payload.stream_session_id} is not active for result ingest"
                 )
             existing_batch = _find_batch(
                 db,
@@ -337,12 +334,6 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                     existing_batch,
                     result_version_slug=version.slug,
                     status="duplicate_ignored",
-                )
-
-            stream_session = db.get(StreamSession, payload.stream_session_id)
-            if stream_session is None or stream_session.camera_id != payload.camera_id:
-                raise ResultIngestConflictError(
-                    f"Stream session {payload.stream_session_id} does not belong to camera {payload.camera_id}"
                 )
 
             _validate_frame_ordering(payload.frames)
@@ -509,9 +500,8 @@ def list_camera_result_statuses(
                 desc(FrameResult.id),
             )
         )
-        version = (
-            db.get(AnalysisResultVersion, latest_batch.analysis_result_version_id) if latest_batch is not None else None
-        )
+        resolved_version_id = latest_batch.analysis_result_version_id if latest_batch is not None else effective_version_id
+        version = db.get(AnalysisResultVersion, resolved_version_id) if resolved_version_id is not None else None
         duplicate_delivery_count_total = db.scalar(
             select(func.coalesce(func.sum(ResultIngestBatch.duplicate_delivery_count), 0)).where(*batch_filters)
         )
@@ -524,7 +514,7 @@ def list_camera_result_statuses(
         statuses.append(
             CameraResultStatusRead(
                 camera_id=camera_id,
-                result_version_id=latest_batch.analysis_result_version_id if latest_batch is not None else None,
+                result_version_id=resolved_version_id,
                 result_version_slug=version.slug if version is not None else None,
                 dataset_slug=runtime_dataset_slug or (latest_batch.dataset_slug if latest_batch is not None else None),
                 replay_state=getattr(runtime_snapshot, "replay_state", "idle"),

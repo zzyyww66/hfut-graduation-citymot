@@ -389,12 +389,12 @@ def test_ingest_result_batch_supports_distinct_version_slugs_with_same_source_ty
     assert all(version.source_type == "offline_reanalysis" for version in offline_versions)
 
 
-def test_default_status_and_overlay_queries_resolve_one_effective_version_without_mixing(configured_db: str) -> None:
+def test_default_status_and_overlay_queries_stay_pinned_to_realtime_version(configured_db: str) -> None:
     del configured_db
     camera_id, stream_session_id = seed_runtime_objects()
 
     with SessionLocal() as session:
-        old_ack = results_service.ingest_result_batch(
+        results_service.ingest_result_batch(
             session,
             build_payload(
                 camera_id,
@@ -419,6 +419,7 @@ def test_default_status_and_overlay_queries_resolve_one_effective_version_withou
                 stream_session_id,
                 result_source_type="offline_reanalysis",
                 result_version_slug="offline-reanalysis-v2",
+                batch_sequence=2,
                 dataset_started_at=datetime(2026, 3, 30, 8, 30, 10, tzinfo=UTC),
                 frames=[
                     ResultFrameIngest(
@@ -439,13 +440,61 @@ def test_default_status_and_overlay_queries_resolve_one_effective_version_withou
             start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
             end=datetime(2026, 3, 30, 8, 31, tzinfo=UTC),
         )
+        explicit_offline_statuses = results_service.list_camera_result_statuses(
+            session,
+            [camera_id],
+            {},
+            result_version_id=new_ack.result_version_id,
+        )
+        explicit_offline_overlay = results_service.query_camera_result_overlay(
+            session,
+            camera_id,
+            start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            end=datetime(2026, 3, 30, 8, 31, tzinfo=UTC),
+            result_version_id=new_ack.result_version_id,
+        )
 
-    assert old_ack.result_version_id != new_ack.result_version_id
-    assert statuses[0].result_version_slug == "offline-reanalysis-v2"
+    assert statuses[0].result_version_slug == "realtime"
+    assert statuses[0].latest_batch_sequence is None
     assert statuses[0].duplicate_delivery_count_total == 0
-    assert overlay.result_version_slug == "offline-reanalysis-v2"
-    assert len(overlay.frames) == 1
-    assert overlay.frames[0].tracks[0].track_id == 88
+    assert overlay.result_version_slug == "realtime"
+    assert overlay.frames == []
+    assert explicit_offline_statuses[0].result_version_slug == "offline-reanalysis-v2"
+    assert explicit_offline_statuses[0].latest_batch_sequence == 2
+    assert explicit_offline_overlay.result_version_slug == "offline-reanalysis-v2"
+    assert len(explicit_offline_overlay.frames) == 1
+    assert explicit_offline_overlay.frames[0].tracks[0].track_id == 88
+
+
+@pytest.mark.parametrize(
+    ("session_status", "stopped_at"),
+    [
+        ("stopped", None),
+        ("running", datetime(2026, 3, 30, 8, 31, tzinfo=UTC)),
+    ],
+)
+def test_ingest_result_batch_rejects_stopped_stream_sessions(
+    configured_db: str,
+    session_status: str,
+    stopped_at: datetime | None,
+) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.status = session_status
+        stream_session.stopped_at = stopped_at
+        session.commit()
+
+    with SessionLocal() as session:
+        with pytest.raises(
+            results_service.ResultIngestConflictError,
+            match=f"Stream session {stream_session_id} is not active for result ingest",
+        ):
+            results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        assert session.scalars(select(ResultIngestBatch)).all() == []
+        assert session.scalars(select(FrameResult)).all() == []
 
 
 def test_batch_race_recovery_returns_duplicate_ignored_instead_of_integrity_error(

@@ -154,7 +154,7 @@ def test_result_ingest_route_requires_edge_token(
     assert invalid_auth.json()["detail"] == "Invalid edge ingest token"
 
 
-def test_result_ingest_route_returns_503_when_edge_token_is_not_explicitly_configured(
+def test_result_ingest_route_accepts_documented_default_edge_token_when_env_override_missing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -165,6 +165,25 @@ def test_result_ingest_route_returns_503_when_edge_token_is_not_explicitly_confi
     response = client.post(
         "/api/v1/results/ingest/batches",
         headers={"Authorization": "Bearer dev-phase5-edge-token"},
+        json=build_ingest_payload(camera_id, stream_session_id),
+    )
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "accepted"
+    assert response.json()["result_version_slug"] == "realtime"
+
+
+def test_result_ingest_route_returns_503_when_edge_token_is_blank(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_EDGE_INGEST_TOKEN", "")
+    client, _ = create_system_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id = seed_result_targets()
+
+    response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers={"Authorization": "Bearer any-token"},
         json=build_ingest_payload(camera_id, stream_session_id),
     )
 
@@ -270,6 +289,19 @@ def test_result_query_routes_require_realtime_view_permission_and_return_version
     assert overlay_forbidden.status_code == 403
 
     admin_headers = bearer_headers(access_token)
+    default_statuses = client.get(
+        "/api/v1/results/statuses",
+        headers=admin_headers,
+        params={"camera_ids": camera_id},
+    )
+    default_overlay = client.get(
+        f"/api/v1/results/cameras/{camera_id}/overlay",
+        headers=admin_headers,
+        params={
+            "start": "2026-03-30T08:30:00Z",
+            "end": "2026-03-30T08:31:00Z",
+        },
+    )
     statuses = client.get(
         "/api/v1/results/statuses",
         headers=admin_headers,
@@ -284,13 +316,51 @@ def test_result_query_routes_require_realtime_view_permission_and_return_version
             "result_version_id": old_result.json()["result_version_id"],
         },
     )
+    latest_offline_statuses = client.get(
+        "/api/v1/results/statuses",
+        headers=admin_headers,
+        params={"camera_ids": camera_id, "result_version_id": new_result.json()["result_version_id"]},
+    )
 
+    assert default_statuses.status_code == 200
+    assert default_statuses.json()[0]["result_version_slug"] == "realtime"
+    assert default_statuses.json()[0]["latest_batch_sequence"] is None
+    assert default_overlay.status_code == 200
+    assert default_overlay.json()["result_version_slug"] == "realtime"
+    assert default_overlay.json()["frames"] == []
     assert statuses.status_code == 200
     assert statuses.json()[0]["result_version_slug"] == "offline-v1"
     assert statuses.json()[0]["latest_batch_sequence"] == 1
     assert overlay.status_code == 200
     assert overlay.json()["result_version_slug"] == "offline-v1"
     assert overlay.json()["frames"][0]["tracks"][0]["track_id"] == 11
+    assert latest_offline_statuses.status_code == 200
+    assert latest_offline_statuses.json()[0]["result_version_slug"] == "offline-v2"
+    assert latest_offline_statuses.json()[0]["latest_batch_sequence"] == 2
+
+
+def test_result_ingest_route_rejects_stopped_stream_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_EDGE_INGEST_TOKEN", "phase5-edge-token")
+    client, _ = create_system_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id = seed_result_targets()
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.status = "stopped"
+        stream_session.stopped_at = datetime(2026, 3, 30, 8, 31, tzinfo=UTC)
+        session.commit()
+
+    response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=build_ingest_payload(camera_id, stream_session_id),
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == f"Stream session {stream_session_id} is not active for result ingest"
 
 
 def test_result_statuses_include_runtime_snapshot_fields_when_available(

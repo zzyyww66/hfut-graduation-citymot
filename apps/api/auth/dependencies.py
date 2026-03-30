@@ -1,7 +1,6 @@
 from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-import os
 from secrets import compare_digest
 from typing import Any
 
@@ -14,6 +13,7 @@ from apps.api.auth.security import AuthConfigurationError, decode_access_token
 from apps.api.auth.service import collect_permissions, get_user_by_id
 from apps.api.db.models.auth import User
 from apps.api.db.session import SessionLocal
+from apps.api.settings import get_settings
 
 bearer = HTTPBearer(auto_error=False)
 edge_ingest_bearer = HTTPBearer(auto_error=False)
@@ -107,8 +107,8 @@ def require_edge_ingest_token(
 ) -> str:
     """Validate the dedicated edge-ingest bearer token."""
 
-    configured_token = os.environ.get("CITYMOT_EDGE_INGEST_TOKEN")
-    if configured_token is None or not configured_token.strip():
+    configured_token = get_settings().edge_ingest_token.get_secret_value().strip()
+    if not configured_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Edge ingest authentication is not configured",
