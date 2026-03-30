@@ -115,7 +115,78 @@ describe("frontend auth shell", () => {
       },
     });
 
-    const fetchMock = mockFetch(() => jsonResponse(session));
+    const fetchMock = mockFetch((input) => {
+      const url = input.toString();
+
+      if (url.includes("/auth/me")) {
+        return jsonResponse(session);
+      }
+
+      if (url.includes("/devices/cameras")) {
+        return jsonResponse([
+          {
+            id: 44,
+            slug: "north-gate",
+            name: "North Gate",
+            edge_node_id: null,
+            source_type: "simulated_edge",
+            source_uri: "sim://north-gate",
+            status: "running",
+            last_error: null,
+            config: null,
+            created_at: "2026-03-29T08:00:00Z",
+          },
+        ]);
+      }
+
+      if (url.includes("/results/statuses")) {
+        return jsonResponse([
+          {
+            camera_id: 44,
+            result_version_id: 1,
+            result_version_slug: "realtime",
+            dataset_slug: "city-demo-16",
+            replay_state: "running",
+            publisher_active: true,
+            latest_stream_session_id: 9,
+            latest_batch_sequence: 2,
+            last_successful_ingest_at: "2026-03-29T09:22:00Z",
+            latest_frame_timestamp: "2026-03-29T09:22:03Z",
+            duplicate_delivery_count_total: 2,
+            alignment_warning_count_total: 1,
+            latest_error: null,
+          },
+        ]);
+      }
+
+      if (url.includes("/results/cameras/44/overlay")) {
+        return jsonResponse({
+          camera_id: 44,
+          result_version_id: 1,
+          result_version_slug: "realtime",
+          dataset_slug: "city-demo-16",
+          alignment_warning_count_total: 0,
+          frames: [
+            {
+              id: 701,
+              absolute_timestamp: "2026-03-29T09:22:03Z",
+              alignment_status: "aligned",
+              detections: [],
+              tracks: [
+                {
+                  track_id: 701,
+                  bbox: [8, 16, 120, 250],
+                  score: 0.91,
+                  class_id: 0,
+                },
+              ],
+            },
+          ],
+        });
+      }
+
+      throw new Error(`Unhandled request: ${url}`);
+    });
 
     renderApp(["/realtime"], { initialSession: session });
 
@@ -125,6 +196,13 @@ describe("frontend auth shell", () => {
         name: "Realtime Monitoring",
       }),
     ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", {
+        level: 2,
+        name: /structured result ingest verification/i,
+      }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("Track 701")).toBeInTheDocument();
 
     const navigation = screen.getByRole("navigation");
 
@@ -137,7 +215,7 @@ describe("frontend auth shell", () => {
     ).not.toBeInTheDocument();
     expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
     expect(screen.getByText("monitoring_operator")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
   test("shows only analyst sections in the shell navigation", async () => {

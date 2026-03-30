@@ -32,14 +32,14 @@ export const SHELL_SECTIONS: ShellSection[] = [
     key: "realtime",
     path: "/realtime",
     label: "Realtime Monitoring",
-    navPhase: "Phase 6",
+    navPhase: "Phase 5",
     description:
-      "Reserved for multi-camera live monitoring with a user-selected main analysis channel.",
-    phaseTag: "Reserved for Phase 6",
+      "Phase 5 verification surface for structured result ingest, duplicate delivery checks, and alignment warning review.",
+    phaseTag: "Phase 5 verification",
     futurePhases: [
-      "Multi-camera live view",
+      "Phase 6 multi-camera live monitoring dashboard",
       "Main analysis channel selection",
-      "Realtime overlays and device health",
+      "Realtime device health and drill-down workflows",
     ],
   },
   {

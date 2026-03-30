@@ -10,6 +10,7 @@ import {
 import { DevicesPage } from "./pages/DevicesPage";
 import { LoginPage } from "./pages/LoginPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
+import { RealtimePage } from "./pages/RealtimePage";
 
 function renderPlaceholderPage(section: ShellSection) {
   return (
@@ -26,6 +27,10 @@ function renderPlaceholderPage(section: ShellSection) {
 function renderSection(section: ShellSection, accessToken: string, canManageDevices: boolean) {
   if (section.key === "devices") {
     return <DevicesPage accessToken={accessToken} canManageDevices={canManageDevices} />;
+  }
+
+  if (section.key === "realtime") {
+    return <RealtimePage accessToken={accessToken} />;
   }
 
   return renderPlaceholderPage(section);
