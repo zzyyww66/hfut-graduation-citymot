@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import UniqueConstraint, create_engine, inspect, select
+from sqlalchemy.orm import Session
 
 from apps.api.db.base import Base
 from apps.api.db.models import (
@@ -138,6 +139,12 @@ def test_phase_five_tables_are_registered() -> None:
         "track_observations",
         "track_points",
     } <= set(Base.metadata.tables)
+    unique_constraints = {
+        tuple(column.name for column in constraint.columns)
+        for constraint in TrackObservation.__table__.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert ("frame_result_id", "track_id") in unique_constraints
 
 
 def test_phase_five_migration_creates_result_tables(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -155,6 +162,22 @@ def test_phase_five_migration_creates_result_tables(monkeypatch: pytest.MonkeyPa
         assert "frame_results" in inspector.get_table_names()
         assert "track_observations" in inspector.get_table_names()
         assert "track_points" in inspector.get_table_names()
+        track_observation_constraints = {
+            tuple(constraint["column_names"])
+            for constraint in inspector.get_unique_constraints("track_observations")
+        }
+        assert ("frame_result_id", "track_id") in track_observation_constraints
+
+        with Session(engine) as session:
+            versions = session.execute(
+                select(
+                    AnalysisResultVersion.slug,
+                    AnalysisResultVersion.source_type,
+                    AnalysisResultVersion.display_name,
+                    AnalysisResultVersion.is_active,
+                )
+            ).all()
+        assert versions == [("realtime", "realtime", "Realtime", True)]
     finally:
         engine.dispose()
         get_settings.cache_clear()

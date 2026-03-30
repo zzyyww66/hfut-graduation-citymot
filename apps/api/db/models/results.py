@@ -145,6 +145,13 @@ class FrameResult(Base):
 
 class TrackObservation(Base):
     __tablename__ = "track_observations"
+    __table_args__ = (
+        UniqueConstraint(
+            "frame_result_id",
+            "track_id",
+            name="uq_track_observations_frame_result_track",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     frame_result_id: Mapped[int] = mapped_column(

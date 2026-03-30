@@ -37,6 +37,23 @@ def upgrade() -> None:
     )
     op.create_index("ix_analysis_result_versions_slug", "analysis_result_versions", ["slug"])
     op.create_index("ix_analysis_result_versions_source_type", "analysis_result_versions", ["source_type"])
+    op.bulk_insert(
+        sa.table(
+            "analysis_result_versions",
+            sa.column("slug", sa.String(length=64)),
+            sa.column("source_type", sa.String(length=64)),
+            sa.column("display_name", sa.String(length=128)),
+            sa.column("is_active", sa.Boolean()),
+        ),
+        [
+            {
+                "slug": "realtime",
+                "source_type": "realtime",
+                "display_name": "Realtime",
+                "is_active": True,
+            }
+        ],
+    )
 
     op.create_table(
         "result_ingest_batches",
@@ -158,6 +175,11 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),
         sa.ForeignKeyConstraint(["frame_result_id"], ["frame_results.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "frame_result_id",
+            "track_id",
+            name="uq_track_observations_frame_result_track",
+        ),
     )
     op.create_index("ix_track_observations_frame_result_id", "track_observations", ["frame_result_id"])
     op.create_index("ix_track_observations_track_id", "track_observations", ["track_id"])
