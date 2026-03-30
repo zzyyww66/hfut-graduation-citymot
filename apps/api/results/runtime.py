@@ -224,8 +224,6 @@ class StructuredResultReplayer:
         )
         self._batch_sequence += 1
         self._next_publish_at = now + timedelta(seconds=self._replay_tick_seconds)
-        if completed:
-            self._release_wall_clock_start()
         return self._snapshot
 
     def _degraded_snapshot(
