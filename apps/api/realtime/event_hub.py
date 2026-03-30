@@ -2,59 +2,75 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 
 from apps.api.realtime.schemas import RealtimeEventRead, RealtimeFocusStateRead
 
 RealtimeHubMessage = dict[str, object]
 REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE = 32
-_QUEUE_CLOSE_SENTINEL = object()
 
 
 @dataclass(eq=False, slots=True)
 class RealtimeEventSubscription:
     user_id: int
     loop: asyncio.AbstractEventLoop
-    _messages: asyncio.Queue[RealtimeHubMessage | object] = field(init=False)
+    _buffer: deque[RealtimeHubMessage] = field(init=False)
+    _ready: asyncio.Event = field(init=False)
     _closed: bool = False
+    _wakeup_pending: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
-        self._messages = asyncio.Queue(maxsize=REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE)
+        self._buffer = deque(maxlen=REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE)
+        self._ready = asyncio.Event()
 
-    def _enqueue_with_overflow(self, message: RealtimeHubMessage | object) -> None:
-        if self._messages.full():
-            try:
-                self._messages.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-        self._messages.put_nowait(message)
-
-    def _schedule_enqueue_with_overflow(self, message: RealtimeHubMessage | object) -> None:
+    def _schedule_wakeup_locked(self) -> None:
+        if self._wakeup_pending:
+            return
+        self._wakeup_pending = True
         try:
-            self.loop.call_soon_threadsafe(self._enqueue_with_overflow, message)
+            self.loop.call_soon_threadsafe(self._wake_consumer)
         except RuntimeError:
+            self._wakeup_pending = False
             # The subscriber loop has already closed. Treat the message as dropped.
             return
+
+    def _wake_consumer(self) -> None:
+        with self._lock:
+            self._wakeup_pending = False
+            if not self._buffer and not self._closed:
+                return
+        self._ready.set()
 
     def publish(self, message: RealtimeHubMessage) -> None:
         with self._lock:
             if self._closed:
                 return
-            self._schedule_enqueue_with_overflow(message)
+            self._buffer.append(message)
+            self._schedule_wakeup_locked()
 
     async def get(self) -> RealtimeHubMessage | None:
-        message = await self._messages.get()
-        if message is _QUEUE_CLOSE_SENTINEL:
-            return None
-        return message
+        while True:
+            with self._lock:
+                if self._buffer:
+                    message = self._buffer.popleft()
+                    if not self._buffer and not self._closed:
+                        self._ready.clear()
+                    return message
+                if self._closed:
+                    self._ready.clear()
+                    return None
+                self._ready.clear()
+
+            await self._ready.wait()
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            self._schedule_enqueue_with_overflow(_QUEUE_CLOSE_SENTINEL)
+            self._schedule_wakeup_locked()
 
 
 class RealtimeEventHub:

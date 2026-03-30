@@ -71,6 +71,8 @@ async def realtime_websocket(websocket: WebSocket, ticket: str | None = None) ->
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         for task in done:
+            if task.cancelled():
+                continue
             error = task.exception()
             if error is not None and not isinstance(error, WebSocketDisconnect):
                 raise error

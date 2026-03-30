@@ -149,20 +149,34 @@ def test_realtime_event_hub_bounds_subscription_backlog_and_drops_oldest_message
             for sequence in range(queue_size + overflow):
                 hub.publish({"type": "event.created", "sequence": sequence}, user_id=99)
 
-            await asyncio.sleep(0)
-            assert subscription._messages.qsize() == queue_size
-
-            messages = [
-                subscription._messages.get_nowait()
-                for _ in range(queue_size)
-            ]
+            assert len(subscription._buffer) == queue_size
+            messages = [await subscription.get() for _ in range(queue_size)]
         finally:
             hub.unsubscribe(subscription)
-            await asyncio.sleep(0)
 
         assert [message["sequence"] for message in messages] == list(range(overflow, overflow + queue_size))
 
     asyncio.run(run_scenario())
+
+
+def test_realtime_event_hub_is_immediately_bounded_even_when_subscriber_loop_is_not_running() -> None:
+    hub = get_realtime_event_hub()
+    loop = asyncio.new_event_loop()
+    subscription = hub.subscribe(user_id=101, loop=loop)
+    queue_size = 32
+    overflow = 5
+
+    try:
+        for sequence in range(queue_size + overflow):
+            hub.publish({"type": "event.created", "sequence": sequence}, user_id=101)
+
+        assert len(subscription._buffer) == queue_size
+        assert [message["sequence"] for message in subscription._buffer] == list(
+            range(overflow, overflow + queue_size)
+        )
+    finally:
+        hub.unsubscribe(subscription)
+        loop.close()
 
 
 def test_focus_publish_failure_does_not_break_patch_or_persistence(
