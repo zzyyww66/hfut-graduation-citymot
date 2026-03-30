@@ -70,6 +70,13 @@ class ResultIngestBatch(Base):
             "batch_sequence",
             name="uq_result_ingest_batches_version_camera_session_sequence",
         ),
+        UniqueConstraint(
+            "id",
+            "analysis_result_version_id",
+            "camera_id",
+            "stream_session_id",
+            name="uq_result_ingest_batches_id_version_camera_session",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -101,6 +108,17 @@ class FrameResult(Base):
     __tablename__ = "frame_results"
     __table_args__ = (
         ForeignKeyConstraint(
+            ["ingest_batch_id", "analysis_result_version_id", "camera_id", "stream_session_id"],
+            [
+                "result_ingest_batches.id",
+                "result_ingest_batches.analysis_result_version_id",
+                "result_ingest_batches.camera_id",
+                "result_ingest_batches.stream_session_id",
+            ],
+            ondelete="CASCADE",
+            name="fk_frame_results_ingest_batch_identity",
+        ),
+        ForeignKeyConstraint(
             ["camera_id", "stream_session_id"],
             ["stream_sessions.camera_id", "stream_sessions.id"],
             ondelete="CASCADE",
@@ -123,7 +141,6 @@ class FrameResult(Base):
         index=True,
     )
     ingest_batch_id: Mapped[int] = mapped_column(
-        ForeignKey("result_ingest_batches.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )

@@ -68,6 +68,14 @@ def _parse_datetime(value: str, field_name: str) -> datetime:
         raise ReplayDatasetManifestError(f"Manifest field '{field_name}' must be an ISO-8601 datetime") from exc
 
 
+def _resolve_contained_path(base_dir: Path, relpath: str, field_name: str) -> Path:
+    candidate = (base_dir / relpath).resolve(strict=False)
+    dataset_root = base_dir.resolve(strict=False)
+    if not candidate.is_relative_to(dataset_root):
+        raise ReplayDatasetManifestError(f"Manifest field '{field_name}' must stay within the dataset root")
+    return candidate
+
+
 def load_replay_dataset_manifest(manifest_path: Path) -> ReplayDatasetManifest:
     try:
         raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -97,8 +105,12 @@ def load_replay_dataset_manifest(manifest_path: Path) -> ReplayDatasetManifest:
         channels.append(
             ReplayChannelManifest(
                 camera_slug=camera_slug,
-                video_path=base_dir / _required_string(channel, "video_relpath"),
-                result_path=base_dir / _required_string(channel, "result_relpath"),
+                video_path=_resolve_contained_path(base_dir, _required_string(channel, "video_relpath"), "video_relpath"),
+                result_path=_resolve_contained_path(
+                    base_dir,
+                    _required_string(channel, "result_relpath"),
+                    "result_relpath",
+                ),
                 offset_ms=_required_int(channel, "offset_ms"),
                 fps=_optional_positive_float(channel, "fps"),
             )

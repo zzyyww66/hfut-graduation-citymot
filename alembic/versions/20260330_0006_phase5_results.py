@@ -99,6 +99,13 @@ def upgrade() -> None:
             "batch_sequence",
             name="uq_result_ingest_batches_version_camera_session_sequence",
         ),
+        sa.UniqueConstraint(
+            "id",
+            "analysis_result_version_id",
+            "camera_id",
+            "stream_session_id",
+            name="uq_result_ingest_batches_id_version_camera_session",
+        ),
     )
     op.create_index(
         "ix_result_ingest_batches_analysis_result_version_id",
@@ -135,9 +142,19 @@ def upgrade() -> None:
         sa.Column("raw_events", sa.JSON(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),
         sa.ForeignKeyConstraint(["analysis_result_version_id"], ["analysis_result_versions.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["ingest_batch_id"], ["result_ingest_batches.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["camera_id"], ["cameras.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["stream_session_id"], ["stream_sessions.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(
+            ["ingest_batch_id", "analysis_result_version_id", "camera_id", "stream_session_id"],
+            [
+                "result_ingest_batches.id",
+                "result_ingest_batches.analysis_result_version_id",
+                "result_ingest_batches.camera_id",
+                "result_ingest_batches.stream_session_id",
+            ],
+            name="fk_frame_results_ingest_batch_identity",
+            ondelete="CASCADE",
+        ),
         sa.ForeignKeyConstraint(
             ["camera_id", "stream_session_id"],
             ["stream_sessions.camera_id", "stream_sessions.id"],

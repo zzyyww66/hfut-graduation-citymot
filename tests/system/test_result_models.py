@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import UniqueConstraint, create_engine, inspect, select
+from sqlalchemy import ForeignKeyConstraint, UniqueConstraint, create_engine, inspect, select
 from sqlalchemy.orm import Session
 
 from apps.api.db.base import Base
@@ -126,6 +126,32 @@ def test_replay_manifest_loader_rejects_missing_required_fields(tmp_path: Path) 
         load_replay_dataset_manifest(manifest_path)
 
 
+def test_replay_manifest_loader_rejects_paths_that_escape_dataset_root(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "city-demo"
+    dataset_dir.mkdir()
+    manifest_path = dataset_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "dataset_slug": "city-demo-16",
+                "dataset_start_at": "2026-03-30T08:00:00Z",
+                "channels": [
+                    {
+                        "camera_slug": "demo-01",
+                        "video_relpath": "../outside/demo-01.mp4",
+                        "result_relpath": "results/demo-01.jsonl",
+                        "offset_ms": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ReplayDatasetManifestError, match="video_relpath"):
+        load_replay_dataset_manifest(manifest_path)
+
+
 def test_phase_five_tables_are_registered() -> None:
     assert AnalysisResultVersion
     assert ResultIngestBatch
@@ -145,6 +171,26 @@ def test_phase_five_tables_are_registered() -> None:
         if isinstance(constraint, UniqueConstraint)
     }
     assert ("frame_result_id", "track_id") in unique_constraints
+    batch_unique_constraints = {
+        tuple(column.name for column in constraint.columns)
+        for constraint in ResultIngestBatch.__table__.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert ("id", "analysis_result_version_id", "camera_id", "stream_session_id") in batch_unique_constraints
+    frame_foreign_keys = {
+        (
+            tuple(column.name for column in constraint.columns),
+            tuple(element.column.name for element in constraint.elements),
+            tuple(element.column.table.name for element in constraint.elements),
+        )
+        for constraint in FrameResult.__table__.constraints
+        if isinstance(constraint, ForeignKeyConstraint)
+    }
+    assert (
+        ("ingest_batch_id", "analysis_result_version_id", "camera_id", "stream_session_id"),
+        ("id", "analysis_result_version_id", "camera_id", "stream_session_id"),
+        ("result_ingest_batches", "result_ingest_batches", "result_ingest_batches", "result_ingest_batches"),
+    ) in frame_foreign_keys
 
 
 def test_phase_five_migration_creates_result_tables(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -167,6 +213,24 @@ def test_phase_five_migration_creates_result_tables(monkeypatch: pytest.MonkeyPa
             for constraint in inspector.get_unique_constraints("track_observations")
         }
         assert ("frame_result_id", "track_id") in track_observation_constraints
+        batch_unique_constraints = {
+            tuple(constraint["column_names"])
+            for constraint in inspector.get_unique_constraints("result_ingest_batches")
+        }
+        assert ("id", "analysis_result_version_id", "camera_id", "stream_session_id") in batch_unique_constraints
+        frame_foreign_keys = {
+            (
+                tuple(foreign_key["constrained_columns"]),
+                tuple(foreign_key["referred_columns"]),
+                foreign_key["referred_table"],
+            )
+            for foreign_key in inspector.get_foreign_keys("frame_results")
+        }
+        assert (
+            ("ingest_batch_id", "analysis_result_version_id", "camera_id", "stream_session_id"),
+            ("id", "analysis_result_version_id", "camera_id", "stream_session_id"),
+            "result_ingest_batches",
+        ) in frame_foreign_keys
 
         with Session(engine) as session:
             versions = session.execute(
