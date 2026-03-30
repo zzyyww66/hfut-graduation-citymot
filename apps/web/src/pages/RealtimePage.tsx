@@ -31,6 +31,16 @@ function resolveSelectedCameraId(
   return nextCameras[0]?.id ?? null;
 }
 
+function buildRecentWindow() {
+  const end = new Date();
+  const start = new Date(end.getTime() - 5 * 60 * 1000);
+
+  return {
+    start: start.toISOString(),
+    end: end.toISOString(),
+  };
+}
+
 function getStatusForCamera(
   cameraId: number,
   statuses: ResultIngestStatus[],
@@ -113,8 +123,14 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     let isCurrent = true;
     setIsOverlayLoading(true);
     setOverlayError(null);
+    const selectedStatus = getStatusForCamera(selectedCameraId, statuses);
+    const recentWindow = buildRecentWindow();
 
-    getCameraOverlay(selectedCameraId, accessToken)
+    getCameraOverlay(selectedCameraId, accessToken, {
+      start: recentWindow.start,
+      end: recentWindow.end,
+      resultVersionId: selectedStatus?.result_version_id,
+    })
       .then((overlay) => {
         if (!isCurrent) {
           return;
@@ -137,7 +153,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     return () => {
       isCurrent = false;
     };
-  }, [accessToken, selectedCameraId]);
+  }, [accessToken, selectedCameraId, statuses]);
 
   const selectedCamera =
     selectedCameraId === null
@@ -183,6 +199,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     <li key={camera.id}>
                       <p>{camera.name}</p>
                       <p>
+                        Dataset slug: {status?.dataset_slug ?? "Not available"}
+                      </p>
+                      <p>
+                        Replay state: {status?.replay_state ?? "idle"}
+                      </p>
+                      <p>
                         Last successful ingest:{" "}
                         {status?.last_successful_ingest_at ?? "Not available"}
                       </p>
@@ -220,6 +242,17 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
             <div>
               <p className="page__band-label">Selected camera</p>
               <p className="page__band-value">{selectedCamera?.name ?? "N/A"}</p>
+            </div>
+          </div>
+
+          <div className="page__band">
+            <div>
+              <p className="page__band-label">Dataset slug</p>
+              <p className="page__band-value">{selectedStatus?.dataset_slug ?? "Not available"}</p>
+            </div>
+            <div>
+              <p className="page__band-label">Replay state</p>
+              <p className="page__band-value">{selectedStatus?.replay_state ?? "idle"}</p>
             </div>
           </div>
 

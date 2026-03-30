@@ -1,9 +1,12 @@
+export type ResultReplayState = "idle" | "running" | "degraded" | "completed";
+export type ResultAlignmentStatus = "aligned" | "unaligned";
+
 export type ResultIngestStatus = {
   camera_id: number;
   result_version_id: number | null;
   result_version_slug: string | null;
   dataset_slug: string | null;
-  replay_state: string;
+  replay_state: ResultReplayState;
   publisher_active: boolean;
   latest_stream_session_id: number | null;
   latest_batch_sequence: number | null;
@@ -32,7 +35,7 @@ export type OverlayTrack = {
 export type OverlayFrame = {
   id: number;
   absolute_timestamp: string;
-  alignment_status: string;
+  alignment_status: ResultAlignmentStatus;
   detections: OverlayDetection[];
   tracks: OverlayTrack[];
 };

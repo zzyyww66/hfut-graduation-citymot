@@ -14,8 +14,32 @@ export function listResultStatuses(cameraIds: number[], accessToken: string) {
   });
 }
 
-export function getCameraOverlay(cameraId: number, accessToken: string) {
-  return apiRequest<CameraResultOverlay>(`/results/cameras/${cameraId}/overlay`, {
-    accessToken,
+export function getCameraOverlay(
+  cameraId: number,
+  accessToken: string,
+  {
+    start,
+    end,
+    resultVersionId,
+  }: {
+    start: string;
+    end: string;
+    resultVersionId?: number | null;
+  },
+) {
+  const params = new URLSearchParams({
+    start,
+    end,
   });
+
+  if (resultVersionId !== undefined && resultVersionId !== null) {
+    params.set("result_version_id", String(resultVersionId));
+  }
+
+  return apiRequest<CameraResultOverlay>(
+    `/results/cameras/${cameraId}/overlay?${params.toString()}`,
+    {
+      accessToken,
+    },
+  );
 }
