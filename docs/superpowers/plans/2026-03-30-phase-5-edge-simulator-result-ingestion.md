@@ -172,6 +172,7 @@ DEFAULT_RESULT_REPLAY_TICK_SECONDS = 0.25
 ```json
 {
   "camera_id": 1,
+  "camera_slug": "demo-01",
   "stream_session_id": 7,
   "dataset_slug": "city-demo-16",
   "dataset_started_at": "2026-03-30T08:30:00Z",
@@ -223,6 +224,7 @@ from sqlalchemy import create_engine, inspect
 
 from apps.api.db.base import Base
 from apps.api.results.package import (
+    ReplayDatasetManifestError,
     load_replay_dataset_manifest,
     resolve_result_frame_timestamp_ms,
 )
@@ -307,6 +309,29 @@ def test_manifest_timestamp_helper_falls_back_to_frame_index_and_fps(tmp_path: P
     channel = manifest.channels_by_camera_slug["demo-01"]
 
     assert resolve_result_frame_timestamp_ms({"frame_index": 10}, channel) == 400
+
+
+def test_replay_manifest_loader_rejects_missing_required_fields(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "dataset_slug": "city-demo-16",
+                "channels": [
+                    {
+                        "camera_slug": "demo-01",
+                        "video_relpath": "videos/demo-01.mp4",
+                        "result_relpath": "results/demo-01.jsonl",
+                        "offset_ms": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ReplayDatasetManifestError, match="dataset_start_at"):
+        load_replay_dataset_manifest(manifest_path)
 
 
 def test_phase_five_tables_are_registered() -> None:
@@ -778,6 +803,7 @@ def seed_runtime_objects() -> tuple[int, int]:
 def build_payload(camera_id: int, stream_session_id: int) -> ResultIngestBatchCreate:
     return ResultIngestBatchCreate(
         camera_id=camera_id,
+        camera_slug="demo-01",
         stream_session_id=stream_session_id,
         dataset_slug="city-demo-16",
         dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
@@ -854,10 +880,39 @@ def test_same_sequence_different_checksum_is_rejected_as_conflict(configured_db)
             results_service.ingest_result_batch(session, conflicting_payload)
 
 
+def test_partially_retried_frames_are_safe_noops_at_record_level(configured_db) -> None:
+    camera_id, stream_session_id = seed_runtime_objects()
+    partial_retry = ResultIngestBatchCreate(
+        camera_id=camera_id,
+        camera_slug="demo-01",
+        stream_session_id=stream_session_id,
+        dataset_slug="city-demo-16",
+        dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+        result_source_type="realtime",
+        channel_offset_ms=0,
+        batch_sequence=2,
+        frames=[
+            ResultFrameIngest(frame_index=1, frame_timestamp_ms=40, detections=[], tracks=[], track_points=[], events=[]),
+            ResultFrameIngest(frame_index=2, frame_timestamp_ms=80, detections=[], tracks=[], track_points=[], events=[]),
+        ],
+    )
+
+    with SessionLocal() as session:
+        results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        ack = results_service.ingest_result_batch(session, partial_retry)
+
+        assert ack.status == "accepted"
+        assert ack.duplicate_frame_count == 1
+
+    with SessionLocal() as session:
+        assert len(session.scalars(select(FrameResult)).all()) == 2
+
+
 def test_out_of_order_frame_timestamps_are_rejected_as_conflict(configured_db) -> None:
     camera_id, stream_session_id = seed_runtime_objects()
     payload = ResultIngestBatchCreate(
         camera_id=camera_id,
+        camera_slug="demo-01",
         stream_session_id=stream_session_id,
         dataset_slug="city-demo-16",
         dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
@@ -872,6 +927,17 @@ def test_out_of_order_frame_timestamps_are_rejected_as_conflict(configured_db) -
 
     with SessionLocal() as session:
         with pytest.raises(results_service.ResultIngestConflictError, match="out of order"):
+            results_service.ingest_result_batch(session, payload)
+
+
+def test_ingest_result_batch_rejects_camera_slug_mismatch(configured_db) -> None:
+    camera_id, stream_session_id = seed_runtime_objects()
+    payload = build_payload(camera_id, stream_session_id).model_copy(
+        update={"camera_slug": "wrong-camera"}
+    )
+
+    with SessionLocal() as session:
+        with pytest.raises(results_service.ResultIngestConflictError, match="Camera slug"):
             results_service.ingest_result_batch(session, payload)
 
 
@@ -918,6 +984,18 @@ def test_result_status_and_overlay_queries_include_version_last_ingest_and_dupli
         assert statuses[0].alignment_warning_count_total == 0
         assert overlay.result_version_slug == "realtime"
         assert overlay.frames[0].tracks[0].track_id == 7
+
+
+def test_ingest_result_batch_generates_alignment_warnings_when_recording_segment_missing(configured_db) -> None:
+    camera_id, stream_session_id = seed_runtime_objects()
+    payload = build_payload(camera_id, stream_session_id).model_copy(
+        update={"dataset_started_at": datetime(2026, 3, 30, 9, 30, tzinfo=UTC)}
+    )
+
+    with SessionLocal() as session:
+        ack = results_service.ingest_result_batch(session, payload)
+
+        assert ack.alignment_warning_count == 1
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -966,6 +1044,7 @@ class ResultFrameIngest(BaseModel):
 
 class ResultIngestBatchCreate(BaseModel):
     camera_id: int
+    camera_slug: str
     stream_session_id: int
     dataset_slug: str
     dataset_started_at: datetime
@@ -1157,12 +1236,17 @@ def _validate_frame_ordering(frames: list[ResultFrameIngest]) -> None:
 def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> ResultIngestBatchRead:
     version = ensure_analysis_result_version(db, payload.result_source_type)
     stream_session = db.get(StreamSession, payload.stream_session_id)
+    camera = db.get(Camera, payload.camera_id)
     if stream_session is None or stream_session.camera_id != payload.camera_id:
         raise ResultIngestConflictError(
             f"Stream session {payload.stream_session_id} is not active for camera {payload.camera_id}"
         )
-    if db.get(Camera, payload.camera_id) is None:
+    if camera is None:
         raise ResultIngestConflictError(f"Camera {payload.camera_id} does not exist")
+    if camera.slug != payload.camera_slug:
+        raise ResultIngestConflictError(
+            f"Camera slug '{payload.camera_slug}' does not match camera {payload.camera_id}"
+        )
 
     _validate_frame_ordering(payload.frames)
 
@@ -1220,6 +1304,19 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
 
             for frame in payload.frames:
                 absolute_timestamp = _absolute_timestamp(payload, frame)
+                existing_frame = db.scalar(
+                    select(FrameResult).where(
+                        FrameResult.analysis_result_version_id == version.id,
+                        FrameResult.camera_id == payload.camera_id,
+                        FrameResult.stream_session_id == payload.stream_session_id,
+                        FrameResult.absolute_timestamp == absolute_timestamp,
+                        FrameResult.source_frame_index == frame.frame_index,
+                    )
+                )
+                if existing_frame is not None:
+                    batch.duplicate_frame_count += 1
+                    continue
+
                 aligned = _frame_is_aligned(
                     db,
                     camera_id=payload.camera_id,
@@ -1393,7 +1490,7 @@ uv run pytest tests/system/test_results_service.py -v
 
 Expected:
 
-- PASS with version-aware ingest, duplicate resend counters, transactional rollback, and overlay queries covered
+- PASS with version-aware ingest, checksum conflicts, record-level no-op retries, alignment warnings, transactional rollback, and overlay queries covered
 
 - [ ] **Step 5: Commit**
 
@@ -1469,6 +1566,7 @@ def seed_result_targets() -> tuple[int, int]:
 def build_ingest_payload(camera_id: int, stream_session_id: int) -> dict[str, object]:
     return {
         "camera_id": camera_id,
+        "camera_slug": "demo-01",
         "stream_session_id": stream_session_id,
         "dataset_slug": "city-demo-16",
         "dataset_started_at": "2026-03-30T08:30:00Z",
@@ -1509,6 +1607,14 @@ def test_result_ingest_route_requires_edge_token_and_reports_target_errors(
     )
     assert invalid_target.status_code == 409
     assert "Stream session 999" in invalid_target.json()["detail"]
+
+    slug_mismatch = client.post(
+        "/api/v1/results/ingest/batches",
+        headers={"Authorization": "Bearer phase5-edge-token"},
+        json={**build_ingest_payload(camera_id, stream_session_id), "camera_slug": "wrong-camera"},
+    )
+    assert slug_mismatch.status_code == 409
+    assert "Camera slug" in slug_mismatch.json()["detail"]
 
     accepted = client.post(
         "/api/v1/results/ingest/batches",
@@ -2266,6 +2372,7 @@ class StructuredResultReplayer:
 
         payload = ResultIngestBatchCreate(
             camera_id=self._camera_id,
+            camera_slug=self._camera_slug,
             stream_session_id=self._stream_session_id,
             dataset_slug=self._manifest.dataset_slug,
             dataset_started_at=self._manifest.dataset_start_at,
