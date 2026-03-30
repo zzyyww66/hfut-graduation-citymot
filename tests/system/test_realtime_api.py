@@ -490,6 +490,68 @@ def test_realtime_dashboard_snapshot_allows_switch_when_old_warning_ages_out_of_
     assert second_snapshot.json()["focus"]["camera_id"] == fresh_warning_camera_id
 
 
+def test_realtime_dashboard_snapshot_keeps_current_camera_when_its_best_event_matches_incoming_priority(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    current_camera_id = camera_ids[1]
+    competing_camera_id = camera_ids[2]
+    current_session_id = lookup_active_stream_session_id(current_camera_id)
+    competing_session_id = lookup_active_stream_session_id(competing_camera_id)
+
+    insert_platform_runtime_event(
+        camera_id=current_camera_id,
+        stream_session_id=current_session_id,
+        event_type="current-camera-critical",
+        severity="critical",
+        title="Current camera critical event",
+        detail="Older critical event on the current camera",
+        focus_reason="platform:current-critical",
+        occurred_at=datetime(2026, 3, 30, 8, 30, 4, tzinfo=UTC),
+    )
+
+    first_snapshot = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert first_snapshot.status_code == 200
+    assert first_snapshot.json()["focus"]["camera_id"] == current_camera_id
+
+    with SessionLocal() as session:
+        operator_user_id = session.scalar(select(User.id).where(User.email == "operator@citymot.io"))
+        preference = session.scalar(
+            select(RealtimeOperatorPreference).where(RealtimeOperatorPreference.user_id == operator_user_id)
+        )
+        assert preference is not None
+        preference.last_focus_changed_at = datetime(2026, 3, 30, 8, 29, 0, tzinfo=UTC)
+        session.add(preference)
+        session.commit()
+
+    insert_platform_runtime_event(
+        camera_id=current_camera_id,
+        stream_session_id=current_session_id,
+        event_type="current-camera-warning",
+        severity="warning",
+        title="Current camera warning",
+        detail="Newer warning event on the current camera",
+        focus_reason="platform:current-warning",
+        occurred_at=datetime(2026, 3, 30, 8, 30, 6, tzinfo=UTC),
+    )
+    insert_platform_runtime_event(
+        camera_id=competing_camera_id,
+        stream_session_id=competing_session_id,
+        event_type="competing-camera-critical",
+        severity="critical",
+        title="Competing camera critical event",
+        detail="Critical event on another camera",
+        focus_reason="platform:competing-critical",
+        occurred_at=datetime(2026, 3, 30, 8, 30, 5, tzinfo=UTC),
+    )
+
+    second_snapshot = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert second_snapshot.status_code == 200
+    assert second_snapshot.json()["focus"]["camera_id"] == current_camera_id
+
+
 def test_realtime_dashboard_snapshot_includes_global_platform_runtime_events(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

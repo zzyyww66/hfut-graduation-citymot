@@ -63,10 +63,16 @@ def _event_priority(event: RealtimeEventRead) -> int:
     return 70
 
 
-def _build_focus_candidate(events: Iterable[RealtimeEventRead]) -> FocusCandidate | None:
+def _select_best_focus_event(
+    events: Iterable[RealtimeEventRead],
+    *,
+    camera_id: int | None = None,
+) -> RealtimeEventRead | None:
     best_event: RealtimeEventRead | None = None
     for event in events:
         if event.camera_id is None or not event.focus_recommended:
+            continue
+        if camera_id is not None and event.camera_id != camera_id:
             continue
         if best_event is None:
             best_event = event
@@ -77,6 +83,12 @@ def _build_focus_candidate(events: Iterable[RealtimeEventRead]) -> FocusCandidat
             best_event.event_id,
         ):
             best_event = event
+
+    return best_event
+
+
+def _build_focus_candidate(events: Iterable[RealtimeEventRead]) -> FocusCandidate | None:
+    best_event = _select_best_focus_event(events)
 
     if best_event is None:
         return None
@@ -97,13 +109,12 @@ def _build_current_focus_candidate(
     if current_camera_id is None:
         return FocusCandidate(camera_id=None, priority=0, reason="steady_state")
 
-    for event in recent_events:
-        if event.camera_id != current_camera_id or not event.focus_recommended:
-            continue
+    best_current_event = _select_best_focus_event(recent_events, camera_id=current_camera_id)
+    if best_current_event is not None:
         return FocusCandidate(
             camera_id=current_camera_id,
-            priority=_event_priority(event),
-            reason=event.focus_reason or f"event:{event.event_type}",
+            priority=_event_priority(best_current_event),
+            reason=best_current_event.focus_reason or f"event:{best_current_event.event_type}",
         )
 
     current_status = result_statuses.get(current_camera_id)
