@@ -28,6 +28,10 @@
 - `Phase 5 uses pre-generated structured result files as the primary data source for replay.`
 - `events must be present in the replay and ingest protocol as an optional field, but Phase 5 does not require real event generation or event persistence logic beyond empty-or-pass-through support.`
 - `The 16 channels share one logical global start time for alignment purposes.`
+- `The center platform accepts structured result uploads through authenticated APIs.`
+- `Minimal result query APIs exist for later realtime and playback surfaces.`
+- `A minimal operator-facing verification surface exists so the ingest pipeline can be validated before Phase 6 begins.`
+- `Phase 5 may persist only one logical mode such as realtime, but the model should leave a later extension point rather than hard-coding “only one result universe exists forever”.`
 
 **Locked non-goals:**
 
@@ -44,33 +48,38 @@
 These are explicit implementation choices within the approved scope, not silent scope cuts:
 
 - Phase 5 will onboard the active replay dataset as configuration through `CITYMOT_RESULT_MANIFEST_PATH` plus existing `Camera.slug` mapping, rather than introducing a persistent dataset administration table.
-- Phase 5 will reuse existing RBAC permission slugs:
-  - `devices:manage` for ingest writes
-  - `realtime:view` for result-query and verification surfaces
-- The manifest keeps `dataset_start_at` as logical dataset metadata, while the replay coordinator assigns a shared runtime anchor when the active dataset starts replaying so persisted result timestamps align with live Phase 4 recording segments.
+- Phase 5 operator-facing reads stay under the existing `realtime:view` RBAC permission, while replay publishers authenticate on the ingest API with a dedicated edge-ingest bearer token.
+- Phase 5 will add a minimal `AnalysisResultVersion` anchor with a default `realtime` row so Phase 8 can extend the same persistence and query boundaries later without redefining the schema.
+- The manifest-provided `dataset_start_at` remains the authoritative dataset clock anchor. The replay runtime may pace delivery relative to wall-clock time, but it must not rewrite persisted absolute timestamps away from the manifest contract.
 
 ## File Structure Map
 
 ### Backend result domain
 
+- Modify: `pyproject.toml`
+  - add `httpx` to the system runtime extras so the replay publisher can call the authenticated ingest API boundary
 - Modify: `apps/api/settings.py`
-  - add Phase 5 manifest and replay settings
+  - add Phase 5 manifest, replay, and edge-ingest auth settings
 - Create: `apps/api/db/models/results.py`
-  - define `ResultIngestBatch`, `FrameResult`, `TrackObservation`, and `TrackPoint`
+  - define `AnalysisResultVersion`, `ResultIngestBatch`, `FrameResult`, `TrackObservation`, and `TrackPoint`
 - Modify: `apps/api/db/models/__init__.py`
   - export the new result models
 - Create: `apps/api/results/__init__.py`
   - centralize Phase 5 enums and defaults
 - Create: `apps/api/results/package.py`
-  - validate and load the active replay manifest
+  - validate and load the active replay manifest, including timestamp fallback support
+- Create: `apps/api/results/publisher.py`
+  - send authenticated result batches through the ingest API boundary
 - Create: `apps/api/results/schemas.py`
-  - ingest, status, and overlay Pydantic models
+  - ingest, status, and overlay Pydantic models, including result-version selectors
 - Create: `apps/api/results/service.py`
-  - batch ingest, idempotency, alignment checks, and query helpers
+  - result-version lookup, batch ingest, idempotency, alignment checks, and query helpers
 - Create: `apps/api/results/runtime.py`
-  - shared dataset coordinator, replay worker, and result runtime snapshot
+  - replay worker and result runtime snapshot, publishing through the authenticated ingest API
 - Create: `apps/api/routes/results.py`
   - ingest and query API surface
+- Modify: `apps/api/auth/dependencies.py`
+  - add a dedicated dependency for Phase 5 edge-ingest bearer tokens
 - Modify: `apps/api/devices/runtime.py`
   - attach result replay to existing stream sessions
 - Modify: `apps/api/devices/session_service.py`
@@ -85,13 +94,13 @@ These are explicit implementation choices within the approved scope, not silent 
 ### Backend tests
 
 - Create: `tests/system/test_result_models.py`
-  - settings, manifest, model-registration, and migration coverage
+  - settings, manifest, model-registration, migration, version-anchor, and timestamp-fallback coverage
 - Create: `tests/system/test_results_service.py`
-  - ingest, duplicate handling, alignment warnings, and overlay query coverage
+  - ingest, duplicate handling, transactional rollback, alignment warnings, result-version, and overlay query coverage
 - Create: `tests/system/test_results_api.py`
-  - protected ingest/query route coverage
+  - protected ingest/query route coverage, including auth-target errors
 - Create: `tests/system/test_result_replay_runtime.py`
-  - simulated-edge replay integration and runtime snapshot coverage
+  - multi-channel simulated-edge replay integration, malformed package handling, channel-isolated failure, shared-clock behavior, and restart-safe duplicate resend coverage
 - Modify: `tests/system/test_api_health.py`
   - assert the Phase 5 meta label
 - Modify: `tests/system/test_settings.py`
@@ -102,7 +111,7 @@ These are explicit implementation choices within the approved scope, not silent 
 ### Frontend realtime verification surface
 
 - Create: `apps/web/src/realtime/types.ts`
-  - result-status and overlay types
+  - result-status and overlay types, including last-ingest and duplicate counters
 - Create: `apps/web/src/realtime/realtimeApi.ts`
   - fetch helpers for `/api/v1/results`
 - Create: `apps/web/src/pages/RealtimePage.tsx`
@@ -133,6 +142,7 @@ Use these values consistently across settings, models, services, routes, tests, 
 INGEST_BATCH_STATUSES = ("accepted", "duplicate_ignored", "conflict", "failed")
 RESULT_ALIGNMENT_STATUSES = ("aligned", "unaligned")
 RESULT_REPLAY_STATES = ("idle", "running", "degraded", "completed")
+RESULT_SOURCE_TYPES = ("realtime", "offline_reanalysis")
 DEFAULT_RESULT_REPLAY_BATCH_SIZE = 12
 DEFAULT_RESULT_REPLAY_TICK_SECONDS = 0.25
 ```
@@ -148,6 +158,12 @@ DEFAULT_RESULT_REPLAY_TICK_SECONDS = 0.25
       "result_relpath": "results/demo-01.jsonl",
       "offset_ms": 0,
       "fps": 25.0
+    },
+    {
+      "camera_slug": "demo-02",
+      "video_relpath": "videos/demo-02.mp4",
+      "result_relpath": "results/demo-02.jsonl",
+      "offset_ms": 400
     }
   ]
 }
@@ -177,11 +193,13 @@ DEFAULT_RESULT_REPLAY_TICK_SECONDS = 0.25
 ```ts
 export type ResultReplayState = "idle" | "running" | "degraded" | "completed";
 export type ResultAlignmentStatus = "aligned" | "unaligned";
+export type ResultSourceType = "realtime" | "offline_reanalysis";
 ```
 
-### Task 1: Add Phase 5 Settings, Manifest Contract, Result Models, and Migration
+### Task 1: Add Phase 5 Settings, Manifest Contract, Result-Version Anchor, and Migration
 
 **Files:**
+- Modify: `pyproject.toml`
 - Modify: `apps/api/settings.py`
 - Create: `apps/api/results/__init__.py`
 - Create: `apps/api/results/package.py`
@@ -204,7 +222,10 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect
 
 from apps.api.db.base import Base
-from apps.api.results.package import load_replay_dataset_manifest
+from apps.api.results.package import (
+    load_replay_dataset_manifest,
+    resolve_result_frame_timestamp_ms,
+)
 from apps.api.settings import Settings
 
 
@@ -213,6 +234,8 @@ def clear_phase_five_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CITYMOT_RESULT_MANIFEST_PATH", raising=False)
     monkeypatch.delenv("CITYMOT_RESULT_REPLAY_BATCH_SIZE", raising=False)
     monkeypatch.delenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_EDGE_INGEST_API_BASE_URL", raising=False)
+    monkeypatch.delenv("CITYMOT_EDGE_INGEST_TOKEN", raising=False)
 
 
 def test_phase_five_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -224,9 +247,40 @@ def test_phase_five_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.result_manifest_path == Path("runtime/demo/results/manifest.json")
     assert settings.result_replay_batch_size == 12
     assert settings.result_replay_tick_seconds == 0.25
+    assert settings.edge_ingest_api_base_url == "http://127.0.0.1:8000/api/v1"
+    assert settings.edge_ingest_token.get_secret_value() == "dev-phase5-edge-token"
 
 
-def test_replay_manifest_loader_preserves_channel_mapping(tmp_path: Path) -> None:
+def test_replay_manifest_loader_preserves_channel_mapping_without_forcing_fps(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "city-demo"
+    dataset_dir.mkdir()
+    manifest_path = dataset_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "dataset_slug": "city-demo-16",
+                "dataset_start_at": "2026-03-30T08:00:00Z",
+                "channels": [
+                    {
+                        "camera_slug": "demo-01",
+                        "video_relpath": "videos/demo-01.mp4",
+                        "result_relpath": "results/demo-01.jsonl",
+                        "offset_ms": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = load_replay_dataset_manifest(manifest_path)
+
+    assert manifest.dataset_slug == "city-demo-16"
+    assert manifest.channels_by_camera_slug["demo-01"].result_path == dataset_dir / "results/demo-01.jsonl"
+    assert manifest.channels_by_camera_slug["demo-01"].fps is None
+
+
+def test_manifest_timestamp_helper_falls_back_to_frame_index_and_fps(tmp_path: Path) -> None:
     dataset_dir = tmp_path / "city-demo"
     dataset_dir.mkdir()
     manifest_path = dataset_dir / "manifest.json"
@@ -250,19 +304,24 @@ def test_replay_manifest_loader_preserves_channel_mapping(tmp_path: Path) -> Non
     )
 
     manifest = load_replay_dataset_manifest(manifest_path)
+    channel = manifest.channels_by_camera_slug["demo-01"]
 
-    assert manifest.dataset_slug == "city-demo-16"
-    assert manifest.channels_by_camera_slug["demo-01"].result_path == dataset_dir / "results/demo-01.jsonl"
+    assert resolve_result_frame_timestamp_ms({"frame_index": 10}, channel) == 400
 
 
 def test_phase_five_tables_are_registered() -> None:
-    assert {"result_ingest_batches", "frame_results", "track_observations", "track_points"} <= set(
-        Base.metadata.tables
-    )
+    assert {
+        "analysis_result_versions",
+        "result_ingest_batches",
+        "frame_results",
+        "track_observations",
+        "track_points",
+    } <= set(Base.metadata.tables)
 
 
 def test_phase_five_migration_creates_result_tables(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'phase5_results.db'}"
     monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
@@ -272,6 +331,7 @@ def test_phase_five_migration_creates_result_tables(
     engine = create_engine(database_url)
     try:
         inspector = inspect(engine)
+        assert "analysis_result_versions" in inspector.get_table_names()
         assert "result_ingest_batches" in inspector.get_table_names()
         assert "frame_results" in inspector.get_table_names()
         assert "track_observations" in inspector.get_table_names()
@@ -282,11 +342,18 @@ def test_phase_five_migration_creates_result_tables(
 
 ```python
 # tests/system/test_settings.py
+from pathlib import Path
+
+from apps.api.settings import Settings
+
+
 def test_phase_five_result_settings_defaults_ignore_env_file(monkeypatch) -> None:
     monkeypatch.delenv("CITYMOT_RESULTS_ROOT", raising=False)
     monkeypatch.delenv("CITYMOT_RESULT_MANIFEST_PATH", raising=False)
     monkeypatch.delenv("CITYMOT_RESULT_REPLAY_BATCH_SIZE", raising=False)
     monkeypatch.delenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_EDGE_INGEST_API_BASE_URL", raising=False)
+    monkeypatch.delenv("CITYMOT_EDGE_INGEST_TOKEN", raising=False)
 
     settings = Settings(_env_file=None)
 
@@ -294,6 +361,8 @@ def test_phase_five_result_settings_defaults_ignore_env_file(monkeypatch) -> Non
     assert settings.result_manifest_path == Path("runtime/demo/results/manifest.json")
     assert settings.result_replay_batch_size == 12
     assert settings.result_replay_tick_seconds == 0.25
+    assert settings.edge_ingest_api_base_url == "http://127.0.0.1:8000/api/v1"
+    assert settings.edge_ingest_token.get_secret_value() == "dev-phase5-edge-token"
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -306,49 +375,38 @@ uv run pytest tests/system/test_result_models.py tests/system/test_settings.py -
 
 Expected:
 
-- FAIL because the new settings fields, manifest loader, result models, and Alembic revision do not exist yet
+- FAIL because the new settings, manifest timestamp fallback helper, result-version anchor, and Phase 5 migration do not exist yet
 
 - [ ] **Step 3: Write the minimal implementation**
 
+```toml
+# pyproject.toml
+[project.optional-dependencies]
+system = [
+  "fastapi>=0.115.12",
+  "uvicorn[standard]>=0.34.0",
+  "sqlalchemy>=2.0.46",
+  "alembic>=1.14.1",
+  "psycopg[binary]>=3.2.6",
+  "pydantic-settings>=2.7.1",
+  "redis>=5.2.1",
+  "pyjwt>=2.10.1",
+  "pwdlib[argon2]>=0.3.0",
+  "email-validator>=2.2.0",
+  "httpx>=0.28.1",
+]
+```
+
 ```python
 # apps/api/settings.py
-from pathlib import Path
-
-from pydantic import EmailStr, Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
-
-
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_prefix="CITYMOT_",
-        env_file=".env",
-        extra="ignore",
-    )
-
-    app_name: str = "City MOT Platform"
-    api_prefix: str = "/api/v1"
-    database_url: str = "postgresql+psycopg://citymot:citymot@localhost:5432/citymot"
-    redis_url: str = "redis://localhost:6379/0"
-    recordings_root: Path = Field(default_factory=lambda: Path("runtime/recordings"))
-    simulated_edge_root: Path = Field(default_factory=lambda: Path("runtime/demo/streams"))
+    ...
     results_root: Path = Field(default_factory=lambda: Path("runtime/demo/results"))
     result_manifest_path: Path = Field(default_factory=lambda: Path("runtime/demo/results/manifest.json"))
-    ui_origin: str = "http://localhost:5173"
-    timezone: str = "UTC"
-    rtsp_connect_timeout_seconds: int = Field(default=10, gt=0)
-    stream_reconnect_backoff_seconds: int = Field(default=5, gt=0)
-    stream_health_poll_interval_seconds: float = Field(default=1.0, gt=0)
-    recording_segment_duration_seconds: int = Field(default=15, gt=0)
-    recording_retention_days: int = Field(default=7, gt=0)
-    recording_health_stale_seconds: int = Field(default=30, gt=0)
     result_replay_batch_size: int = Field(default=12, gt=0)
     result_replay_tick_seconds: float = Field(default=0.25, gt=0)
-    auth_secret_key: SecretStr | None = None
-    auth_algorithm: str = "HS256"
-    auth_access_token_ttl_minutes: int = 60
-    bootstrap_admin_email: EmailStr | None = None
-    bootstrap_admin_password: SecretStr | None = None
-    bootstrap_admin_name: str = "System Administrator"
+    edge_ingest_api_base_url: str = "http://127.0.0.1:8000/api/v1"
+    edge_ingest_token: SecretStr = SecretStr("dev-phase5-edge-token")
 ```
 
 ```python
@@ -356,17 +414,10 @@ class Settings(BaseSettings):
 INGEST_BATCH_STATUSES = ("accepted", "duplicate_ignored", "conflict", "failed")
 RESULT_ALIGNMENT_STATUSES = ("aligned", "unaligned")
 RESULT_REPLAY_STATES = ("idle", "running", "degraded", "completed")
+RESULT_SOURCE_TYPES = ("realtime", "offline_reanalysis")
 
 DEFAULT_RESULT_REPLAY_BATCH_SIZE = 12
 DEFAULT_RESULT_REPLAY_TICK_SECONDS = 0.25
-
-__all__ = [
-    "DEFAULT_RESULT_REPLAY_BATCH_SIZE",
-    "DEFAULT_RESULT_REPLAY_TICK_SECONDS",
-    "INGEST_BATCH_STATUSES",
-    "RESULT_ALIGNMENT_STATUSES",
-    "RESULT_REPLAY_STATES",
-]
 ```
 
 ```python
@@ -387,7 +438,7 @@ class ReplayChannelManifest:
     video_path: Path
     result_path: Path
     offset_ms: int
-    fps: float
+    fps: float | None
 
 
 @dataclass(frozen=True)
@@ -402,118 +453,96 @@ class ReplayDatasetManifest:
         return {channel.camera_slug: channel for channel in self.channels}
 
 
-def _require_string(raw: dict[str, object], key: str) -> str:
-    value = raw.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise ReplayDatasetManifestError(f"Manifest field '{key}' must be a non-empty string")
-    return value
+def resolve_result_frame_timestamp_ms(
+    raw_record: dict[str, object],
+    channel: ReplayChannelManifest,
+) -> int:
+    explicit_timestamp = raw_record.get("frame_timestamp_ms")
+    if isinstance(explicit_timestamp, (int, float)):
+        return int(explicit_timestamp)
 
-
-def _require_number(raw: dict[str, object], key: str) -> int | float:
-    value = raw.get(key)
-    if not isinstance(value, (int, float)):
-        raise ReplayDatasetManifestError(f"Manifest field '{key}' must be numeric")
-    return value
+    frame_index = raw_record.get("frame_index")
+    if not isinstance(frame_index, int):
+        raise ReplayDatasetManifestError("Result record must include integer frame_index")
+    if channel.fps is None or channel.fps <= 0:
+        raise ReplayDatasetManifestError(
+            f"Channel '{channel.camera_slug}' requires fps when frame_timestamp_ms is absent"
+        )
+    return int(round((frame_index / channel.fps) * 1000))
 
 
 def load_replay_dataset_manifest(manifest_path: Path) -> ReplayDatasetManifest:
-    if not manifest_path.exists():
-        raise ReplayDatasetManifestError(f"Replay dataset manifest does not exist: {manifest_path}")
-
     raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(raw_manifest, dict):
-        raise ReplayDatasetManifestError("Replay dataset manifest must be a JSON object")
-
-    dataset_slug = _require_string(raw_manifest, "dataset_slug").strip()
-    dataset_start_at = datetime.fromisoformat(
-        _require_string(raw_manifest, "dataset_start_at").replace("Z", "+00:00")
-    )
-    channels_raw = raw_manifest.get("channels")
-    if not isinstance(channels_raw, list) or not channels_raw:
-        raise ReplayDatasetManifestError("Replay dataset manifest must include a non-empty channels list")
-
-    base_dir = manifest_path.parent
-    seen_camera_slugs: set[str] = set()
-    channels: list[ReplayChannelManifest] = []
-    for index, channel_raw in enumerate(channels_raw, start=1):
-        if not isinstance(channel_raw, dict):
-            raise ReplayDatasetManifestError(f"Channel {index} must be an object")
-
-        camera_slug = _require_string(channel_raw, "camera_slug").strip()
-        if camera_slug in seen_camera_slugs:
-            raise ReplayDatasetManifestError(f"Duplicate camera_slug '{camera_slug}' in replay manifest")
-        seen_camera_slugs.add(camera_slug)
-
-        channels.append(
-            ReplayChannelManifest(
-                camera_slug=camera_slug,
-                video_path=(base_dir / _require_string(channel_raw, "video_relpath")).resolve(strict=False),
-                result_path=(base_dir / _require_string(channel_raw, "result_relpath")).resolve(strict=False),
-                offset_ms=int(_require_number(channel_raw, "offset_ms")),
-                fps=float(_require_number(channel_raw, "fps")),
-            )
+    ...
+    channels.append(
+        ReplayChannelManifest(
+            camera_slug=camera_slug,
+            video_path=(base_dir / video_relpath).resolve(strict=False),
+            result_path=(base_dir / result_relpath).resolve(strict=False),
+            offset_ms=int(offset_ms),
+            fps=float(channel_raw["fps"]) if "fps" in channel_raw else None,
         )
-
-    return ReplayDatasetManifest(
-        dataset_slug=dataset_slug,
-        dataset_start_at=dataset_start_at,
-        manifest_path=manifest_path.resolve(strict=False),
-        channels=tuple(channels),
     )
 ```
 
 ```python
 # apps/api/db/models/results.py
-from datetime import datetime
-
-from sqlalchemy import DateTime, Enum, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, Enum, Float, ForeignKey, Integer, JSON, String, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from apps.api.db.base import Base
-from apps.api.results import INGEST_BATCH_STATUSES, RESULT_ALIGNMENT_STATUSES
+from apps.api.results import INGEST_BATCH_STATUSES, RESULT_ALIGNMENT_STATUSES, RESULT_SOURCE_TYPES
 
-ingest_batch_status_enum = Enum(
-    *INGEST_BATCH_STATUSES,
-    name="result_ingest_batch_status",
+result_source_type_enum = Enum(
+    *RESULT_SOURCE_TYPES,
+    name="result_source_type",
     native_enum=False,
     create_constraint=True,
     validate_strings=True,
 )
-result_alignment_status_enum = Enum(
-    *RESULT_ALIGNMENT_STATUSES,
-    name="result_alignment_status",
-    native_enum=False,
-    create_constraint=True,
-    validate_strings=True,
-)
+
+
+class AnalysisResultVersion(Base):
+    __tablename__ = "analysis_result_versions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    slug: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    source_type: Mapped[str] = mapped_column(result_source_type_enum, nullable=False, index=True)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
 class ResultIngestBatch(Base):
     __tablename__ = "result_ingest_batches"
     __table_args__ = (
         UniqueConstraint(
+            "analysis_result_version_id",
             "camera_id",
             "stream_session_id",
             "batch_sequence",
-            name="uq_result_ingest_batches_camera_session_sequence",
+            name="uq_result_ingest_batches_version_camera_session_sequence",
         ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, index=True)
-    stream_session_id: Mapped[int] = mapped_column(
-        ForeignKey("stream_sessions.id", ondelete="CASCADE"),
+    analysis_result_version_id: Mapped[int] = mapped_column(
+        ForeignKey("analysis_result_versions.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
+    camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, index=True)
+    stream_session_id: Mapped[int] = mapped_column(ForeignKey("stream_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
     dataset_slug: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     batch_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     payload_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
     dataset_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     frame_count: Mapped[int] = mapped_column(Integer, nullable=False)
     duplicate_frame_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    duplicate_delivery_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     alignment_warning_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     status: Mapped[str] = mapped_column(ingest_batch_status_enum, nullable=False)
+    last_received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
@@ -521,235 +550,119 @@ class FrameResult(Base):
     __tablename__ = "frame_results"
     __table_args__ = (
         UniqueConstraint(
+            "analysis_result_version_id",
             "camera_id",
             "stream_session_id",
             "absolute_timestamp",
             "source_frame_index",
-            name="uq_frame_results_camera_session_timestamp_frame",
+            name="uq_frame_results_version_camera_session_timestamp_frame",
         ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    ingest_batch_id: Mapped[int] = mapped_column(
-        ForeignKey("result_ingest_batches.id", ondelete="CASCADE"),
+    analysis_result_version_id: Mapped[int] = mapped_column(
+        ForeignKey("analysis_result_versions.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, index=True)
-    stream_session_id: Mapped[int] = mapped_column(
-        ForeignKey("stream_sessions.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    dataset_slug: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    source_frame_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    source_timestamp_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    absolute_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
-    alignment_status: Mapped[str] = mapped_column(result_alignment_status_enum, nullable=False)
-    raw_detections: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False)
-    raw_events: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
-
-
-class TrackObservation(Base):
-    __tablename__ = "track_observations"
-    __table_args__ = (UniqueConstraint("frame_result_id", "track_id", name="uq_track_observations_frame_track"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    frame_result_id: Mapped[int] = mapped_column(
-        ForeignKey("frame_results.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    track_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    class_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    score: Mapped[float] = mapped_column(Float, nullable=False)
-    bbox_x1: Mapped[float] = mapped_column(Float, nullable=False)
-    bbox_y1: Mapped[float] = mapped_column(Float, nullable=False)
-    bbox_x2: Mapped[float] = mapped_column(Float, nullable=False)
-    bbox_y2: Mapped[float] = mapped_column(Float, nullable=False)
+    ingest_batch_id: Mapped[int] = mapped_column(ForeignKey("result_ingest_batches.id", ondelete="CASCADE"), nullable=False, index=True)
+    ...
 
 
 class TrackPoint(Base):
     __tablename__ = "track_points"
     __table_args__ = (
         UniqueConstraint(
+            "analysis_result_version_id",
             "camera_id",
             "stream_session_id",
             "track_id",
             "absolute_timestamp",
-            name="uq_track_points_camera_session_track_timestamp",
+            name="uq_track_points_version_camera_session_track_timestamp",
         ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False, index=True)
-    stream_session_id: Mapped[int] = mapped_column(
-        ForeignKey("stream_sessions.id", ondelete="CASCADE"),
+    analysis_result_version_id: Mapped[int] = mapped_column(
+        ForeignKey("analysis_result_versions.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    track_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    absolute_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
-    anchor_x: Mapped[float] = mapped_column(Float, nullable=False)
-    anchor_y: Mapped[float] = mapped_column(Float, nullable=False)
+    ...
 ```
 
 ```python
 # apps/api/db/models/__init__.py
-from apps.api.db.models.auth import AuditLog, Permission, Role, User, role_permissions, user_roles
-from apps.api.db.models.devices import Camera, CameraGroup, EdgeNode, StreamSession, camera_group_members
-from apps.api.db.models.recordings import RecordingSegment
-from apps.api.db.models.results import FrameResult, ResultIngestBatch, TrackObservation, TrackPoint
-from apps.api.db.models.system_info import SystemInfo
-
+from apps.api.db.models.results import (
+    AnalysisResultVersion,
+    FrameResult,
+    ResultIngestBatch,
+    TrackObservation,
+    TrackPoint,
+)
+...
 __all__ = [
-    "AuditLog",
-    "Camera",
-    "CameraGroup",
-    "EdgeNode",
-    "FrameResult",
-    "Permission",
-    "RecordingSegment",
-    "ResultIngestBatch",
-    "Role",
-    "StreamSession",
-    "SystemInfo",
-    "TrackObservation",
-    "TrackPoint",
-    "User",
-    "camera_group_members",
-    "role_permissions",
-    "user_roles",
+    "AnalysisResultVersion",
+    ...,
 ]
 ```
 
 ```python
 # alembic/versions/20260330_0006_phase5_results.py
-"""phase5 results"""
-
-from alembic import op
-import sqlalchemy as sa
-
-
-revision = "20260330_0006_phase5_results"
-down_revision = "20260329_0005_phase4_recordings"
-branch_labels = None
-depends_on = None
-
-
 def upgrade() -> None:
+    op.create_table(
+        "analysis_result_versions",
+        sa.Column("id", sa.Integer(), nullable=False),
+        sa.Column("slug", sa.String(length=64), nullable=False),
+        sa.Column(
+            "source_type",
+            sa.Enum("realtime", "offline_reanalysis", name="result_source_type", native_enum=False),
+            nullable=False,
+        ),
+        sa.Column("display_name", sa.String(length=128), nullable=False),
+        sa.Column("is_active", sa.Boolean(), nullable=False, server_default="1"),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint("slug"),
+    )
+    op.create_index("ix_analysis_result_versions_slug", "analysis_result_versions", ["slug"])
+
     op.create_table(
         "result_ingest_batches",
         sa.Column("id", sa.Integer(), nullable=False),
-        sa.Column("camera_id", sa.Integer(), nullable=False),
-        sa.Column("stream_session_id", sa.Integer(), nullable=False),
-        sa.Column("dataset_slug", sa.String(length=128), nullable=False),
-        sa.Column("batch_sequence", sa.Integer(), nullable=False),
-        sa.Column("payload_checksum", sa.String(length=64), nullable=False),
-        sa.Column("dataset_started_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("frame_count", sa.Integer(), nullable=False),
-        sa.Column("duplicate_frame_count", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("alignment_warning_count", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column(
-            "status",
-            sa.Enum("accepted", "duplicate_ignored", "conflict", "failed", name="result_ingest_batch_status", native_enum=False),
-            nullable=False,
+        sa.Column("analysis_result_version_id", sa.Integer(), nullable=False),
+        ...
+        sa.Column("duplicate_delivery_count", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("last_received_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),
+        sa.ForeignKeyConstraint(["analysis_result_version_id"], ["analysis_result_versions.id"], ondelete="CASCADE"),
+        sa.UniqueConstraint(
+            "analysis_result_version_id",
+            "camera_id",
+            "stream_session_id",
+            "batch_sequence",
+            name="uq_result_ingest_batches_version_camera_session_sequence",
         ),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),
-        sa.ForeignKeyConstraint(["camera_id"], ["cameras.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["stream_session_id"], ["stream_sessions.id"], ondelete="CASCADE"),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("camera_id", "stream_session_id", "batch_sequence", name="uq_result_ingest_batches_camera_session_sequence"),
     )
-    op.create_index("ix_result_ingest_batches_camera_id", "result_ingest_batches", ["camera_id"])
-    op.create_index("ix_result_ingest_batches_stream_session_id", "result_ingest_batches", ["stream_session_id"])
-    op.create_index("ix_result_ingest_batches_dataset_slug", "result_ingest_batches", ["dataset_slug"])
 
     op.create_table(
         "frame_results",
-        sa.Column("id", sa.Integer(), nullable=False),
-        sa.Column("ingest_batch_id", sa.Integer(), nullable=False),
-        sa.Column("camera_id", sa.Integer(), nullable=False),
-        sa.Column("stream_session_id", sa.Integer(), nullable=False),
-        sa.Column("dataset_slug", sa.String(length=128), nullable=False),
-        sa.Column("source_frame_index", sa.Integer(), nullable=False),
-        sa.Column("source_timestamp_ms", sa.Integer(), nullable=False),
-        sa.Column("absolute_timestamp", sa.DateTime(timezone=True), nullable=False),
-        sa.Column(
-            "alignment_status",
-            sa.Enum("aligned", "unaligned", name="result_alignment_status", native_enum=False),
-            nullable=False,
-        ),
-        sa.Column("raw_detections", sa.JSON(), nullable=False),
-        sa.Column("raw_events", sa.JSON(), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),
-        sa.ForeignKeyConstraint(["ingest_batch_id"], ["result_ingest_batches.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["camera_id"], ["cameras.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["stream_session_id"], ["stream_sessions.id"], ondelete="CASCADE"),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("camera_id", "stream_session_id", "absolute_timestamp", "source_frame_index", name="uq_frame_results_camera_session_timestamp_frame"),
+        sa.Column("analysis_result_version_id", sa.Integer(), nullable=False),
+        ...
     )
-    op.create_index("ix_frame_results_camera_id", "frame_results", ["camera_id"])
-    op.create_index("ix_frame_results_stream_session_id", "frame_results", ["stream_session_id"])
-    op.create_index("ix_frame_results_dataset_slug", "frame_results", ["dataset_slug"])
-    op.create_index("ix_frame_results_absolute_timestamp", "frame_results", ["absolute_timestamp"])
-
-    op.create_table(
-        "track_observations",
-        sa.Column("id", sa.Integer(), nullable=False),
-        sa.Column("frame_result_id", sa.Integer(), nullable=False),
-        sa.Column("track_id", sa.Integer(), nullable=False),
-        sa.Column("class_id", sa.Integer(), nullable=False),
-        sa.Column("score", sa.Float(), nullable=False),
-        sa.Column("bbox_x1", sa.Float(), nullable=False),
-        sa.Column("bbox_y1", sa.Float(), nullable=False),
-        sa.Column("bbox_x2", sa.Float(), nullable=False),
-        sa.Column("bbox_y2", sa.Float(), nullable=False),
-        sa.ForeignKeyConstraint(["frame_result_id"], ["frame_results.id"], ondelete="CASCADE"),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("frame_result_id", "track_id", name="uq_track_observations_frame_track"),
-    )
-    op.create_index("ix_track_observations_frame_result_id", "track_observations", ["frame_result_id"])
 
     op.create_table(
         "track_points",
-        sa.Column("id", sa.Integer(), nullable=False),
-        sa.Column("camera_id", sa.Integer(), nullable=False),
-        sa.Column("stream_session_id", sa.Integer(), nullable=False),
-        sa.Column("track_id", sa.Integer(), nullable=False),
-        sa.Column("absolute_timestamp", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("anchor_x", sa.Float(), nullable=False),
-        sa.Column("anchor_y", sa.Float(), nullable=False),
-        sa.ForeignKeyConstraint(["camera_id"], ["cameras.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["stream_session_id"], ["stream_sessions.id"], ondelete="CASCADE"),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("camera_id", "stream_session_id", "track_id", "absolute_timestamp", name="uq_track_points_camera_session_track_timestamp"),
+        sa.Column("analysis_result_version_id", sa.Integer(), nullable=False),
+        ...
     )
-    op.create_index("ix_track_points_camera_id", "track_points", ["camera_id"])
-    op.create_index("ix_track_points_stream_session_id", "track_points", ["stream_session_id"])
-    op.create_index("ix_track_points_absolute_timestamp", "track_points", ["absolute_timestamp"])
 
 
 def downgrade() -> None:
-    op.drop_index("ix_track_points_absolute_timestamp", table_name="track_points")
-    op.drop_index("ix_track_points_stream_session_id", table_name="track_points")
-    op.drop_index("ix_track_points_camera_id", table_name="track_points")
     op.drop_table("track_points")
-
-    op.drop_index("ix_track_observations_frame_result_id", table_name="track_observations")
     op.drop_table("track_observations")
-
-    op.drop_index("ix_frame_results_absolute_timestamp", table_name="frame_results")
-    op.drop_index("ix_frame_results_dataset_slug", table_name="frame_results")
-    op.drop_index("ix_frame_results_stream_session_id", table_name="frame_results")
-    op.drop_index("ix_frame_results_camera_id", table_name="frame_results")
     op.drop_table("frame_results")
-
-    op.drop_index("ix_result_ingest_batches_dataset_slug", table_name="result_ingest_batches")
-    op.drop_index("ix_result_ingest_batches_stream_session_id", table_name="result_ingest_batches")
-    op.drop_index("ix_result_ingest_batches_camera_id", table_name="result_ingest_batches")
     op.drop_table("result_ingest_batches")
+    op.drop_table("analysis_result_versions")
 ```
 
 - [ ] **Step 4: Run the tests to verify they pass**
@@ -762,13 +675,13 @@ uv run pytest tests/system/test_result_models.py tests/system/test_settings.py -
 
 Expected:
 
-- PASS with the Phase 5 defaults, manifest loader, and migration covered
+- PASS with Phase 5 defaults, manifest timestamp fallback support, and the versioned result schema covered
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add apps/api/settings.py apps/api/results/__init__.py apps/api/results/package.py apps/api/db/models/results.py apps/api/db/models/__init__.py alembic/versions/20260330_0006_phase5_results.py tests/system/test_result_models.py tests/system/test_settings.py
-git commit -m "feat: add phase5 result schema and manifest contract"
+git add pyproject.toml apps/api/settings.py apps/api/results/__init__.py apps/api/results/package.py apps/api/db/models/results.py apps/api/db/models/__init__.py alembic/versions/20260330_0006_phase5_results.py tests/system/test_result_models.py tests/system/test_settings.py
+git commit -m "feat: add phase5 result version anchor and manifest contract"
 ```
 
 ### Task 2: Implement Batch Ingest, Idempotency, Alignment Checks, and Overlay Queries
@@ -782,7 +695,7 @@ git commit -m "feat: add phase5 result schema and manifest contract"
 
 ```python
 # tests/system/test_results_service.py
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -792,10 +705,21 @@ from sqlalchemy import select
 
 from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.db.models.recordings import RecordingSegment
-from apps.api.db.models.results import FrameResult, ResultIngestBatch, TrackObservation, TrackPoint
+from apps.api.db.models.results import (
+    AnalysisResultVersion,
+    FrameResult,
+    ResultIngestBatch,
+    TrackObservation,
+    TrackPoint,
+)
 from apps.api.db.session import SessionLocal, configure_session_local
-from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
-from apps.api.results.service import ingest_result_batch, list_camera_result_statuses, query_camera_result_overlay
+from apps.api.results.schemas import (
+    ResultFrameIngest,
+    ResultIngestBatchCreate,
+    ResultTrackIngest,
+    ResultTrackPointIngest,
+)
+from apps.api.results import service as results_service
 
 
 @pytest.fixture(autouse=True)
@@ -857,6 +781,7 @@ def build_payload(camera_id: int, stream_session_id: int) -> ResultIngestBatchCr
         stream_session_id=stream_session_id,
         dataset_slug="city-demo-16",
         dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+        result_source_type="realtime",
         channel_offset_ms=0,
         batch_sequence=1,
         frames=[
@@ -867,73 +792,87 @@ def build_payload(camera_id: int, stream_session_id: int) -> ResultIngestBatchCr
                 tracks=[ResultTrackIngest(track_id=7, bbox=[10, 20, 30, 40], score=0.88, class_id=0)],
                 track_points=[ResultTrackPointIngest(track_id=7, anchor_x=20.0, anchor_y=40.0)],
                 events=[],
-            ),
-            ResultFrameIngest(
-                frame_index=2,
-                frame_timestamp_ms=80,
-                detections=[{"bbox": [12, 20, 32, 40], "score": 0.91, "class_id": 0}],
-                tracks=[ResultTrackIngest(track_id=7, bbox=[12, 20, 32, 40], score=0.89, class_id=0)],
-                track_points=[ResultTrackPointIngest(track_id=7, anchor_x=22.0, anchor_y=40.0)],
-                events=[],
-            ),
+            )
         ],
     )
 
 
-def test_ingest_result_batch_persists_frames_tracks_and_points(configured_db) -> None:
+def test_ingest_result_batch_persists_versioned_frames_tracks_and_points(configured_db) -> None:
     camera_id, stream_session_id = seed_runtime_objects()
 
     with SessionLocal() as session:
-        ack = ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        ack = results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
 
         assert ack.status == "accepted"
-        assert ack.duplicate_frame_count == 0
-        assert len(session.scalars(select(ResultIngestBatch)).all()) == 1
+        assert ack.result_version_slug == "realtime"
+        assert ack.duplicate_delivery_count == 0
+        assert session.scalar(select(AnalysisResultVersion.slug)) == "realtime"
 
     with SessionLocal() as session:
         assert session.scalars(select(FrameResult)).all()
-        assert len(session.scalars(select(TrackObservation)).all()) == 2
-        assert len(session.scalars(select(TrackPoint)).all()) == 2
+        assert len(session.scalars(select(TrackObservation)).all()) == 1
+        assert len(session.scalars(select(TrackPoint)).all()) == 1
 
 
-def test_ingest_result_batch_treats_identical_sequence_as_duplicate(configured_db) -> None:
+def test_duplicate_resend_increments_duplicate_delivery_counter(configured_db) -> None:
     camera_id, stream_session_id = seed_runtime_objects()
 
     with SessionLocal() as session:
-        first_ack = ingest_result_batch(session, build_payload(camera_id, stream_session_id))
-        duplicate_ack = ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        first_ack = results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        second_ack = results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
 
         assert first_ack.status == "accepted"
-        assert duplicate_ack.status == "duplicate_ignored"
-
-
-def test_ingest_result_batch_marks_missing_recording_alignment_as_warning(configured_db) -> None:
-    camera_id, stream_session_id = seed_runtime_objects()
-    payload = build_payload(camera_id, stream_session_id).model_copy(
-        update={"dataset_started_at": datetime(2026, 3, 30, 9, 30, tzinfo=UTC)}
-    )
+        assert second_ack.status == "duplicate_ignored"
+        assert second_ack.duplicate_delivery_count == 1
 
     with SessionLocal() as session:
-        ack = ingest_result_batch(session, payload)
+        batch = session.scalars(select(ResultIngestBatch)).one()
+        assert batch.duplicate_delivery_count == 1
+        assert len(session.scalars(select(FrameResult)).all()) == 1
 
-        assert ack.alignment_warning_count == 2
+
+def test_ingest_result_batch_rolls_back_on_track_point_failure(configured_db, monkeypatch: pytest.MonkeyPatch) -> None:
+    camera_id, stream_session_id = seed_runtime_objects()
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("track point persistence failed")
+
+    monkeypatch.setattr(results_service, "_persist_track_points", explode)
+
+    with SessionLocal() as session:
+        with pytest.raises(RuntimeError, match="track point persistence failed"):
+            results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+
+    with SessionLocal() as session:
+        assert session.scalars(select(ResultIngestBatch)).all() == []
+        assert session.scalars(select(FrameResult)).all() == []
 
 
-def test_result_status_and_overlay_queries_expose_recent_frames(configured_db) -> None:
+def test_result_status_and_overlay_queries_include_version_last_ingest_and_duplicate_counters(configured_db) -> None:
     camera_id, stream_session_id = seed_runtime_objects()
 
     with SessionLocal() as session:
-        ingest_result_batch(session, build_payload(camera_id, stream_session_id))
-        statuses = list_camera_result_statuses(session, [camera_id], {})
-        overlay = query_camera_result_overlay(
+        accepted = results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        statuses = results_service.list_camera_result_statuses(
+            session,
+            [camera_id],
+            {},
+            result_version_id=accepted.result_version_id,
+        )
+        overlay = results_service.query_camera_result_overlay(
             session,
             camera_id,
             start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
             end=datetime(2026, 3, 30, 8, 31, tzinfo=UTC),
+            result_version_id=accepted.result_version_id,
         )
 
-        assert statuses[0].dataset_slug == "city-demo-16"
-        assert statuses[0].latest_batch_sequence == 1
+        assert statuses[0].result_version_slug == "realtime"
+        assert statuses[0].last_successful_ingest_at is not None
+        assert statuses[0].duplicate_delivery_count_total == 1
+        assert statuses[0].alignment_warning_count_total == 0
+        assert overlay.result_version_slug == "realtime"
         assert overlay.frames[0].tracks[0].track_id == 7
 ```
 
@@ -947,13 +886,14 @@ uv run pytest tests/system/test_results_service.py -v
 
 Expected:
 
-- FAIL because the result schemas and service functions do not exist yet
+- FAIL because the version-aware result schemas and ingest/query service functions do not exist yet
 
 - [ ] **Step 3: Write the minimal implementation**
 
 ```python
 # apps/api/results/schemas.py
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -985,6 +925,7 @@ class ResultIngestBatchCreate(BaseModel):
     stream_session_id: int
     dataset_slug: str
     dataset_started_at: datetime
+    result_source_type: Literal["realtime", "offline_reanalysis"] = "realtime"
     channel_offset_ms: int = 0
     batch_sequence: int
     frames: list[ResultFrameIngest]
@@ -995,23 +936,30 @@ class ResultIngestBatchRead(BaseModel):
 
     camera_id: int
     stream_session_id: int
+    result_version_id: int
+    result_version_slug: str
     dataset_slug: str
     batch_sequence: int
     status: str
     duplicate_frame_count: int
+    duplicate_delivery_count: int
     alignment_warning_count: int
+    last_received_at: datetime
 
 
 class CameraResultStatusRead(BaseModel):
     camera_id: int
+    result_version_id: int | None
+    result_version_slug: str | None
     dataset_slug: str | None
     replay_state: str
     publisher_active: bool
     latest_stream_session_id: int | None
     latest_batch_sequence: int | None
-    last_ingested_at: datetime | None
+    last_successful_ingest_at: datetime | None
     latest_frame_timestamp: datetime | None
-    alignment_warning_count: int
+    duplicate_delivery_count_total: int
+    alignment_warning_count_total: int
     latest_error: str | None
 
 
@@ -1032,9 +980,11 @@ class ResultOverlayFrameRead(BaseModel):
 
 class ResultOverlayRead(BaseModel):
     camera_id: int
+    result_version_id: int | None
+    result_version_slug: str | None
     dataset_slug: str | None
     frames: list[ResultOverlayFrameRead]
-    alignment_warning_count: int
+    alignment_warning_count_total: int
 ```
 
 ```python
@@ -1044,12 +994,18 @@ import json
 from datetime import datetime, timedelta
 from typing import Mapping
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from apps.api.db.models.devices import Camera, StreamSession
 from apps.api.db.models.recordings import RecordingSegment
-from apps.api.db.models.results import FrameResult, ResultIngestBatch, TrackObservation, TrackPoint
+from apps.api.db.models.results import (
+    AnalysisResultVersion,
+    FrameResult,
+    ResultIngestBatch,
+    TrackObservation,
+    TrackPoint,
+)
 from apps.api.results.schemas import (
     CameraResultStatusRead,
     ResultFrameIngest,
@@ -1063,6 +1019,24 @@ from apps.api.results.schemas import (
 
 class ResultIngestConflictError(ValueError):
     """Raised when an ingest batch conflicts with existing persisted state."""
+
+
+def ensure_analysis_result_version(db: Session, source_type: str) -> AnalysisResultVersion:
+    existing = db.scalar(
+        select(AnalysisResultVersion).where(AnalysisResultVersion.slug == source_type)
+    )
+    if existing is not None:
+        return existing
+
+    version = AnalysisResultVersion(
+        slug=source_type,
+        source_type=source_type,
+        display_name=source_type.replace("_", " ").title(),
+        is_active=True,
+    )
+    db.add(version)
+    db.flush()
+    return version
 
 
 def _checksum(payload: ResultIngestBatchCreate) -> str:
@@ -1093,7 +1067,41 @@ def _frame_is_aligned(
     return db.scalar(statement) is not None
 
 
+def _persist_track_points(
+    db: Session,
+    *,
+    version_id: int,
+    camera_id: int,
+    stream_session_id: int,
+    absolute_timestamp: datetime,
+    points,
+) -> None:
+    for point in points:
+        existing = db.scalar(
+            select(TrackPoint).where(
+                TrackPoint.analysis_result_version_id == version_id,
+                TrackPoint.camera_id == camera_id,
+                TrackPoint.stream_session_id == stream_session_id,
+                TrackPoint.track_id == point.track_id,
+                TrackPoint.absolute_timestamp == absolute_timestamp,
+            )
+        )
+        if existing is None:
+            db.add(
+                TrackPoint(
+                    analysis_result_version_id=version_id,
+                    camera_id=camera_id,
+                    stream_session_id=stream_session_id,
+                    track_id=point.track_id,
+                    absolute_timestamp=absolute_timestamp,
+                    anchor_x=point.anchor_x,
+                    anchor_y=point.anchor_y,
+                )
+            )
+
+
 def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> ResultIngestBatchRead:
+    version = ensure_analysis_result_version(db, payload.result_source_type)
     stream_session = db.get(StreamSession, payload.stream_session_id)
     if stream_session is None or stream_session.camera_id != payload.camera_id:
         raise ResultIngestConflictError(
@@ -1105,6 +1113,7 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
     checksum = _checksum(payload)
     existing_batch = db.scalar(
         select(ResultIngestBatch).where(
+            ResultIngestBatch.analysis_result_version_id == version.id,
             ResultIngestBatch.camera_id == payload.camera_id,
             ResultIngestBatch.stream_session_id == payload.stream_session_id,
             ResultIngestBatch.batch_sequence == payload.batch_sequence,
@@ -1115,17 +1124,26 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
             raise ResultIngestConflictError(
                 f"Batch sequence {payload.batch_sequence} conflicts with an existing checksum"
             )
+        existing_batch.duplicate_delivery_count += 1
+        existing_batch.last_received_at = datetime.now(existing_batch.last_received_at.tzinfo)
+        db.add(existing_batch)
+        db.commit()
         return ResultIngestBatchRead(
             camera_id=payload.camera_id,
             stream_session_id=payload.stream_session_id,
+            result_version_id=version.id,
+            result_version_slug=version.slug,
             dataset_slug=payload.dataset_slug,
             batch_sequence=payload.batch_sequence,
             status="duplicate_ignored",
             duplicate_frame_count=len(payload.frames),
+            duplicate_delivery_count=existing_batch.duplicate_delivery_count,
             alignment_warning_count=existing_batch.alignment_warning_count,
+            last_received_at=existing_batch.last_received_at,
         )
 
     batch = ResultIngestBatch(
+        analysis_result_version_id=version.id,
         camera_id=payload.camera_id,
         stream_session_id=payload.stream_session_id,
         dataset_slug=payload.dataset_slug,
@@ -1134,99 +1152,82 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
         dataset_started_at=payload.dataset_started_at,
         frame_count=len(payload.frames),
         duplicate_frame_count=0,
+        duplicate_delivery_count=0,
         alignment_warning_count=0,
         status="accepted",
     )
-    db.add(batch)
-    db.flush()
 
-    alignment_warning_count = 0
-    duplicate_frame_count = 0
-    for frame in payload.frames:
-        absolute_timestamp = _absolute_timestamp(payload, frame)
-        existing_frame = db.scalar(
-            select(FrameResult).where(
-                FrameResult.camera_id == payload.camera_id,
-                FrameResult.stream_session_id == payload.stream_session_id,
-                FrameResult.absolute_timestamp == absolute_timestamp,
-                FrameResult.source_frame_index == frame.frame_index,
-            )
-        )
-        if existing_frame is not None:
-            duplicate_frame_count += 1
-            continue
-        aligned = _frame_is_aligned(
-            db,
-            camera_id=payload.camera_id,
-            stream_session_id=payload.stream_session_id,
-            absolute_timestamp=absolute_timestamp,
-        )
-        if not aligned:
-            alignment_warning_count += 1
+    try:
+        with db.begin():
+            db.add(batch)
+            db.flush()
 
-        frame_row = FrameResult(
-            ingest_batch_id=batch.id,
-            camera_id=payload.camera_id,
-            stream_session_id=payload.stream_session_id,
-            dataset_slug=payload.dataset_slug,
-            source_frame_index=frame.frame_index,
-            source_timestamp_ms=frame.frame_timestamp_ms,
-            absolute_timestamp=absolute_timestamp,
-            alignment_status="aligned" if aligned else "unaligned",
-            raw_detections=frame.detections,
-            raw_events=frame.events,
-        )
-        db.add(frame_row)
-        db.flush()
-
-        for track in frame.tracks:
-            db.add(
-                TrackObservation(
-                    frame_result_id=frame_row.id,
-                    track_id=track.track_id,
-                    class_id=track.class_id,
-                    score=track.score,
-                    bbox_x1=track.bbox[0],
-                    bbox_y1=track.bbox[1],
-                    bbox_x2=track.bbox[2],
-                    bbox_y2=track.bbox[3],
+            for frame in payload.frames:
+                absolute_timestamp = _absolute_timestamp(payload, frame)
+                aligned = _frame_is_aligned(
+                    db,
+                    camera_id=payload.camera_id,
+                    stream_session_id=payload.stream_session_id,
+                    absolute_timestamp=absolute_timestamp,
                 )
-            )
+                if not aligned:
+                    batch.alignment_warning_count += 1
 
-        for point in frame.track_points:
-            existing_track_point = db.scalar(
-                select(TrackPoint).where(
-                    TrackPoint.camera_id == payload.camera_id,
-                    TrackPoint.stream_session_id == payload.stream_session_id,
-                    TrackPoint.track_id == point.track_id,
-                    TrackPoint.absolute_timestamp == absolute_timestamp,
+                frame_row = FrameResult(
+                    analysis_result_version_id=version.id,
+                    ingest_batch_id=batch.id,
+                    camera_id=payload.camera_id,
+                    stream_session_id=payload.stream_session_id,
+                    dataset_slug=payload.dataset_slug,
+                    source_frame_index=frame.frame_index,
+                    source_timestamp_ms=frame.frame_timestamp_ms,
+                    absolute_timestamp=absolute_timestamp,
+                    alignment_status="aligned" if aligned else "unaligned",
+                    raw_detections=frame.detections,
+                    raw_events=frame.events,
                 )
-            )
-            if existing_track_point is None:
-                db.add(
-                    TrackPoint(
-                        camera_id=payload.camera_id,
-                        stream_session_id=payload.stream_session_id,
-                        track_id=point.track_id,
-                        absolute_timestamp=absolute_timestamp,
-                        anchor_x=point.anchor_x,
-                        anchor_y=point.anchor_y,
+                db.add(frame_row)
+                db.flush()
+
+                for track in frame.tracks:
+                    db.add(
+                        TrackObservation(
+                            frame_result_id=frame_row.id,
+                            track_id=track.track_id,
+                            class_id=track.class_id,
+                            score=track.score,
+                            bbox_x1=track.bbox[0],
+                            bbox_y1=track.bbox[1],
+                            bbox_x2=track.bbox[2],
+                            bbox_y2=track.bbox[3],
+                        )
                     )
+
+                _persist_track_points(
+                    db,
+                    version_id=version.id,
+                    camera_id=payload.camera_id,
+                    stream_session_id=payload.stream_session_id,
+                    absolute_timestamp=absolute_timestamp,
+                    points=frame.track_points,
                 )
+    except Exception:
+        db.rollback()
+        raise
 
-    batch.alignment_warning_count = alignment_warning_count
-    batch.duplicate_frame_count = duplicate_frame_count
-    db.add(batch)
-    db.commit()
-
+    db.refresh(batch)
     return ResultIngestBatchRead(
         camera_id=payload.camera_id,
         stream_session_id=payload.stream_session_id,
+        result_version_id=version.id,
+        result_version_slug=version.slug,
         dataset_slug=payload.dataset_slug,
         batch_sequence=payload.batch_sequence,
         status="accepted",
-        duplicate_frame_count=duplicate_frame_count,
-        alignment_warning_count=alignment_warning_count,
+        duplicate_frame_count=batch.duplicate_frame_count,
+        duplicate_delivery_count=batch.duplicate_delivery_count,
+        alignment_warning_count=batch.alignment_warning_count,
+        last_received_at=batch.last_received_at,
     )
 
 
@@ -1234,34 +1235,54 @@ def list_camera_result_statuses(
     db: Session,
     camera_ids: list[int],
     runtime_snapshots: Mapping[int, object],
+    *,
+    result_version_id: int | None = None,
 ) -> list[CameraResultStatusRead]:
     statuses: list[CameraResultStatusRead] = []
-
     for camera_id in camera_ids:
+        batch_filters = [ResultIngestBatch.camera_id == camera_id]
+        frame_filters = [FrameResult.camera_id == camera_id]
+        if result_version_id is not None:
+            batch_filters.append(ResultIngestBatch.analysis_result_version_id == result_version_id)
+            frame_filters.append(FrameResult.analysis_result_version_id == result_version_id)
+
         latest_batch = db.scalar(
             select(ResultIngestBatch)
-            .where(ResultIngestBatch.camera_id == camera_id)
-            .order_by(desc(ResultIngestBatch.created_at), desc(ResultIngestBatch.id))
+            .where(*batch_filters)
+            .order_by(desc(ResultIngestBatch.last_received_at), desc(ResultIngestBatch.id))
         )
         latest_frame = db.scalar(
             select(FrameResult)
-            .where(FrameResult.camera_id == camera_id)
+            .where(*frame_filters)
             .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
         )
+        duplicate_delivery_count_total = db.scalar(
+            select(func.coalesce(func.sum(ResultIngestBatch.duplicate_delivery_count), 0)).where(*batch_filters)
+        )
+        alignment_warning_count_total = db.scalar(
+            select(func.coalesce(func.sum(ResultIngestBatch.alignment_warning_count), 0)).where(*batch_filters)
+        )
         runtime_snapshot = runtime_snapshots.get(camera_id)
+        version = (
+            db.get(AnalysisResultVersion, latest_batch.analysis_result_version_id)
+            if latest_batch is not None
+            else None
+        )
 
         statuses.append(
             CameraResultStatusRead(
                 camera_id=camera_id,
-                dataset_slug=getattr(runtime_snapshot, "dataset_slug", None)
-                or (latest_batch.dataset_slug if latest_batch is not None else None),
+                result_version_id=latest_batch.analysis_result_version_id if latest_batch else None,
+                result_version_slug=version.slug if version is not None else None,
+                dataset_slug=getattr(runtime_snapshot, "dataset_slug", None) or (latest_batch.dataset_slug if latest_batch else None),
                 replay_state=getattr(runtime_snapshot, "replay_state", "idle"),
                 publisher_active=getattr(runtime_snapshot, "publisher_active", False),
-                latest_stream_session_id=latest_batch.stream_session_id if latest_batch is not None else None,
-                latest_batch_sequence=latest_batch.batch_sequence if latest_batch is not None else None,
-                last_ingested_at=latest_batch.created_at if latest_batch is not None else None,
-                latest_frame_timestamp=latest_frame.absolute_timestamp if latest_frame is not None else None,
-                alignment_warning_count=latest_batch.alignment_warning_count if latest_batch is not None else 0,
+                latest_stream_session_id=latest_batch.stream_session_id if latest_batch else None,
+                latest_batch_sequence=latest_batch.batch_sequence if latest_batch else None,
+                last_successful_ingest_at=latest_batch.last_received_at if latest_batch else None,
+                latest_frame_timestamp=latest_frame.absolute_timestamp if latest_frame else None,
+                duplicate_delivery_count_total=int(duplicate_delivery_count_total or 0),
+                alignment_warning_count_total=int(alignment_warning_count_total or 0),
                 latest_error=getattr(runtime_snapshot, "last_publish_error", None),
             )
         )
@@ -1275,47 +1296,34 @@ def query_camera_result_overlay(
     *,
     start: datetime,
     end: datetime,
+    result_version_id: int | None = None,
 ) -> ResultOverlayRead:
+    frame_filters = [
+        FrameResult.camera_id == camera_id,
+        FrameResult.absolute_timestamp >= start,
+        FrameResult.absolute_timestamp <= end,
+    ]
+    if result_version_id is not None:
+        frame_filters.append(FrameResult.analysis_result_version_id == result_version_id)
+
     frame_rows = db.scalars(
         select(FrameResult)
-        .where(
-            FrameResult.camera_id == camera_id,
-            FrameResult.absolute_timestamp >= start,
-            FrameResult.absolute_timestamp <= end,
-        )
+        .where(*frame_filters)
         .order_by(FrameResult.absolute_timestamp.asc(), FrameResult.id.asc())
     ).all()
-
-    frames: list[ResultOverlayFrameRead] = []
-    for frame_row in frame_rows:
-        track_rows = db.scalars(
-            select(TrackObservation)
-            .where(TrackObservation.frame_result_id == frame_row.id)
-            .order_by(TrackObservation.track_id.asc())
-        ).all()
-        frames.append(
-            ResultOverlayFrameRead(
-                id=frame_row.id,
-                absolute_timestamp=frame_row.absolute_timestamp,
-                alignment_status=frame_row.alignment_status,
-                detections=frame_row.raw_detections,
-                tracks=[
-                    ResultOverlayTrackRead(
-                        track_id=track.track_id,
-                        bbox=[track.bbox_x1, track.bbox_y1, track.bbox_x2, track.bbox_y2],
-                        score=track.score,
-                        class_id=track.class_id,
-                    )
-                    for track in track_rows
-                ],
-            )
-        )
-
+    ...
+    version = (
+        db.get(AnalysisResultVersion, frame_rows[0].analysis_result_version_id)
+        if frame_rows
+        else None
+    )
     return ResultOverlayRead(
         camera_id=camera_id,
+        result_version_id=frame_rows[0].analysis_result_version_id if frame_rows else result_version_id,
+        result_version_slug=version.slug if version is not None else None,
         dataset_slug=frame_rows[0].dataset_slug if frame_rows else None,
         frames=frames,
-        alignment_warning_count=sum(1 for frame in frame_rows if frame.alignment_status == "unaligned"),
+        alignment_warning_count_total=sum(1 for frame in frame_rows if frame.alignment_status == "unaligned"),
     )
 ```
 
@@ -1329,18 +1337,19 @@ uv run pytest tests/system/test_results_service.py -v
 
 Expected:
 
-- PASS with ingest, duplicate handling, alignment warnings, and overlay queries covered
+- PASS with version-aware ingest, duplicate resend counters, transactional rollback, and overlay queries covered
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add apps/api/results/schemas.py apps/api/results/service.py tests/system/test_results_service.py
-git commit -m "feat: implement phase5 result ingest services"
+git commit -m "feat: implement phase5 versioned result ingest services"
 ```
 
 ### Task 3: Add Protected Result APIs and Phase 5 Meta Wiring
 
 **Files:**
+- Modify: `apps/api/auth/dependencies.py`
 - Create: `apps/api/routes/results.py`
 - Modify: `apps/api/main.py`
 - Modify: `apps/api/routes/system.py`
@@ -1407,6 +1416,7 @@ def build_ingest_payload(camera_id: int, stream_session_id: int) -> dict[str, ob
         "stream_session_id": stream_session_id,
         "dataset_slug": "city-demo-16",
         "dataset_started_at": "2026-03-30T08:30:00Z",
+        "result_source_type": "realtime",
         "channel_offset_ms": 0,
         "batch_sequence": 1,
         "frames": [
@@ -1422,37 +1432,73 @@ def build_ingest_payload(camera_id: int, stream_session_id: int) -> dict[str, ob
     }
 
 
-def test_result_ingest_and_query_routes_are_permission_guarded(
+def test_result_ingest_route_requires_edge_token_and_reports_target_errors(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("CITYMOT_EDGE_INGEST_TOKEN", "phase5-edge-token")
     client, access_token = create_system_admin_client(monkeypatch, tmp_path)
     camera_id, stream_session_id = seed_result_targets()
-    headers = bearer_headers(access_token)
 
-    ingest_response = client.post(
+    missing_auth = client.post(
         "/api/v1/results/ingest/batches",
-        headers=headers,
         json=build_ingest_payload(camera_id, stream_session_id),
     )
-    assert ingest_response.status_code == 202
-    assert ingest_response.json()["status"] == "accepted"
+    assert missing_auth.status_code == 401
 
-    statuses_response = client.get(
+    invalid_target = client.post(
+        "/api/v1/results/ingest/batches",
+        headers={"Authorization": "Bearer phase5-edge-token"},
+        json=build_ingest_payload(camera_id, 999),
+    )
+    assert invalid_target.status_code == 409
+    assert "Stream session 999" in invalid_target.json()["detail"]
+
+    accepted = client.post(
+        "/api/v1/results/ingest/batches",
+        headers={"Authorization": "Bearer phase5-edge-token"},
+        json=build_ingest_payload(camera_id, stream_session_id),
+    )
+    assert accepted.status_code == 202
+    assert accepted.json()["status"] == "accepted"
+
+
+def test_result_query_routes_require_realtime_view_permission(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_EDGE_INGEST_TOKEN", "phase5-edge-token")
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id = seed_result_targets()
+
+    ingest = client.post(
+        "/api/v1/results/ingest/batches",
+        headers={"Authorization": "Bearer phase5-edge-token"},
+        json=build_ingest_payload(camera_id, stream_session_id),
+    )
+    assert ingest.status_code == 202
+    version_id = ingest.json()["result_version_id"]
+
+    query_headers = bearer_headers(access_token)
+    statuses = client.get(
         "/api/v1/results/statuses",
-        headers=headers,
-        params={"camera_ids": camera_id},
+        headers=query_headers,
+        params={"camera_ids": camera_id, "result_version_id": version_id},
     )
-    assert statuses_response.status_code == 200
-    assert statuses_response.json()[0]["dataset_slug"] == "city-demo-16"
+    assert statuses.status_code == 200
+    assert statuses.json()[0]["result_version_slug"] == "realtime"
 
-    overlay_response = client.get(
+    overlay = client.get(
         f"/api/v1/results/cameras/{camera_id}/overlay",
-        headers=headers,
-        params={"start": "2026-03-30T08:30:00Z", "end": "2026-03-30T08:31:00Z"},
+        headers=query_headers,
+        params={
+            "start": "2026-03-30T08:30:00Z",
+            "end": "2026-03-30T08:31:00Z",
+            "result_version_id": version_id,
+        },
     )
-    assert overlay_response.status_code == 200
-    assert overlay_response.json()["frames"][0]["tracks"][0]["track_id"] == 7
+    assert overlay.status_code == 200
+    assert overlay.json()["frames"][0]["tracks"][0]["track_id"] == 7
 ```
 
 ```python
@@ -1476,9 +1522,30 @@ uv run pytest tests/system/test_results_api.py tests/system/test_api_health.py -
 
 Expected:
 
-- FAIL because the `/api/v1/results/*` routes are not registered and the system phase label is still Phase 4
+- FAIL because the edge-ingest dependency, `/api/v1/results/*` routes, and Phase 5 meta label do not exist yet
 
 - [ ] **Step 3: Write the minimal implementation**
+
+```python
+# apps/api/auth/dependencies.py
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from apps.api.settings import get_settings
+
+edge_bearer = HTTPBearer(auto_error=False)
+
+
+def require_edge_ingest_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(edge_bearer),
+) -> str:
+    if credentials is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+    expected = get_settings().edge_ingest_token.get_secret_value()
+    if credentials.credentials != expected:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid edge ingest token")
+    return credentials.credentials
+```
 
 ```python
 # apps/api/routes/results.py
@@ -1487,10 +1554,20 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from apps.api.auth.dependencies import get_db, require_permission
+from apps.api.auth.dependencies import get_db, require_edge_ingest_token, require_permission
 from apps.api.devices.runtime import get_ingestion_runtime_manager
-from apps.api.results.schemas import CameraResultStatusRead, ResultIngestBatchCreate, ResultIngestBatchRead, ResultOverlayRead
-from apps.api.results.service import ResultIngestConflictError, ingest_result_batch, list_camera_result_statuses, query_camera_result_overlay
+from apps.api.results.schemas import (
+    CameraResultStatusRead,
+    ResultIngestBatchCreate,
+    ResultIngestBatchRead,
+    ResultOverlayRead,
+)
+from apps.api.results.service import (
+    ResultIngestConflictError,
+    ingest_result_batch,
+    list_camera_result_statuses,
+    query_camera_result_overlay,
+)
 
 router = APIRouter(prefix="/results", tags=["results"])
 
@@ -1499,7 +1576,7 @@ router = APIRouter(prefix="/results", tags=["results"])
 def post_ingest_batch(
     payload: ResultIngestBatchCreate,
     db: Session = Depends(get_db),
-    _: object = Depends(require_permission("devices:manage")),
+    _: str = Depends(require_edge_ingest_token),
 ) -> ResultIngestBatchRead:
     try:
         return ingest_result_batch(db, payload)
@@ -1510,12 +1587,18 @@ def post_ingest_batch(
 @router.get("/statuses", response_model=list[CameraResultStatusRead])
 def get_result_statuses(
     camera_ids: list[int] = Query(description="Camera ids to query"),
+    result_version_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
     _: object = Depends(require_permission("realtime:view")),
 ) -> list[CameraResultStatusRead]:
     runtime_manager = get_ingestion_runtime_manager()
     runtime_snapshots = {camera_id: runtime_manager.get_result_snapshot(camera_id) for camera_id in camera_ids}
-    return list_camera_result_statuses(db, camera_ids, runtime_snapshots)
+    return list_camera_result_statuses(
+        db,
+        camera_ids,
+        runtime_snapshots,
+        result_version_id=result_version_id,
+    )
 
 
 @router.get("/cameras/{camera_id}/overlay", response_model=ResultOverlayRead)
@@ -1523,10 +1606,17 @@ def get_camera_overlay(
     camera_id: int,
     start: datetime,
     end: datetime,
+    result_version_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
     _: object = Depends(require_permission("realtime:view")),
 ) -> ResultOverlayRead:
-    return query_camera_result_overlay(db, camera_id, start=start, end=end)
+    return query_camera_result_overlay(
+        db,
+        camera_id,
+        start=start,
+        end=end,
+        result_version_id=result_version_id,
+    )
 ```
 
 ```python
@@ -1596,18 +1686,19 @@ uv run pytest tests/system/test_results_api.py tests/system/test_api_health.py -
 
 Expected:
 
-- PASS with protected ingest/query routes and Phase 5 meta wiring covered
+- PASS with edge-token ingest auth, `realtime:view` query auth, target errors, and Phase 5 meta wiring covered
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add apps/api/routes/results.py apps/api/main.py apps/api/routes/system.py tests/system/test_results_api.py tests/system/test_api_health.py
-git commit -m "feat: add phase5 result APIs"
+git add apps/api/auth/dependencies.py apps/api/routes/results.py apps/api/main.py apps/api/routes/system.py tests/system/test_results_api.py tests/system/test_api_health.py
+git commit -m "feat: add phase5 protected result APIs"
 ```
 
 ### Task 4: Integrate Structured Result Replay into Simulated-Edge Stream Sessions
 
 **Files:**
+- Create: `apps/api/results/publisher.py`
 - Create: `apps/api/results/runtime.py`
 - Modify: `apps/api/devices/runtime.py`
 - Modify: `apps/api/devices/session_service.py`
@@ -1634,6 +1725,9 @@ from apps.api.db.session import SessionLocal, configure_session_local
 from apps.api.devices import adapters as device_adapters
 from apps.api.devices.runtime import get_ingestion_runtime_manager, reset_ingestion_runtime_manager
 from apps.api.devices.session_service import start_stream_session, stop_stream_session
+from apps.api.main import create_app
+from apps.api.results.publisher import build_result_ingest_publisher
+from apps.api.results.runtime import ReplayDatasetCoordinator, StructuredResultReplayer
 from apps.api.settings import get_settings
 
 
@@ -1662,6 +1756,7 @@ def reset_runtime_manager() -> None:
 def configured_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     database_url = f"sqlite+pysqlite:///{tmp_path / 'phase5_result_runtime.db'}"
     monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    monkeypatch.setenv("CITYMOT_EDGE_INGEST_TOKEN", "phase5-edge-token")
     command.upgrade(Config("alembic.ini"), "head")
     configure_session_local(database_url)
 
@@ -1680,38 +1775,44 @@ def write_manifest(root: Path) -> Path:
                         "video_relpath": "videos/demo-01.mp4",
                         "result_relpath": "results/demo-01.jsonl",
                         "offset_ms": 0,
+                    },
+                    {
+                        "camera_slug": "demo-02",
+                        "video_relpath": "videos/demo-02.mp4",
+                        "result_relpath": "results/demo-02.jsonl",
+                        "offset_ms": 400,
                         "fps": 25.0,
-                    }
+                    },
                 ],
             }
         ),
         encoding="utf-8",
     )
     (root / "results/demo-01.jsonl").write_text(
-        "\n".join(
-            [
-                json.dumps(
-                    {
-                        "frame_index": 1,
-                        "frame_timestamp_ms": 40,
-                        "detections": [{"bbox": [10, 20, 30, 40], "score": 0.9, "class_id": 0}],
-                        "tracks": [{"track_id": 7, "bbox": [10, 20, 30, 40], "score": 0.88, "class_id": 0}],
-                        "track_points": [{"track_id": 7, "anchor_x": 20.0, "anchor_y": 40.0}],
-                        "events": [],
-                    }
-                ),
-                json.dumps(
-                    {
-                        "frame_index": 2,
-                        "frame_timestamp_ms": 80,
-                        "detections": [{"bbox": [12, 20, 32, 40], "score": 0.91, "class_id": 0}],
-                        "tracks": [{"track_id": 7, "bbox": [12, 20, 32, 40], "score": 0.89, "class_id": 0}],
-                        "track_points": [{"track_id": 7, "anchor_x": 22.0, "anchor_y": 40.0}],
-                        "events": [],
-                    }
-                ),
-            ]
-        ),
+        json.dumps(
+            {
+                "frame_index": 1,
+                "frame_timestamp_ms": 40,
+                "detections": [{"bbox": [10, 20, 30, 40], "score": 0.9, "class_id": 0}],
+                "tracks": [{"track_id": 7, "bbox": [10, 20, 30, 40], "score": 0.88, "class_id": 0}],
+                "track_points": [{"track_id": 7, "anchor_x": 20.0, "anchor_y": 40.0}],
+                "events": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (root / "results/demo-02.jsonl").write_text(
+        json.dumps(
+            {
+                "frame_index": 10,
+                "detections": [{"bbox": [12, 22, 32, 42], "score": 0.91, "class_id": 0}],
+                "tracks": [{"track_id": 9, "bbox": [12, 22, 32, 42], "score": 0.89, "class_id": 0}],
+                "track_points": [{"track_id": 9, "anchor_x": 22.0, "anchor_y": 42.0}],
+                "events": [],
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     return manifest_path
@@ -1741,10 +1842,19 @@ def wait_for_result_snapshot(camera_id: int, predicate, *, timeout_seconds: floa
     raise AssertionError(f"Timed out waiting for result snapshot for camera {camera_id}")
 
 
-def test_simulated_edge_session_replays_structured_results(configured_db, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_simulated_edge_sessions_replay_through_authenticated_ingest_api_with_shared_clock(
+    configured_db,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     manifest_path = write_manifest(tmp_path / "result-dataset")
     monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
     monkeypatch.setenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", "0.01")
+
+    def build_local_publisher(**kwargs):
+        return build_result_ingest_publisher(app=create_app(), **kwargs)
+
+    monkeypatch.setattr("apps.api.devices.runtime.build_result_ingest_publisher", build_local_publisher)
 
     class EndlessFrameLoader:
         def __init__(self, source: str) -> None:
@@ -1758,65 +1868,104 @@ def test_simulated_edge_session_replays_structured_results(configured_db, monkey
 
     with SessionLocal() as session:
         edge_node = EdgeNode(slug="result-node", name="Result Node", node_type="simulated_edge")
-        camera = Camera(
-            slug="demo-01",
-            name="Demo Camera 01",
-            edge_node=edge_node,
-            source_type="simulated_edge",
-            source_uri="videos/demo-01.mp4",
-        )
-        session.add_all([edge_node, camera])
+        camera_one = Camera(slug="demo-01", name="Demo Camera 01", edge_node=edge_node, source_type="simulated_edge", source_uri="videos/demo-01.mp4")
+        camera_two = Camera(slug="demo-02", name="Demo Camera 02", edge_node=edge_node, source_type="simulated_edge", source_uri="videos/demo-02.mp4")
+        session.add_all([edge_node, camera_one, camera_two])
         session.commit()
 
-        stream_session = start_stream_session(session, camera.id)
-        frame_rows = wait_for_frame_results(camera.id, expected_count=2)
-        snapshot = wait_for_result_snapshot(
-            camera.id,
-            lambda current: current is not None and current.publisher_active and current.latest_batch_sequence == 1,
-        )
-        stop_stream_session(session, camera.id)
+        start_stream_session(session, camera_one.id)
+        start_stream_session(session, camera_two.id)
+        first_rows = wait_for_frame_results(camera_one.id, expected_count=1)
+        second_rows = wait_for_frame_results(camera_two.id, expected_count=1)
+        first_snapshot = wait_for_result_snapshot(camera_one.id, lambda current: current and current.latest_batch_sequence == 1)
+        second_snapshot = wait_for_result_snapshot(camera_two.id, lambda current: current and current.latest_batch_sequence == 1)
+        stop_stream_session(session, camera_one.id)
+        stop_stream_session(session, camera_two.id)
 
-        assert stream_session.id > 0
-        assert [row.source_frame_index for row in frame_rows] == [1, 2]
-        assert snapshot.dataset_slug == "city-demo-16"
-        assert snapshot.replay_state == "running"
+        assert first_rows[0].absolute_timestamp == datetime(2026, 3, 30, 8, 0, 0, 40000, tzinfo=UTC)
+        assert second_rows[0].absolute_timestamp == datetime(2026, 3, 30, 8, 0, 0, 800000, tzinfo=UTC)
+        assert first_snapshot.dataset_slug == "city-demo-16"
+        assert second_snapshot.dataset_slug == "city-demo-16"
 
 
-def test_missing_manifest_channel_marks_replay_degraded(configured_db, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_malformed_result_file_degrades_only_affected_channel(configured_db, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     manifest_path = write_manifest(tmp_path / "result-dataset")
+    (manifest_path.parent / "results/demo-02.jsonl").write_text("{broken json}\n", encoding="utf-8")
     monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
     monkeypatch.setenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", "0.01")
 
-    class EndlessFrameLoader:
-        def __init__(self, source: str) -> None:
-            self.source = source
+    def build_local_publisher(**kwargs):
+        return build_result_ingest_publisher(app=create_app(), **kwargs)
 
-        def __iter__(self):
-            while True:
-                yield np.zeros((8, 8, 3), dtype=np.uint8)
-
-    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+    monkeypatch.setattr("apps.api.devices.runtime.build_result_ingest_publisher", build_local_publisher)
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", lambda source: iter([np.zeros((8, 8, 3), dtype=np.uint8)] * 100))
 
     with SessionLocal() as session:
         edge_node = EdgeNode(slug="result-node", name="Result Node", node_type="simulated_edge")
-        camera = Camera(
-            slug="demo-99",
-            name="Missing Manifest Camera",
-            edge_node=edge_node,
-            source_type="simulated_edge",
-            source_uri="videos/demo-99.mp4",
-        )
-        session.add_all([edge_node, camera])
+        camera_one = Camera(slug="demo-01", name="Demo Camera 01", edge_node=edge_node, source_type="simulated_edge", source_uri="videos/demo-01.mp4")
+        camera_two = Camera(slug="demo-02", name="Demo Camera 02", edge_node=edge_node, source_type="simulated_edge", source_uri="videos/demo-02.mp4")
+        session.add_all([edge_node, camera_one, camera_two])
         session.commit()
 
-        start_stream_session(session, camera.id)
-        snapshot = wait_for_result_snapshot(
-            camera.id,
-            lambda current: current is not None and current.replay_state == "degraded",
-        )
-        stop_stream_session(session, camera.id)
+        start_stream_session(session, camera_one.id)
+        start_stream_session(session, camera_two.id)
+        good_rows = wait_for_frame_results(camera_one.id, expected_count=1)
+        bad_snapshot = wait_for_result_snapshot(camera_two.id, lambda current: current and current.replay_state == "degraded")
+        stop_stream_session(session, camera_one.id)
+        stop_stream_session(session, camera_two.id)
 
-        assert "demo-99" in str(snapshot.last_publish_error)
+        assert len(good_rows) == 1
+        assert "malformed" in str(bad_snapshot.last_publish_error).lower() or "json" in str(bad_snapshot.last_publish_error).lower()
+
+
+def test_replayer_duplicate_resend_is_idempotent_after_restart(configured_db, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    manifest_path = write_manifest(tmp_path / "result-dataset")
+    publisher = build_result_ingest_publisher(app=create_app(), api_base_url="http://testserver/api/v1", edge_ingest_token="phase5-edge-token")
+    coordinator = ReplayDatasetCoordinator()
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="result-node", name="Result Node", node_type="simulated_edge")
+        camera = Camera(slug="demo-01", name="Demo Camera 01", edge_node=edge_node, source_type="simulated_edge", source_uri="videos/demo-01.mp4")
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"source_type": "simulated_edge", "resolved_uri": "videos/demo-01.mp4", "health_state": "healthy", "last_error": None},
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+        camera_id = camera.id
+        stream_session_id = stream_session.id
+
+    replayer = StructuredResultReplayer(
+        manifest_path=manifest_path,
+        camera_id=camera_id,
+        camera_slug="demo-01",
+        stream_session_id=stream_session_id,
+        batch_size=12,
+        publisher=publisher,
+        replay_tick_seconds=0.01,
+        coordinator=coordinator,
+    )
+    duplicate = StructuredResultReplayer(
+        manifest_path=manifest_path,
+        camera_id=camera_id,
+        camera_slug="demo-01",
+        stream_session_id=stream_session_id,
+        batch_size=12,
+        publisher=publisher,
+        replay_tick_seconds=0.01,
+        coordinator=coordinator,
+    )
+
+    replayer.publish_due(datetime.now(UTC))
+    duplicate_snapshot = duplicate.publish_due(datetime.now(UTC))
+
+    with SessionLocal() as session:
+        assert len(session.scalars(select(FrameResult)).all()) == 1
+    assert duplicate_snapshot.latest_duplicate_delivery_count == 1
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -1829,9 +1978,57 @@ uv run pytest tests/system/test_result_replay_runtime.py -v
 
 Expected:
 
-- FAIL because the replay coordinator, result runtime snapshot, and result publishing path do not exist yet
+- FAIL because the authenticated publisher, shared dataset pacing clock, and version-aware replay runtime do not exist yet
 
 - [ ] **Step 3: Write the minimal implementation**
+
+```python
+# apps/api/results/publisher.py
+import httpx
+from fastapi import FastAPI
+
+from apps.api.results.schemas import ResultIngestBatchCreate, ResultIngestBatchRead
+
+
+class ResultPublishError(RuntimeError):
+    """Raised when the authenticated ingest API rejects a replay batch."""
+
+
+class ResultIngestPublisher:
+    def __init__(
+        self,
+        *,
+        api_base_url: str,
+        edge_ingest_token: str,
+        app: FastAPI | None = None,
+    ) -> None:
+        transport = httpx.ASGITransport(app=app) if app is not None else None
+        self._client = httpx.Client(base_url=api_base_url, transport=transport, timeout=5.0)
+        self._headers = {"Authorization": f"Bearer {edge_ingest_token}"}
+
+    def publish_batch(self, payload: ResultIngestBatchCreate) -> ResultIngestBatchRead:
+        response = self._client.post(
+            "/results/ingest/batches",
+            headers=self._headers,
+            json=payload.model_dump(mode="json"),
+        )
+        if response.status_code != 202:
+            raise ResultPublishError(f"ingest rejected batch: {response.status_code} {response.text}")
+        return ResultIngestBatchRead.model_validate(response.json())
+
+
+def build_result_ingest_publisher(
+    *,
+    api_base_url: str,
+    edge_ingest_token: str,
+    app: FastAPI | None = None,
+) -> ResultIngestPublisher:
+    return ResultIngestPublisher(
+        api_base_url=api_base_url,
+        edge_ingest_token=edge_ingest_token,
+        app=app,
+    )
+```
 
 ```python
 # apps/api/results/runtime.py
@@ -1841,13 +2038,18 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
 
-from sqlalchemy.orm import sessionmaker
-
-from apps.api.db.session import build_engine
-from apps.api.results import RESULT_REPLAY_STATES
-from apps.api.results.package import ReplayDatasetManifestError, load_replay_dataset_manifest
-from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
-from apps.api.results.service import ResultIngestConflictError, ingest_result_batch
+from apps.api.results.package import (
+    ReplayDatasetManifestError,
+    load_replay_dataset_manifest,
+    resolve_result_frame_timestamp_ms,
+)
+from apps.api.results.publisher import ResultIngestPublisher, ResultPublishError
+from apps.api.results.schemas import (
+    ResultFrameIngest,
+    ResultIngestBatchCreate,
+    ResultTrackIngest,
+    ResultTrackPointIngest,
+)
 
 
 @dataclass(frozen=True)
@@ -1857,8 +2059,9 @@ class ResultRuntimeSnapshot:
     replay_state: str
     publisher_active: bool
     latest_batch_sequence: int | None
-    last_published_at: datetime | None
     latest_frame_timestamp: datetime | None
+    last_successful_ingest_at: datetime | None
+    latest_duplicate_delivery_count: int
     alignment_warning_count: int
     last_publish_error: str | None
 
@@ -1866,39 +2069,27 @@ class ResultRuntimeSnapshot:
 class ReplayDatasetCoordinator:
     def __init__(self) -> None:
         self._lock = Lock()
-        self._anchors: dict[str, datetime] = {}
+        self._wall_clock_starts: dict[str, datetime] = {}
         self._refcounts: dict[str, int] = {}
 
-    def acquire_anchor(self, dataset_slug: str) -> datetime:
+    def acquire_wall_clock_start(self, dataset_slug: str) -> datetime:
         with self._lock:
-            anchor = self._anchors.get(dataset_slug)
-            if anchor is None:
-                anchor = datetime.now(UTC)
-                self._anchors[dataset_slug] = anchor
+            start = self._wall_clock_starts.get(dataset_slug)
+            if start is None:
+                start = datetime.now(UTC)
+                self._wall_clock_starts[dataset_slug] = start
                 self._refcounts[dataset_slug] = 0
             self._refcounts[dataset_slug] += 1
-            return anchor
+            return start
 
-    def release_anchor(self, dataset_slug: str) -> None:
+    def release(self, dataset_slug: str) -> None:
         with self._lock:
             if dataset_slug not in self._refcounts:
                 return
             self._refcounts[dataset_slug] -= 1
             if self._refcounts[dataset_slug] <= 0:
                 self._refcounts.pop(dataset_slug, None)
-                self._anchors.pop(dataset_slug, None)
-
-
-_coordinator_lock = Lock()
-_coordinator: ReplayDatasetCoordinator | None = None
-
-
-def get_replay_dataset_coordinator() -> ReplayDatasetCoordinator:
-    global _coordinator
-    with _coordinator_lock:
-        if _coordinator is None:
-            _coordinator = ReplayDatasetCoordinator()
-        return _coordinator
+                self._wall_clock_starts.pop(dataset_slug, None)
 
 
 class StructuredResultReplayer:
@@ -1909,15 +2100,17 @@ class StructuredResultReplayer:
         camera_id: int,
         camera_slug: str,
         stream_session_id: int,
-        database_url: str,
         batch_size: int,
+        replay_tick_seconds: float,
+        publisher: ResultIngestPublisher,
         coordinator: ReplayDatasetCoordinator,
     ) -> None:
         self._camera_id = camera_id
         self._camera_slug = camera_slug
         self._stream_session_id = stream_session_id
         self._batch_size = batch_size
-        self._coordinator = coordinator
+        self._replay_tick_seconds = replay_tick_seconds
+        self._publisher = publisher
         self._manifest = load_replay_dataset_manifest(manifest_path)
         channel = self._manifest.channels_by_camera_slug.get(camera_slug)
         if channel is None:
@@ -1925,63 +2118,48 @@ class StructuredResultReplayer:
                 f"Replay dataset '{self._manifest.dataset_slug}' has no channel for camera '{camera_slug}'"
             )
         self._channel = channel
-        self._dataset_started_at = coordinator.acquire_anchor(self._manifest.dataset_slug)
-        self._engine = build_engine(database_url)
-        self._session_factory = sessionmaker(bind=self._engine, autoflush=False, autocommit=False, future=True)
+        self._wall_clock_start = coordinator.acquire_wall_clock_start(self._manifest.dataset_slug)
+        self._coordinator = coordinator
         self._batch_sequence = 1
         self._cursor = 0
-        self._records = [
-            json.loads(line)
-            for line in channel.result_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        self._records = []
+        for line_number, line in enumerate(channel.result_path.read_text(encoding="utf-8").splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                self._records.append(json.loads(line))
+            except json.JSONDecodeError as error:
+                raise ReplayDatasetManifestError(
+                    f"Malformed JSONL in {channel.result_path} line {line_number}: {error}"
+                ) from error
         self._snapshot = ResultRuntimeSnapshot(
             camera_id=camera_id,
             dataset_slug=self._manifest.dataset_slug,
             replay_state="idle",
             publisher_active=False,
             latest_batch_sequence=None,
-            last_published_at=None,
             latest_frame_timestamp=None,
+            last_successful_ingest_at=None,
+            latest_duplicate_delivery_count=0,
             alignment_warning_count=0,
             last_publish_error=None,
         )
-
-    def snapshot(self) -> ResultRuntimeSnapshot:
-        return self._snapshot
 
     def publish_due(self, now: datetime) -> ResultRuntimeSnapshot:
         due_frames: list[ResultFrameIngest] = []
         while self._cursor < len(self._records):
             record = self._records[self._cursor]
-            source_timestamp_ms = int(record["frame_timestamp_ms"])
-            target_time = self._dataset_started_at + timedelta(
-                milliseconds=self._channel.offset_ms + source_timestamp_ms
-            )
-            if target_time > now:
+            source_timestamp_ms = resolve_result_frame_timestamp_ms(record, self._channel)
+            due_at = self._wall_clock_start + timedelta(milliseconds=self._channel.offset_ms + source_timestamp_ms)
+            if due_at > now:
                 break
             due_frames.append(
                 ResultFrameIngest(
                     frame_index=int(record["frame_index"]),
                     frame_timestamp_ms=source_timestamp_ms,
                     detections=list(record.get("detections", [])),
-                    tracks=[
-                        ResultTrackIngest(
-                            track_id=int(track["track_id"]),
-                            bbox=list(track["bbox"]),
-                            score=float(track["score"]),
-                            class_id=int(track["class_id"]),
-                        )
-                        for track in record.get("tracks", [])
-                    ],
-                    track_points=[
-                        ResultTrackPointIngest(
-                            track_id=int(point["track_id"]),
-                            anchor_x=float(point["anchor_x"]),
-                            anchor_y=float(point["anchor_y"]),
-                        )
-                        for point in record.get("track_points", [])
-                    ],
+                    tracks=[ResultTrackIngest(**track) for track in record.get("tracks", [])],
+                    track_points=[ResultTrackPointIngest(**point) for point in record.get("track_points", [])],
                     events=list(record.get("events", [])),
                 )
             )
@@ -1990,47 +2168,36 @@ class StructuredResultReplayer:
                 break
 
         if not due_frames:
-            if self._cursor >= len(self._records):
-                self._snapshot = ResultRuntimeSnapshot(
-                    camera_id=self._camera_id,
-                    dataset_slug=self._manifest.dataset_slug,
-                    replay_state="completed",
-                    publisher_active=False,
-                    latest_batch_sequence=self._snapshot.latest_batch_sequence,
-                    last_published_at=self._snapshot.last_published_at,
-                    latest_frame_timestamp=self._snapshot.latest_frame_timestamp,
-                    alignment_warning_count=self._snapshot.alignment_warning_count,
-                    last_publish_error=self._snapshot.last_publish_error,
-                )
             return self._snapshot
 
         payload = ResultIngestBatchCreate(
             camera_id=self._camera_id,
             stream_session_id=self._stream_session_id,
             dataset_slug=self._manifest.dataset_slug,
-            dataset_started_at=self._dataset_started_at,
+            dataset_started_at=self._manifest.dataset_start_at,
+            result_source_type="realtime",
             channel_offset_ms=self._channel.offset_ms,
             batch_sequence=self._batch_sequence,
             frames=due_frames,
         )
         try:
-            with self._session_factory() as session:
-                ack = ingest_result_batch(session, payload)
-        except (ReplayDatasetManifestError, ResultIngestConflictError) as error:
+            ack = self._publisher.publish_batch(payload)
+        except (ReplayDatasetManifestError, ResultPublishError) as error:
             self._snapshot = ResultRuntimeSnapshot(
                 camera_id=self._camera_id,
                 dataset_slug=self._manifest.dataset_slug,
                 replay_state="degraded",
                 publisher_active=False,
                 latest_batch_sequence=self._snapshot.latest_batch_sequence,
-                last_published_at=self._snapshot.last_published_at,
                 latest_frame_timestamp=self._snapshot.latest_frame_timestamp,
+                last_successful_ingest_at=self._snapshot.last_successful_ingest_at,
+                latest_duplicate_delivery_count=self._snapshot.latest_duplicate_delivery_count,
                 alignment_warning_count=self._snapshot.alignment_warning_count,
                 last_publish_error=str(error),
             )
             return self._snapshot
 
-        latest_frame_timestamp = self._dataset_started_at + timedelta(
+        latest_absolute_timestamp = self._manifest.dataset_start_at + timedelta(
             milliseconds=self._channel.offset_ms + due_frames[-1].frame_timestamp_ms
         )
         self._snapshot = ResultRuntimeSnapshot(
@@ -2039,187 +2206,76 @@ class StructuredResultReplayer:
             replay_state="running" if self._cursor < len(self._records) else "completed",
             publisher_active=self._cursor < len(self._records),
             latest_batch_sequence=self._batch_sequence,
-            last_published_at=now,
-            latest_frame_timestamp=latest_frame_timestamp,
+            latest_frame_timestamp=latest_absolute_timestamp,
+            last_successful_ingest_at=ack.last_received_at,
+            latest_duplicate_delivery_count=ack.duplicate_delivery_count,
             alignment_warning_count=ack.alignment_warning_count,
             last_publish_error=None,
         )
         self._batch_sequence += 1
         return self._snapshot
-
-    def close(self) -> None:
-        self._coordinator.release_anchor(self._manifest.dataset_slug)
-        self._engine.dispose()
 ```
 
 ```python
 # apps/api/devices/runtime.py
+from apps.api.results.publisher import build_result_ingest_publisher
 from apps.api.results.runtime import ResultRuntimeSnapshot, StructuredResultReplayer, get_replay_dataset_coordinator
 
 
 @dataclass(frozen=True)
 class RuntimeSessionDescriptor:
-    camera_id: int
-    camera_slug: str
-    stream_session_id: int
-    normalized_source: NormalizedSource
-    adapter: SourceAdapter
-    reconnect_backoff_seconds: int
-    health_poll_interval_seconds: float
-    recordings_root: str
-    recording_segment_duration_seconds: int
-    recording_retention_days: int
+    ...
     result_manifest_path: str
     result_replay_batch_size: int
+    result_replay_tick_seconds: float
+    edge_ingest_api_base_url: str
+    edge_ingest_token: str
     database_url: str
 
 
 class _SessionWorker:
     def __init__(self, descriptor: RuntimeSessionDescriptor) -> None:
-        self.descriptor = descriptor
-        self._stop_event = Event()
-        self._initial_state_ready = Event()
-        self._thread = Thread(
-            target=self._run,
-            name=f"citymot-ingest-{descriptor.camera_id}",
-            daemon=True,
-        )
-        self._reconnect_attempts = 0
-        self._last_error: str | None = None
-        self._engine = build_engine(descriptor.database_url)
-        self._session_factory = sessionmaker(
-            bind=self._engine,
-            autoflush=False,
-            autocommit=False,
-            future=True,
-        )
-        self._recording_snapshot = RecordingRuntimeSnapshot(
-            camera_id=descriptor.camera_id,
-            writer_active=False,
-            active_segment_id=None,
-            last_recorder_error=None,
-            latest_finalized_at=None,
-        )
-        self._recorder = SegmentRecorder(
-            RecorderDescriptor(
-                camera_id=descriptor.camera_id,
-                camera_slug=descriptor.camera_slug,
-                stream_session_id=descriptor.stream_session_id,
-                source_type=descriptor.normalized_source.source_type,
-                recordings_root=Path(descriptor.recordings_root),
-                segment_duration_seconds=descriptor.recording_segment_duration_seconds,
-                retention_days=descriptor.recording_retention_days,
-                database_url=descriptor.database_url,
-            )
-        )
-        self._result_snapshot = ResultRuntimeSnapshot(
-            camera_id=descriptor.camera_id,
-            dataset_slug=None,
-            replay_state="idle",
-            publisher_active=False,
-            latest_batch_sequence=None,
-            last_published_at=None,
-            latest_frame_timestamp=None,
-            alignment_warning_count=0,
-            last_publish_error=None,
-        )
+        ...
         self._result_replayer = None
         if descriptor.normalized_source.source_type == "simulated_edge":
+            publisher = build_result_ingest_publisher(
+                api_base_url=descriptor.edge_ingest_api_base_url,
+                edge_ingest_token=descriptor.edge_ingest_token,
+            )
             self._result_replayer = StructuredResultReplayer(
                 manifest_path=Path(descriptor.result_manifest_path),
                 camera_id=descriptor.camera_id,
                 camera_slug=descriptor.camera_slug,
                 stream_session_id=descriptor.stream_session_id,
-                database_url=descriptor.database_url,
                 batch_size=descriptor.result_replay_batch_size,
+                replay_tick_seconds=descriptor.result_replay_tick_seconds,
+                publisher=publisher,
                 coordinator=get_replay_dataset_coordinator(),
             )
-
-    def result_snapshot(self) -> ResultRuntimeSnapshot:
-        return self._result_snapshot
-
-    def _run(self) -> None:
-        active_stream = None
-
-        try:
-            while not self._stop_event.is_set():
-                if active_stream is None:
-                    probe = self.descriptor.adapter.probe(self.descriptor.normalized_source)
-                    if probe.stream is None:
-                        self._reconnect_attempts += 1
-                        self._persist_probe(probe, status="degraded")
-                        if self._stop_event.wait(timeout=self._retry_delay_seconds()):
-                            break
-                        continue
-                    active_stream = iter(probe.stream)
-                    self._persist_probe(probe, status="running")
-                    continue
-
-                frame = next(active_stream)
-                self._recorder.append_frame(frame, captured_at=datetime.now(UTC))
-                self._set_recording_snapshot(last_recorder_error=None)
-                if self._result_replayer is not None:
-                    self._result_snapshot = self._result_replayer.publish_due(datetime.now(UTC))
-                self._persist_runtime_state(
-                    status="running",
-                    health_state="healthy",
-                    last_error=self._result_snapshot.last_publish_error,
-                    last_heartbeat_at=datetime.now(UTC),
-                )
-                self._mark_initial_state_ready()
-                if self._stop_event.wait(timeout=self.descriptor.health_poll_interval_seconds):
-                    break
-        finally:
-            if self._result_replayer is not None:
-                self._result_replayer.close()
-            recorder_error = self._finalize_recorder(
-                status="partial" if self._recorder.has_frames() else "failed",
-                integrity_flag="truncated" if self._recorder.has_frames() else "missing_file",
-                last_error=self._last_error,
-            )
-            self._set_recording_snapshot(last_recorder_error=recorder_error)
-            now = datetime.now(UTC)
-            self._persist_runtime_state(
-                status="stopped",
-                health_state="stopped",
-                last_error=recorder_error,
-                last_heartbeat_at=now,
-                stopped_at=now,
-            )
-            self._mark_initial_state_ready()
-            self._engine.dispose()
-
-
-class IngestionRuntimeManager:
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self._workers: dict[int, _SessionWorker] = {}
-
-    def get_result_snapshot(self, camera_id: int) -> ResultRuntimeSnapshot | None:
-        with self._lock:
-            worker = self._workers.get(camera_id)
-            return None if worker is None else worker.result_snapshot()
 ```
 
 ```python
 # apps/api/devices/session_service.py
-    runtime_manager.start_session(
-        RuntimeSessionDescriptor(
-            camera_id=camera.id,
-            camera_slug=camera.slug,
-            stream_session_id=stream_session.id,
-            normalized_source=normalized_source,
-            adapter=source_adapter,
-            reconnect_backoff_seconds=stream_session.reconnect_backoff_seconds,
-            health_poll_interval_seconds=get_settings().stream_health_poll_interval_seconds,
-            recordings_root=str(get_settings().recordings_root),
-            recording_segment_duration_seconds=get_settings().recording_segment_duration_seconds,
-            recording_retention_days=get_settings().recording_retention_days,
-            result_manifest_path=str(get_settings().result_manifest_path),
-            result_replay_batch_size=get_settings().result_replay_batch_size,
-            database_url=_database_url_for_session(db),
-        )
+runtime_manager.start_session(
+    RuntimeSessionDescriptor(
+        camera_id=camera.id,
+        camera_slug=camera.slug,
+        stream_session_id=stream_session.id,
+        normalized_source=normalized_source,
+        adapter=source_adapter,
+        reconnect_backoff_seconds=stream_session.reconnect_backoff_seconds,
+        health_poll_interval_seconds=get_settings().stream_health_poll_interval_seconds,
+        recordings_root=str(get_settings().recordings_root),
+        recording_segment_duration_seconds=get_settings().recording_segment_duration_seconds,
+        recording_retention_days=get_settings().recording_retention_days,
+        result_manifest_path=str(get_settings().result_manifest_path),
+        result_replay_batch_size=get_settings().result_replay_batch_size,
+        result_replay_tick_seconds=get_settings().result_replay_tick_seconds,
+        edge_ingest_api_base_url=get_settings().edge_ingest_api_base_url,
+        edge_ingest_token=get_settings().edge_ingest_token.get_secret_value(),
+        database_url=_database_url_for_session(db),
     )
+)
 ```
 
 - [ ] **Step 4: Run the tests to verify they pass**
@@ -2232,13 +2288,13 @@ uv run pytest tests/system/test_result_replay_runtime.py tests/system/test_strea
 
 Expected:
 
-- PASS with simulated-edge replay, degraded-manifest handling, and stream-session integration covered
+- PASS with authenticated API publishing, shared-clock replay pacing, malformed-package handling, isolated failure behavior, and restart-safe duplicate resend covered
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add apps/api/results/runtime.py apps/api/devices/runtime.py apps/api/devices/session_service.py tests/system/test_result_replay_runtime.py
-git commit -m "feat: wire phase5 result replay runtime"
+git add apps/api/results/publisher.py apps/api/results/runtime.py apps/api/devices/runtime.py apps/api/devices/session_service.py tests/system/test_result_replay_runtime.py
+git commit -m "feat: wire phase5 replay publisher runtime"
 ```
 
 ### Task 5: Add the Phase 5 Realtime Verification Surface
@@ -2297,7 +2353,7 @@ afterEach(() => {
   resetApiRuntimeConfigForTests();
 });
 
-test("realtime page shows dataset status cards and recent overlay frames", async () => {
+test("realtime page shows last ingest time and duplicate warning counters", async () => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
@@ -2326,14 +2382,17 @@ test("realtime page shows dataset status cards and recent overlay frames", async
         return jsonResponse([
           {
             camera_id: 1,
+            result_version_id: 1,
+            result_version_slug: "realtime",
             dataset_slug: "city-demo-16",
             replay_state: "running",
             publisher_active: true,
             latest_stream_session_id: 7,
             latest_batch_sequence: 1,
-            last_ingested_at: "2026-03-30T08:30:02Z",
+            last_successful_ingest_at: "2026-03-30T08:30:02Z",
             latest_frame_timestamp: "2026-03-30T08:30:00.080000Z",
-            alignment_warning_count: 0,
+            duplicate_delivery_count_total: 3,
+            alignment_warning_count_total: 1,
             latest_error: null,
           },
         ]);
@@ -2341,8 +2400,10 @@ test("realtime page shows dataset status cards and recent overlay frames", async
       if (url.includes("/results/cameras/1/overlay")) {
         return jsonResponse({
           camera_id: 1,
+          result_version_id: 1,
+          result_version_slug: "realtime",
           dataset_slug: "city-demo-16",
-          alignment_warning_count: 0,
+          alignment_warning_count_total: 1,
           frames: [
             {
               id: 11,
@@ -2369,9 +2430,10 @@ test("realtime page shows dataset status cards and recent overlay frames", async
   );
 
   expect(await screen.findByText("Structured result ingest verification")).toBeInTheDocument();
-  expect(screen.getByText("city-demo-16")).toBeInTheDocument();
-  expect(screen.getByText("running")).toBeInTheDocument();
-  expect(screen.getByText("Demo Camera 01")).toBeInTheDocument();
+  expect(screen.getByText("Last successful ingest")).toBeInTheDocument();
+  expect(screen.getByText("Duplicate deliveries")).toBeInTheDocument();
+  expect(screen.getByText("3")).toBeInTheDocument();
+  expect(screen.getByText("Alignment warnings")).toBeInTheDocument();
   expect(screen.getByText("Track 7")).toBeInTheDocument();
 });
 ```
@@ -2400,7 +2462,14 @@ test("shows only monitoring operator sections in the shell navigation", async ()
       return jsonResponse([]);
     }
     if (url.includes("/results/cameras/")) {
-      return jsonResponse({ camera_id: 0, dataset_slug: null, alignment_warning_count: 0, frames: [] });
+      return jsonResponse({
+        camera_id: 0,
+        result_version_id: null,
+        result_version_slug: null,
+        dataset_slug: null,
+        alignment_warning_count_total: 0,
+        frames: [],
+      });
     }
 
     return jsonResponse(session);
@@ -2429,7 +2498,7 @@ npm --prefix apps/web test -- --run src/pages/RealtimePage.test.tsx src/App.test
 
 Expected:
 
-- FAIL because the realtime verification page, API helpers, and route wiring do not exist yet
+- FAIL because the realtime verification page, result query helpers, and counter rendering do not exist yet
 
 - [ ] **Step 3: Write the minimal implementation**
 
@@ -2440,14 +2509,17 @@ export type ResultAlignmentStatus = "aligned" | "unaligned";
 
 export type CameraResultStatus = {
   camera_id: number;
+  result_version_id: number | null;
+  result_version_slug: string | null;
   dataset_slug: string | null;
   replay_state: ResultReplayState;
   publisher_active: boolean;
   latest_stream_session_id: number | null;
   latest_batch_sequence: number | null;
-  last_ingested_at: string | null;
+  last_successful_ingest_at: string | null;
   latest_frame_timestamp: string | null;
-  alignment_warning_count: number;
+  duplicate_delivery_count_total: number;
+  alignment_warning_count_total: number;
   latest_error: string | null;
 };
 
@@ -2468,8 +2540,10 @@ export type ResultOverlayFrame = {
 
 export type ResultOverlayQuery = {
   camera_id: number;
+  result_version_id: number | null;
+  result_version_slug: string | null;
   dataset_slug: string | null;
-  alignment_warning_count: number;
+  alignment_warning_count_total: number;
   frames: ResultOverlayFrame[];
 };
 ```
@@ -2495,8 +2569,12 @@ export function queryResultOverlay(
   start: string,
   end: string,
   accessToken: string,
+  resultVersionId?: number,
 ) {
   const params = new URLSearchParams({ start, end });
+  if (resultVersionId !== undefined) {
+    params.set("result_version_id", String(resultVersionId));
+  }
   return apiRequest<ResultOverlayQuery>(
     `/results/cameras/${cameraId}/overlay?${params.toString()}`,
     { accessToken },
@@ -2523,38 +2601,31 @@ function buildRecentWindow() {
   return { start: start.toISOString(), end: end.toISOString() };
 }
 
-function formatErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Request failed.";
-}
-
 export function RealtimePage({ accessToken }: RealtimePageProps) {
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [statuses, setStatuses] = useState<CameraResultStatus[]>([]);
   const [selectedCameraId, setSelectedCameraId] = useState<number | null>(null);
   const [overlay, setOverlay] = useState<ResultOverlayQuery | null>(null);
-  const [pageError, setPageError] = useState<string | null>(null);
+  const statusByCameraId = useMemo(
+    () => new Map(statuses.map((status) => [status.camera_id, status])),
+    [statuses],
+  );
 
   useEffect(() => {
     let cancelled = false;
 
     async function load() {
-      try {
-        const nextCameras = await listCameras({ accessToken });
-        const nextStatuses =
-          nextCameras.length === 0
-            ? []
-            : await listResultStatuses(nextCameras.map((camera) => camera.id), accessToken);
-        if (cancelled) {
-          return;
-        }
-        setCameras(nextCameras);
-        setStatuses(nextStatuses);
-        setSelectedCameraId((current) => current ?? nextCameras[0]?.id ?? null);
-      } catch (error) {
-        if (!cancelled) {
-          setPageError(formatErrorMessage(error));
-        }
+      const nextCameras = await listCameras({ accessToken });
+      const nextStatuses =
+        nextCameras.length === 0
+          ? []
+          : await listResultStatuses(nextCameras.map((camera) => camera.id), accessToken);
+      if (cancelled) {
+        return;
       }
+      setCameras(nextCameras);
+      setStatuses(nextStatuses);
+      setSelectedCameraId((current) => current ?? nextCameras[0]?.id ?? null);
     }
 
     void load();
@@ -2568,25 +2639,20 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       setOverlay(null);
       return;
     }
-
     let cancelled = false;
+    const selectedStatus = statusByCameraId.get(selectedCameraId);
     const window = buildRecentWindow();
 
     async function loadOverlay() {
-      try {
-        const nextOverlay = await queryResultOverlay(
-          selectedCameraId,
-          window.start,
-          window.end,
-          accessToken,
-        );
-        if (!cancelled) {
-          setOverlay(nextOverlay);
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setPageError(formatErrorMessage(error));
-        }
+      const nextOverlay = await queryResultOverlay(
+        selectedCameraId,
+        window.start,
+        window.end,
+        accessToken,
+        selectedStatus?.result_version_id ?? undefined,
+      );
+      if (!cancelled) {
+        setOverlay(nextOverlay);
       }
     }
 
@@ -2594,12 +2660,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     return () => {
       cancelled = true;
     };
-  }, [selectedCameraId, accessToken]);
-
-  const statusByCameraId = useMemo(
-    () => new Map(statuses.map((status) => [status.camera_id, status])),
-    [statuses],
-  );
+  }, [selectedCameraId, accessToken, statusByCameraId]);
 
   return (
     <section className="page">
@@ -2611,11 +2672,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       </div>
 
       <p className="page__description">
-        This page verifies replay dataset state, ingest health, and recent overlay output
-        before Phase 6 expands the realtime workspace into the full monitoring dashboard.
+        This page validates replay state, last successful ingest time, duplicate deliveries,
+        alignment warnings, and recent overlays before Phase 6 expands the realtime workspace.
       </p>
-
-      {pageError ? <p className="page__description">{pageError}</p> : null}
 
       <div className="devices-grid">
         <section className="devices-card">
@@ -2630,7 +2689,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   </button>
                   <div>{status?.dataset_slug ?? "No dataset"}</div>
                   <div>{status?.replay_state ?? "idle"}</div>
-                  <div>Warnings: {status?.alignment_warning_count ?? 0}</div>
+                  <div>Last successful ingest: {status?.last_successful_ingest_at ?? "n/a"}</div>
+                  <div>Duplicate deliveries: {status?.duplicate_delivery_count_total ?? 0}</div>
+                  <div>Alignment warnings: {status?.alignment_warning_count_total ?? 0}</div>
                 </li>
               );
             })}
@@ -2640,7 +2701,8 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         <section className="devices-card">
           <h3>Recent overlay window</h3>
           <div>Dataset: {overlay?.dataset_slug ?? "No active dataset"}</div>
-          <div>Frames: {overlay?.frames.length ?? 0}</div>
+          <div>Version: {overlay?.result_version_slug ?? "n/a"}</div>
+          <div>Warnings in range: {overlay?.alignment_warning_count_total ?? 0}</div>
           <ul>
             {(overlay?.frames ?? []).map((frame) => (
               <li key={frame.id}>
@@ -2706,7 +2768,7 @@ npm --prefix apps/web test -- --run src/pages/RealtimePage.test.tsx src/App.test
 
 Expected:
 
-- PASS with the Phase 5 realtime verification surface and shell route integration covered
+- PASS with the Phase 5 verification surface, last-ingest rendering, duplicate counters, and overlay route integration covered
 
 - [ ] **Step 5: Commit**
 
@@ -2727,6 +2789,9 @@ git commit -m "feat: add phase5 realtime verification page"
 
 ```python
 # tests/system/test_runtime_files.py
+from pathlib import Path
+
+
 def test_env_template_declares_exact_system_defaults() -> None:
     lines = set(Path(".env.system.example").read_text(encoding="utf-8").splitlines())
 
@@ -2735,6 +2800,8 @@ def test_env_template_declares_exact_system_defaults() -> None:
         "CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json",
         "CITYMOT_RESULT_REPLAY_BATCH_SIZE=12",
         "CITYMOT_RESULT_REPLAY_TICK_SECONDS=0.25",
+        "CITYMOT_EDGE_INGEST_API_BASE_URL=http://127.0.0.1:8000/api/v1",
+        "CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token",
     } <= lines
 
 
@@ -2749,8 +2816,9 @@ def test_readme_documents_phase_five_result_replay_workflow() -> None:
 
     assert "## Phase 5 Structured Result Replay Workflow" in readme
     assert "CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json" in readme
-    assert "Open `/realtime` to verify replay dataset status and recent overlay output." in readme
-    assert "curl \"http://localhost:8000/api/v1/results/statuses?camera_ids=1\"" in readme
+    assert "CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token" in readme
+    assert "Open `/realtime` to verify replay dataset status, last successful ingest time, duplicate deliveries, and recent overlay output." in readme
+    assert "curl -H \"Authorization: Bearer <access-token>\" \"http://localhost:8000/api/v1/results/statuses?camera_ids=1\"" in readme
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -2773,6 +2841,8 @@ CITYMOT_RESULTS_ROOT=runtime/demo/results
 CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json
 CITYMOT_RESULT_REPLAY_BATCH_SIZE=12
 CITYMOT_RESULT_REPLAY_TICK_SECONDS=0.25
+CITYMOT_EDGE_INGEST_API_BASE_URL=http://127.0.0.1:8000/api/v1
+CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token
 ```
 
 ```bash
@@ -2788,9 +2858,10 @@ mkdir -p runtime/demo/results
 1. Put the active replay manifest and per-camera JSONL outputs under `runtime/demo/results`.
 2. Keep the manifest camera slugs aligned with the platform cameras, for example `demo-01` through `demo-16`.
 3. Set `CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json` in `.env`.
-4. Start the API and web shells, then start the simulated-edge camera sessions from `/devices`.
-5. Open `/realtime` to verify replay dataset status and recent overlay output.
-6. Query the protected result status API directly when needed with `curl "http://localhost:8000/api/v1/results/statuses?camera_ids=1"`.
+4. Keep `CITYMOT_EDGE_INGEST_API_BASE_URL=http://127.0.0.1:8000/api/v1` and `CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token` aligned between the API runtime and the simulated replay publisher.
+5. Start the API and web shells, then start the simulated-edge camera sessions from `/devices`.
+6. Open `/realtime` to verify replay dataset status, last successful ingest time, duplicate deliveries, warning counters, and recent overlay output.
+7. Query the protected result status API directly when needed with `curl -H "Authorization: Bearer <access-token>" "http://localhost:8000/api/v1/results/statuses?camera_ids=1"`.
 ```
 
 - [ ] **Step 4: Run the regression sweep**
@@ -2847,7 +2918,7 @@ Then:
 - log in with a system-admin or monitoring-operator account
 - start one or more simulated-edge sessions from `/devices`
 - open `/realtime`
-- confirm that dataset slug, replay state, and recent frames appear
+- confirm that dataset slug, replay state, last successful ingest time, duplicate deliveries, warning counters, and recent frames appear
 
 - [ ] Create the final Phase 5 completion commit
 
@@ -2867,5 +2938,6 @@ Phase 6 must assume:
 
 - `/api/v1/results/statuses` is the canonical per-camera realtime status feed
 - `/api/v1/results/cameras/{camera_id}/overlay` is the canonical per-camera overlay query
+- both result query APIs may accept `result_version_id` so later phases can extend the same read contract instead of redefining it
 - the `/realtime` page already exists as a Phase 5 verification surface and should be extended, not replaced
 - the structured result pipeline is the only supported source for realtime overlay data
