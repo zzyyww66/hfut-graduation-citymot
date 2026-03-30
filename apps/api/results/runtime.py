@@ -142,6 +142,13 @@ class StructuredResultReplayer:
     def snapshot(self) -> ResultRuntimeSnapshot:
         return self._snapshot
 
+    def recording_timestamp_for(self, now: datetime) -> datetime | None:
+        if self._manifest is None or self._wall_clock_start is None:
+            return None
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        return self._manifest.dataset_start_at + (now - self._wall_clock_start)
+
     def close(self) -> None:
         self._release_wall_clock_start()
 

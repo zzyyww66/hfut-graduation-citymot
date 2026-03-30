@@ -9,7 +9,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import select
 
-from apps.api.db.models import Camera, EdgeNode, FrameResult, StreamSession
+from apps.api.db.models import Camera, EdgeNode, FrameResult, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal, configure_session_local
 from apps.api.devices import adapters as device_adapters
 from apps.api.devices.runtime import get_ingestion_runtime_manager, reset_ingestion_runtime_manager
@@ -207,39 +207,64 @@ def test_simulated_edge_sessions_replay_through_authenticated_ingest_api_with_sh
         )
         session.add_all([edge_node, camera_one, camera_two])
         session.commit()
+        camera_one_id = camera_one.id
+        camera_two_id = camera_two.id
 
-        start_stream_session(session, camera_one.id)
-        first_rows = wait_for_frame_results(camera_one.id, expected_count=1)
+        start_stream_session(session, camera_one_id)
+        first_rows = wait_for_frame_results(camera_one_id, expected_count=1)
 
         time.sleep(0.45)
         started_second_at = time.monotonic()
-        start_stream_session(session, camera_two.id)
-        second_rows = wait_for_frame_results(camera_two.id, expected_count=1, timeout_seconds=0.3)
+        start_stream_session(session, camera_two_id)
+        second_rows = wait_for_frame_results(camera_two_id, expected_count=1, timeout_seconds=0.3)
         elapsed_after_second_start = time.monotonic() - started_second_at
 
         first_snapshot = wait_for_result_snapshot(
-            camera_one.id,
-            lambda current: current is not None and current.latest_batch_sequence == 1,
+            camera_one_id,
+            lambda current: current is not None and (current.latest_batch_sequence or 0) >= 1,
         )
         second_snapshot = wait_for_result_snapshot(
-            camera_two.id,
-            lambda current: current is not None and current.latest_batch_sequence == 1,
+            camera_two_id,
+            lambda current: current is not None and (current.latest_batch_sequence or 0) >= 1,
         )
 
-        stop_stream_session(session, camera_one.id)
-        stop_stream_session(session, camera_two.id)
+        stop_stream_session(session, camera_one_id)
+        stop_stream_session(session, camera_two_id)
+
+    with SessionLocal() as session:
+        first_segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera_one_id)
+            .order_by(RecordingSegment.segment_index.asc(), RecordingSegment.id.asc())
+        ).all()
+        second_segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera_two_id)
+            .order_by(RecordingSegment.segment_index.asc(), RecordingSegment.id.asc())
+        ).all()
 
     assert elapsed_after_second_start < 0.3
     assert first_rows[0].absolute_timestamp.replace(tzinfo=UTC) == datetime(2026, 3, 30, 8, 0, 0, 40000, tzinfo=UTC)
     assert second_rows[0].absolute_timestamp.replace(tzinfo=UTC) == datetime(
         2026, 3, 30, 8, 0, 0, 600000, tzinfo=UTC
     )
+    assert first_rows[0].alignment_status == "aligned"
+    assert second_rows[0].alignment_status == "aligned"
     assert first_snapshot.dataset_slug == "city-demo-16"
     assert second_snapshot.dataset_slug == "city-demo-16"
     assert first_snapshot.latest_batch_sequence == 1
     assert second_snapshot.latest_batch_sequence == 1
     assert first_snapshot.latest_frame_timestamp == datetime(2026, 3, 30, 8, 0, 0, 40000, tzinfo=UTC)
     assert second_snapshot.latest_frame_timestamp == datetime(2026, 3, 30, 8, 0, 0, 600000, tzinfo=UTC)
+    assert first_snapshot.alignment_warning_count == 0
+    assert second_snapshot.alignment_warning_count == 0
+    assert any(
+        segment.start_timestamp <= first_rows[0].absolute_timestamp <= segment.end_timestamp for segment in first_segments
+    )
+    assert any(
+        segment.start_timestamp <= second_rows[0].absolute_timestamp <= segment.end_timestamp
+        for segment in second_segments
+    )
 
 
 def test_malformed_result_file_degrades_only_affected_channel(

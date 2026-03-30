@@ -5,7 +5,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Mapping
 
-from sqlalchemy import asc, desc, func, select
+from sqlalchemy import and_, asc, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,7 @@ class ResultIngestConflictError(ValueError):
 
 
 CANONICAL_REALTIME_RESULT_VERSION_SLUG = "realtime"
+ALIGNMENT_GRACE_PERIOD = timedelta(milliseconds=250)
 
 
 def _result_version_slug(source_type: str, result_version_slug: str | None = None) -> str:
@@ -113,13 +114,25 @@ def _frame_is_aligned(
     stream_session_id: int,
     absolute_timestamp: datetime,
 ) -> bool:
+    writing_segment_floor = absolute_timestamp - ALIGNMENT_GRACE_PERIOD
+    writing_segment_ceiling = absolute_timestamp + ALIGNMENT_GRACE_PERIOD
     return (
         db.scalar(
             select(RecordingSegment.id).where(
                 RecordingSegment.camera_id == camera_id,
                 RecordingSegment.stream_session_id == stream_session_id,
-                RecordingSegment.start_timestamp <= absolute_timestamp,
-                RecordingSegment.end_timestamp >= absolute_timestamp,
+                or_(
+                    and_(
+                        RecordingSegment.status == "writing",
+                        RecordingSegment.start_timestamp <= writing_segment_ceiling,
+                        RecordingSegment.end_timestamp >= writing_segment_floor,
+                    ),
+                    and_(
+                        RecordingSegment.status != "writing",
+                        RecordingSegment.start_timestamp <= absolute_timestamp,
+                        RecordingSegment.end_timestamp >= absolute_timestamp,
+                    ),
+                ),
             )
         )
         is not None

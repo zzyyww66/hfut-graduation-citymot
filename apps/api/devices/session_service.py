@@ -83,6 +83,7 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
                     camera_id=camera.id,
                     camera_slug=camera.slug,
                     stream_session_id=existing_stream_session.id,
+                    stream_session_started_at=existing_stream_session.started_at,
                     normalized_source=normalized_source,
                     adapter=get_source_adapter(camera.source_type),
                     reconnect_backoff_seconds=existing_stream_session.reconnect_backoff_seconds,
@@ -117,6 +118,7 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
         reconnect_backoff_seconds=get_settings().stream_reconnect_backoff_seconds,
         normalized_source=normalized_source.to_json(),
         last_error=None,
+        started_at=datetime.now(UTC),
     )
     camera.status = status
     camera.last_error = None
@@ -129,6 +131,7 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
             camera_id=camera.id,
             camera_slug=camera.slug,
             stream_session_id=stream_session.id,
+            stream_session_started_at=stream_session.started_at,
             normalized_source=normalized_source,
             adapter=source_adapter,
             reconnect_backoff_seconds=stream_session.reconnect_backoff_seconds,

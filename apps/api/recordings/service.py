@@ -135,6 +135,33 @@ def finalize_recording_segment(database_url: str, segment_id: int, **kwargs) -> 
         engine.dispose()
 
 
+def touch_recording_segment(
+    database_url: str,
+    segment_id: int,
+    *,
+    end_timestamp: datetime,
+    frame_count: int,
+) -> None:
+    engine = build_engine(database_url)
+    try:
+        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+        with session_local() as session:
+            segment = session.get(RecordingSegment, segment_id)
+            if segment is None or segment.status != "writing":
+                return
+
+            start_timestamp = _normalize_utc(segment.start_timestamp)
+            touched_at = _normalize_utc(end_timestamp)
+            segment.end_timestamp = touched_at
+            segment.frame_count = frame_count
+            segment.duration_seconds = max((touched_at - start_timestamp).total_seconds(), 0.0)
+            segment.fps = segment.frame_count / max(segment.duration_seconds, 1e-6)
+            session.add(segment)
+            session.commit()
+    finally:
+        engine.dispose()
+
+
 def reconcile_recording_segment(
     database_url: str,
     segment_id: int,

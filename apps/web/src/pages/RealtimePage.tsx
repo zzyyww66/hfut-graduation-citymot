@@ -31,8 +31,15 @@ function resolveSelectedCameraId(
   return nextCameras[0]?.id ?? null;
 }
 
-function buildRecentWindow() {
-  const end = new Date();
+function buildRecentWindow(status: ResultIngestStatus | null | undefined) {
+  const latestFrameTimestamp = status?.latest_frame_timestamp;
+  const parsedLatestFrame =
+    latestFrameTimestamp === null || latestFrameTimestamp === undefined
+      ? Number.NaN
+      : Date.parse(latestFrameTimestamp);
+  const end = Number.isNaN(parsedLatestFrame)
+    ? new Date()
+    : new Date(parsedLatestFrame);
   const start = new Date(end.getTime() - 5 * 60 * 1000);
 
   return {
@@ -124,7 +131,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     setIsOverlayLoading(true);
     setOverlayError(null);
     const selectedStatus = getStatusForCamera(selectedCameraId, statuses);
-    const recentWindow = buildRecentWindow();
+    const recentWindow = buildRecentWindow(selectedStatus);
 
     getCameraOverlay(selectedCameraId, accessToken, {
       start: recentWindow.start,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Lock, Thread
 
@@ -36,6 +36,7 @@ class RuntimeSessionDescriptor:
     camera_id: int
     camera_slug: str
     stream_session_id: int
+    stream_session_started_at: datetime
     normalized_source: NormalizedSource
     adapter: SourceAdapter
     reconnect_backoff_seconds: int
@@ -93,6 +94,7 @@ class _SessionWorker:
         self._result_publisher: ResultIngestPublisher | None = None
         self._result_replayer: StructuredResultReplayer | None = None
         self._result_snapshot: ResultRuntimeSnapshot | None = None
+        self._last_running_heartbeat_at: datetime | None = None
         if descriptor.normalized_source.source_type == "simulated_edge":
             self._result_publisher = build_result_ingest_publisher(
                 api_base_url=descriptor.edge_ingest_api_base_url,
@@ -116,6 +118,11 @@ class _SessionWorker:
             )
 
     def start(self) -> None:
+        if self._result_replayer is not None:
+            self._recorder.prepare_for_capture(
+                self._recording_timestamp_for(self.descriptor.stream_session_started_at)
+            )
+            self._set_recording_snapshot(last_recorder_error=None)
         self._thread.start()
         if self._result_thread is not None:
             self._result_thread.start()
@@ -170,10 +177,30 @@ class _SessionWorker:
             camera.last_error = last_error
             session.add_all([stream_session, camera])
             session.commit()
+        if status == "running" and health_state == "healthy" and last_error is None:
+            self._last_running_heartbeat_at = last_heartbeat_at
+        else:
+            self._last_running_heartbeat_at = None
 
     def _mark_initial_state_ready(self) -> None:
         if not self._initial_state_ready.is_set():
             self._initial_state_ready.set()
+
+    def _running_heartbeat_interval(self) -> timedelta:
+        # Keep hot frame loops from monopolizing lightweight databases with heartbeat writes.
+        return timedelta(seconds=max(self.descriptor.health_poll_interval_seconds, 0.05))
+
+    def _should_persist_running_heartbeat(self, heartbeat_at: datetime) -> bool:
+        if self._last_running_heartbeat_at is None:
+            return True
+        return heartbeat_at - self._last_running_heartbeat_at >= self._running_heartbeat_interval()
+
+    def _recording_timestamp_for(self, now: datetime) -> datetime:
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        if self._result_replayer is None:
+            return now
+        return self._result_replayer.recording_timestamp_for(now) or now
 
     def _set_recording_snapshot(self, *, last_recorder_error: str | None) -> None:
         self._recording_snapshot = RecordingRuntimeSnapshot(
@@ -239,11 +266,13 @@ class _SessionWorker:
         status: str,
         integrity_flag: str,
         last_error: str | None,
+        finished_at: datetime | None = None,
     ) -> str | None:
         try:
             self._recorder.finalize(
                 status=status,
                 integrity_flag=integrity_flag,
+                finished_at=finished_at,
                 last_error=last_error,
             )
             return last_error
@@ -255,7 +284,12 @@ class _SessionWorker:
             )
             return self._merge_error_messages(last_error, f"recorder finalize failed: {error}")
 
-    def _finalize_open_segment_for_interruption(self, *, last_error: str | None) -> str | None:
+    def _finalize_open_segment_for_interruption(
+        self,
+        *,
+        last_error: str | None,
+        finished_at: datetime | None = None,
+    ) -> str | None:
         if not self._recorder.is_open():
             self._set_recording_snapshot(last_recorder_error=last_error)
             return last_error
@@ -264,6 +298,7 @@ class _SessionWorker:
             status="partial" if self._recorder.has_frames() else "failed",
             integrity_flag="truncated" if self._recorder.has_frames() else "missing_file",
             last_error=last_error,
+            finished_at=finished_at,
         )
         self._set_recording_snapshot(last_recorder_error=recorder_error)
         return recorder_error
@@ -304,6 +339,9 @@ class _SessionWorker:
                         continue
 
                     active_stream = iter(probe.stream)
+                    if self._result_replayer is not None:
+                        self._recorder.prepare_for_capture(self._recording_timestamp_for(datetime.now(UTC)))
+                        self._set_recording_snapshot(last_recorder_error=None)
                     self._persist_probe(probe, status="running")
                     continue
 
@@ -313,8 +351,10 @@ class _SessionWorker:
                     active_stream = None
                     self._reconnect_attempts += 1
                     exhausted_probe = self.descriptor.adapter.exhausted_probe(self.descriptor.normalized_source)
+                    finished_at = self._recording_timestamp_for(datetime.now(UTC))
                     recorder_error = self._finalize_open_segment_for_interruption(
                         last_error=exhausted_probe.last_error,
+                        finished_at=finished_at,
                     )
                     self._persist_runtime_state(
                         status="degraded",
@@ -329,10 +369,12 @@ class _SessionWorker:
                 except OSError as error:
                     active_stream = None
                     self._reconnect_attempts += 1
+                    finished_at = self._recording_timestamp_for(datetime.now(UTC))
                     recorder_error = self._finalize_recorder(
                         status="failed",
                         integrity_flag="corrupt",
                         last_error=str(error),
+                        finished_at=finished_at,
                     )
                     self._set_recording_snapshot(last_recorder_error=recorder_error)
                     self._persist_runtime_state(
@@ -353,7 +395,11 @@ class _SessionWorker:
                         self.descriptor.camera_id,
                         self.descriptor.stream_session_id,
                     )
-                    recorder_error = self._finalize_open_segment_for_interruption(last_error=str(error))
+                    finished_at = self._recording_timestamp_for(datetime.now(UTC))
+                    recorder_error = self._finalize_open_segment_for_interruption(
+                        last_error=str(error),
+                        finished_at=finished_at,
+                    )
                     self._persist_runtime_state(
                         status="degraded",
                         health_state="source_unavailable",
@@ -366,13 +412,16 @@ class _SessionWorker:
                     continue
 
                 try:
-                    self._recorder.append_frame(frame, captured_at=datetime.now(UTC))
+                    captured_at = self._recording_timestamp_for(datetime.now(UTC))
+                    self._recorder.append_frame(frame, captured_at=captured_at)
                     self._set_recording_snapshot(last_recorder_error=None)
                 except OSError as error:
+                    finished_at = self._recording_timestamp_for(datetime.now(UTC))
                     recorder_error = self._finalize_recorder(
                         status="failed",
                         integrity_flag="corrupt",
                         last_error=str(error),
+                        finished_at=finished_at,
                     )
                     self._set_recording_snapshot(last_recorder_error=recorder_error)
                     self._persist_runtime_state(
@@ -391,7 +440,11 @@ class _SessionWorker:
                         self.descriptor.camera_id,
                         self.descriptor.stream_session_id,
                     )
-                    recorder_error = self._finalize_open_segment_for_interruption(last_error=str(error))
+                    finished_at = self._recording_timestamp_for(datetime.now(UTC))
+                    recorder_error = self._finalize_open_segment_for_interruption(
+                        last_error=str(error),
+                        finished_at=finished_at,
+                    )
                     self._persist_runtime_state(
                         status="degraded",
                         health_state="degraded",
@@ -403,20 +456,24 @@ class _SessionWorker:
                         break
                     continue
 
-                self._persist_runtime_state(
-                    status="running",
-                    health_state="healthy",
-                    last_error=None,
-                    last_heartbeat_at=datetime.now(UTC),
-                )
+                heartbeat_at = datetime.now(UTC)
+                if self._should_persist_running_heartbeat(heartbeat_at):
+                    self._persist_runtime_state(
+                        status="running",
+                        health_state="healthy",
+                        last_error=None,
+                        last_heartbeat_at=heartbeat_at,
+                    )
                 self._mark_initial_state_ready()
                 if self._stop_event.wait(timeout=self.descriptor.health_poll_interval_seconds):
                     break
         finally:
+            finished_at = self._recording_timestamp_for(datetime.now(UTC))
             recorder_error = self._finalize_recorder(
                 status="partial" if self._recorder.has_frames() else "failed",
                 integrity_flag="truncated" if self._recorder.has_frames() else "missing_file",
                 last_error=self._last_error,
+                finished_at=finished_at,
             )
             self._set_recording_snapshot(last_recorder_error=recorder_error)
             now = datetime.now(UTC)

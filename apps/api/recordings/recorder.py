@@ -17,6 +17,7 @@ from apps.api.recordings.service import (
     mark_recording_segment_failed,
     reconcile_recording_segment,
     reconcile_stale_recording_segments,
+    touch_recording_segment,
 )
 
 
@@ -66,6 +67,12 @@ class SegmentRecorder:
     def latest_finalized_at(self) -> datetime | None:
         return self._latest_finalized_at
 
+    def prepare_for_capture(self, captured_at: datetime) -> None:
+        if self.descriptor.source_type == "rtsp":
+            return
+        if self._current_segment_id is None or self._segment_started_at is None:
+            self._open_segment(captured_at)
+
     def _merge_error_messages(self, *parts: str | None) -> str | None:
         messages: list[str] = []
         for part in parts:
@@ -85,10 +92,9 @@ class SegmentRecorder:
         self._segment_index += 1
 
     def append_frame(self, frame: np.ndarray, *, captured_at: datetime) -> None:
+        self.prepare_for_capture(captured_at)
         if self.descriptor.source_type == "rtsp":
             return
-        if self._current_segment_id is None or self._segment_started_at is None:
-            self._open_segment(captured_at)
         if not isinstance(frame, np.ndarray):
             raise TypeError(f"Expected ndarray frame, got {type(frame).__name__}")
 
@@ -98,6 +104,12 @@ class SegmentRecorder:
             raise OSError(f"Failed to persist frame to {frame_path}")
 
         self._frame_count += 1
+        touch_recording_segment(
+            self.descriptor.database_url,
+            self._current_segment_id,
+            end_timestamp=captured_at,
+            frame_count=self._frame_count,
+        )
         if (
             captured_at - self._segment_started_at
         ).total_seconds() >= self.descriptor.segment_duration_seconds:
