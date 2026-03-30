@@ -31,7 +31,7 @@ async def _stream_subscription_messages(
     subscription: RealtimeEventSubscription,
 ) -> None:
     while True:
-        message = await asyncio.to_thread(subscription.get)
+        message = await subscription.get()
         if message is None:
             return
         await websocket.send_json(message)
@@ -57,8 +57,8 @@ async def realtime_websocket(websocket: WebSocket, ticket: str | None = None) ->
         return
 
     hub = get_realtime_event_hub()
-    subscription = hub.subscribe(payload.user_id)
     await websocket.accept()
+    subscription = hub.subscribe(payload.user_id)
 
     message_task = asyncio.create_task(_stream_subscription_messages(websocket, subscription))
     disconnect_task = asyncio.create_task(_wait_for_websocket_disconnect(websocket))

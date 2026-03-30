@@ -1,10 +1,16 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
 
+from apps.api.db.models import RealtimeOperatorPreference, ResultIngestBatch, User
 from apps.api.realtime.event_hub import get_realtime_event_hub, reset_realtime_event_hub
+from apps.api.routes import realtime as realtime_routes
+from apps.api.realtime import service as realtime_service
+from apps.api.results import service as results_service
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from tests.system.test_realtime_api import build_operator_client
@@ -41,14 +47,17 @@ def _get_ws_ticket(client, headers: dict[str, str]) -> str:
 
 
 def _receive_json_with_timeout(websocket, *, timeout: float = 2.0) -> dict[str, object]:
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(websocket.receive_json)
-        try:
-            message = future.result(timeout=timeout)
-        except FutureTimeoutError as error:
-            pytest.fail(f"Timed out waiting for websocket message after {timeout} seconds")
-        assert isinstance(message, dict)
-        return message
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(websocket.receive_json)
+    try:
+        message = future.result(timeout=timeout)
+    except FutureTimeoutError:
+        future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+        pytest.fail(f"Timed out waiting for websocket message after {timeout} seconds")
+    executor.shutdown(wait=False, cancel_futures=True)
+    assert isinstance(message, dict)
+    return message
 
 
 def test_realtime_focus_patch_emits_focus_updated_websocket_message(
@@ -130,22 +139,126 @@ def test_realtime_websocket_rejects_invalid_ticket(
 
 
 def test_realtime_event_hub_bounds_subscription_backlog_and_drops_oldest_messages() -> None:
+    async def run_scenario() -> None:
+        hub = get_realtime_event_hub()
+        subscription = hub.subscribe(user_id=99)
+        queue_size = 32
+        overflow = 5
+
+        try:
+            for sequence in range(queue_size + overflow):
+                hub.publish({"type": "event.created", "sequence": sequence}, user_id=99)
+
+            await asyncio.sleep(0)
+            assert subscription._messages.qsize() == queue_size
+
+            messages = [
+                subscription._messages.get_nowait()
+                for _ in range(queue_size)
+            ]
+        finally:
+            hub.unsubscribe(subscription)
+            await asyncio.sleep(0)
+
+        assert [message["sequence"] for message in messages] == list(range(overflow, overflow + queue_size))
+
+    asyncio.run(run_scenario())
+
+
+def test_focus_publish_failure_does_not_break_patch_or_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    target_camera_id = camera_ids[-1]
+
+    def fail_publish(*, user_id: int, focus) -> None:
+        raise RuntimeError(f"focus publish failed for user {user_id}")
+
+    monkeypatch.setattr(realtime_service, "publish_focus_updated", fail_publish)
+
+    response = client.patch(
+        "/api/v1/realtime/focus",
+        headers=headers,
+        json={
+            "mode": "manual_locked",
+            "camera_id": target_camera_id,
+            "auto_follow_enabled": False,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["camera_id"] == target_camera_id
+
+    with SessionLocal() as session:
+        user_id = session.scalar(select(User.id).where(User.email == "operator@citymot.io"))
+        assert user_id is not None
+        preference = session.get(RealtimeOperatorPreference, user_id)
+
+    assert preference is not None
+    assert preference.locked_camera_id == target_camera_id
+    assert preference.focus_mode == "manual_locked"
+    assert preference.auto_follow_enabled is False
+
+
+def test_result_publish_failure_does_not_break_accepted_ingest_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    payload = build_ingest_payload(camera_id, stream_session_id)
+
+    def fail_publish(events) -> None:
+        raise RuntimeError(f"result publish failed for {len(events)} events")
+
+    monkeypatch.setattr(results_service, "publish_result_events", fail_publish)
+
+    response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=payload,
+    )
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "accepted"
+
+    with SessionLocal() as session:
+        batch = session.scalar(
+            select(ResultIngestBatch).where(
+                ResultIngestBatch.camera_id == camera_id,
+                ResultIngestBatch.stream_session_id == stream_session_id,
+                ResultIngestBatch.batch_sequence == payload["batch_sequence"],
+            )
+        )
+
+    assert batch is not None
+    assert batch.status == "accepted"
+    assert batch.failed_delivery_count == 0
+    assert batch.last_error_detail is None
+
+
+def test_realtime_websocket_accept_failure_does_not_leak_subscription(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    ticket = _get_ws_ticket(client, headers)
     hub = get_realtime_event_hub()
-    subscription = hub.subscribe(user_id=99)
-    queue_size = 32
-    overflow = 5
 
-    try:
-        for sequence in range(queue_size + overflow):
-            hub.publish({"type": "event.created", "sequence": sequence}, user_id=99)
+    class FailingAcceptWebSocket:
+        async def accept(self) -> None:
+            raise RuntimeError("accept failed")
 
-        assert subscription._messages.qsize() == queue_size
+        async def close(self, *, code: int = 1000, reason: str | None = None) -> None:
+            return None
 
-        messages = [
-            subscription._messages.get_nowait()
-            for _ in range(queue_size)
-        ]
-    finally:
-        hub.unsubscribe(subscription)
+        async def receive(self):
+            raise AssertionError("receive should not be called when accept fails")
 
-    assert [message["sequence"] for message in messages] == list(range(overflow, overflow + queue_size))
+        async def send_json(self, message) -> None:
+            raise AssertionError("send_json should not be called when accept fails")
+
+    with pytest.raises(RuntimeError, match="accept failed"):
+        asyncio.run(realtime_routes.realtime_websocket(FailingAcceptWebSocket(), ticket=ticket))
+
+    assert hub._subscriptions == {}

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import queue
+import asyncio
 import threading
 from dataclasses import dataclass, field
 
@@ -14,28 +14,37 @@ _QUEUE_CLOSE_SENTINEL = object()
 @dataclass(eq=False, slots=True)
 class RealtimeEventSubscription:
     user_id: int
-    _messages: queue.Queue[RealtimeHubMessage | object] = field(
-        default_factory=lambda: queue.Queue(maxsize=REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE)
-    )
+    loop: asyncio.AbstractEventLoop
+    _messages: asyncio.Queue[RealtimeHubMessage | object] = field(init=False)
     _closed: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def __post_init__(self) -> None:
+        self._messages = asyncio.Queue(maxsize=REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE)
 
     def _enqueue_with_overflow(self, message: RealtimeHubMessage | object) -> None:
         if self._messages.full():
             try:
                 self._messages.get_nowait()
-            except queue.Empty:
+            except asyncio.QueueEmpty:
                 pass
         self._messages.put_nowait(message)
+
+    def _schedule_enqueue_with_overflow(self, message: RealtimeHubMessage | object) -> None:
+        try:
+            self.loop.call_soon_threadsafe(self._enqueue_with_overflow, message)
+        except RuntimeError:
+            # The subscriber loop has already closed. Treat the message as dropped.
+            return
 
     def publish(self, message: RealtimeHubMessage) -> None:
         with self._lock:
             if self._closed:
                 return
-            self._enqueue_with_overflow(message)
+            self._schedule_enqueue_with_overflow(message)
 
-    def get(self) -> RealtimeHubMessage | None:
-        message = self._messages.get()
+    async def get(self) -> RealtimeHubMessage | None:
+        message = await self._messages.get()
         if message is _QUEUE_CLOSE_SENTINEL:
             return None
         return message
@@ -45,7 +54,7 @@ class RealtimeEventSubscription:
             if self._closed:
                 return
             self._closed = True
-            self._enqueue_with_overflow(_QUEUE_CLOSE_SENTINEL)
+            self._schedule_enqueue_with_overflow(_QUEUE_CLOSE_SENTINEL)
 
 
 class RealtimeEventHub:
@@ -53,8 +62,16 @@ class RealtimeEventHub:
         self._subscriptions: dict[int, list[RealtimeEventSubscription]] = {}
         self._lock = threading.Lock()
 
-    def subscribe(self, user_id: int) -> RealtimeEventSubscription:
-        subscription = RealtimeEventSubscription(user_id=user_id)
+    def subscribe(
+        self,
+        user_id: int,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> RealtimeEventSubscription:
+        subscription = RealtimeEventSubscription(
+            user_id=user_id,
+            loop=loop or asyncio.get_running_loop(),
+        )
         with self._lock:
             self._subscriptions.setdefault(user_id, []).append(subscription)
         return subscription

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Mapping
 
@@ -31,6 +32,8 @@ from apps.api.results.schemas import (
     ResultOverlayTrackRead,
     ResultTrackPointIngest,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 class ResultIngestConflictError(ValueError):
@@ -676,15 +679,8 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
             raise ResultIngestConflictError(conflict_message)
         if duplicate_response is not None:
             return duplicate_response
-        if accepted_response is not None:
-            publish_result_events(created_events)
-            publish_overlay_updated(
-                camera_id=accepted_response.camera_id,
-                result_version_id=accepted_response.result_version_id,
-                result_version_slug=accepted_response.result_version_slug,
-            )
-            return accepted_response
-        raise RuntimeError("Result ingest finished without an acknowledgment")
+        if accepted_response is None:
+            raise RuntimeError("Result ingest finished without an acknowledgment")
     except ResultIngestConflictError as error:
         db.rollback()
         db.expunge_all()
@@ -709,6 +705,28 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                 error_detail=str(error),
             )
         raise
+    if accepted_response is not None:
+        try:
+            publish_result_events(created_events)
+        except Exception:
+            LOGGER.exception(
+                "Failed to publish realtime result events for camera %s batch %s",
+                accepted_response.camera_id,
+                accepted_response.batch_sequence,
+            )
+        try:
+            publish_overlay_updated(
+                camera_id=accepted_response.camera_id,
+                result_version_id=accepted_response.result_version_id,
+                result_version_slug=accepted_response.result_version_slug,
+            )
+        except Exception:
+            LOGGER.exception(
+                "Failed to publish realtime overlay update for camera %s batch %s",
+                accepted_response.camera_id,
+                accepted_response.batch_sequence,
+            )
+        return accepted_response
 
 
 def list_camera_result_statuses(

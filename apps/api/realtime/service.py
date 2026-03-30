@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Iterable
 
@@ -25,6 +26,8 @@ from apps.api.realtime.schemas import (
 )
 from apps.api.realtime.tickets import issue_media_ticket, issue_ws_ticket
 from apps.api.settings import get_settings
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _normalize_utc(value: datetime) -> datetime:
@@ -531,7 +534,10 @@ def update_focus_preference(
         recent_events=events,
         now=datetime.now(UTC),
     )
-    publish_focus_updated(user_id=user_id, focus=focus_state)
+    try:
+        publish_focus_updated(user_id=user_id, focus=focus_state)
+    except Exception:
+        LOGGER.exception("Failed to publish realtime focus update for user %s", user_id)
     return focus_state
 
 
