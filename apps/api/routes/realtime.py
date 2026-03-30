@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_permission
@@ -50,6 +51,24 @@ def _media_type_for_asset(asset_name: str) -> str:
     if suffix == ".mp4":
         return "video/mp4"
     return "application/octet-stream"
+
+
+def _with_media_ticket(asset_reference: str, ticket: str) -> str:
+    parts = urlsplit(asset_reference)
+    query_items = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != "ticket"]
+    query_items.append(("ticket", ticket))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query_items), parts.fragment))
+
+
+def _render_ticketed_playlist(*, playlist_body: str, ticket: str) -> str:
+    rendered_lines: list[str] = []
+    for line in playlist_body.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            rendered_lines.append(line)
+            continue
+        rendered_lines.append(_with_media_ticket(stripped, ticket))
+    return "\n".join(rendered_lines) + ("\n" if playlist_body.endswith("\n") or rendered_lines else "")
 
 
 def _validate_media_ticket_scope(
@@ -168,7 +187,7 @@ def get_realtime_media_playlist(
     profile: str,
     ticket: str | None = None,
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     payload = _validate_media_ticket_scope(ticket=ticket, camera_id=camera_id, profile=profile)
     try:
         asset_path = resolve_realtime_media_asset(
@@ -182,7 +201,14 @@ def get_realtime_media_playlist(
         raise _not_found(error) from error
     except RuntimeError as error:
         raise _media_service_unavailable(str(error)) from error
-    return FileResponse(asset_path, media_type=_media_type_for_asset(asset_path.name))
+    try:
+        playlist_body = asset_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise _media_service_unavailable(str(error)) from error
+    return Response(
+        content=_render_ticketed_playlist(playlist_body=playlist_body, ticket=ticket or ""),
+        media_type=_media_type_for_asset(asset_path.name),
+    )
 
 
 @router.get("/media/cameras/{camera_id}/{profile}/{asset_name}")

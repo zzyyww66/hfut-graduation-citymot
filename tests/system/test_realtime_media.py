@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urljoin
 
 import cv2
 import numpy as np
@@ -180,14 +181,12 @@ def test_realtime_media_routes_serve_ticket_scoped_playlist_and_assets(
 
     assert playlist_response.status_code == 200
     assert playlist_response.headers["content-type"].startswith("application/vnd.apple.mpegurl")
-    asset_name = next(
+    asset_reference = next(
         line for line in playlist_response.text.splitlines() if line and not line.startswith("#")
     )
+    assert "ticket=" in asset_reference
 
-    asset_response = client.get(
-        f"/api/v1/realtime/media/cameras/{camera_id}/primary/{asset_name}",
-        params={"ticket": ticket},
-    )
+    asset_response = client.get(urljoin(str(playlist_response.request.url), asset_reference))
 
     assert asset_response.status_code == 200
     assert asset_response.headers["content-type"].startswith("video/mp2t")
