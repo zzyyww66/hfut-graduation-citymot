@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_permission
 from apps.api.db.models import User
+from apps.api.realtime.event_hub import RealtimeEventSubscription, get_realtime_event_hub
 from apps.api.realtime.schemas import (
     RealtimeDashboardSnapshotRead,
     RealtimeFocusStateRead,
     RealtimeFocusUpdate,
 )
 from apps.api.realtime.service import build_dashboard_snapshot, query_realtime_overlay, update_focus_preference
+from apps.api.realtime.tickets import decode_ws_ticket
 from apps.api.results.schemas import ResultOverlayRead
 
 router = APIRouter(prefix="/realtime", tags=["realtime"])
@@ -20,6 +24,58 @@ router = APIRouter(prefix="/realtime", tags=["realtime"])
 
 def _not_found(error: ValueError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+
+
+async def _stream_subscription_messages(
+    websocket: WebSocket,
+    subscription: RealtimeEventSubscription,
+) -> None:
+    while True:
+        message = await asyncio.to_thread(subscription.get)
+        if message is None:
+            return
+        await websocket.send_json(message)
+
+
+async def _wait_for_websocket_disconnect(websocket: WebSocket) -> None:
+    while True:
+        message = await websocket.receive()
+        if message["type"] == "websocket.disconnect":
+            return
+
+
+@router.websocket("/ws")
+async def realtime_websocket(websocket: WebSocket, ticket: str | None = None) -> None:
+    if ticket is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Missing realtime websocket ticket")
+        return
+
+    try:
+        payload = decode_ws_ticket(ticket)
+    except (jwt.InvalidTokenError, ValueError):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid realtime websocket ticket")
+        return
+
+    hub = get_realtime_event_hub()
+    subscription = hub.subscribe(payload.user_id)
+    await websocket.accept()
+
+    message_task = asyncio.create_task(_stream_subscription_messages(websocket, subscription))
+    disconnect_task = asyncio.create_task(_wait_for_websocket_disconnect(websocket))
+    try:
+        done, pending = await asyncio.wait(
+            {message_task, disconnect_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            error = task.exception()
+            if error is not None and not isinstance(error, WebSocketDisconnect):
+                raise error
+    finally:
+        hub.unsubscribe(subscription)
 
 
 @router.get("/dashboard", response_model=RealtimeDashboardSnapshotRead)

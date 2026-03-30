@@ -17,6 +17,9 @@ from apps.api.db.models.results import (
     TrackObservation,
     TrackPoint,
 )
+from apps.api.realtime import REALTIME_EVENT_SEVERITIES
+from apps.api.realtime.event_hub import publish_overlay_updated, publish_result_events
+from apps.api.realtime.schemas import RealtimeEventRead
 from apps.api.results.schemas import (
     CameraResultStatusRead,
     ResultCoverageRead,
@@ -104,6 +107,36 @@ def _ensure_utc_timestamp(value: datetime | None) -> datetime | None:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _normalize_result_event_severity(event: dict[str, object]) -> str:
+    severity = str(event.get("severity", "info"))
+    if severity not in REALTIME_EVENT_SEVERITIES:
+        return "info"
+    return severity
+
+
+def _build_realtime_events(frame_row: FrameResult) -> list[RealtimeEventRead]:
+    occurred_at = _ensure_utc_timestamp(frame_row.absolute_timestamp)
+    assert occurred_at is not None
+
+    events: list[RealtimeEventRead] = []
+    for index, event in enumerate(frame_row.raw_events or []):
+        events.append(
+            RealtimeEventRead(
+                event_id=f"result-{frame_row.id}-{index}",
+                camera_id=frame_row.camera_id,
+                event_type=str(event.get("event_type", "result_event")),
+                source_kind="result",
+                severity=_normalize_result_event_severity(event),
+                occurred_at=occurred_at,
+                title=str(event.get("title") or event.get("event_type") or "Result event"),
+                detail=None if event.get("detail") is None else str(event["detail"]),
+                focus_recommended=bool(event.get("focus_recommended", False)),
+                focus_reason=None if event.get("focus_reason") is None else str(event["focus_reason"]),
+            )
+        )
+    return events
 
 
 def _validate_frame_ordering(frames: list[ResultFrameIngest]) -> None:
@@ -433,6 +466,7 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
     conflict_message: str | None = None
     duplicate_response: ResultIngestBatchRead | None = None
     accepted_response: ResultIngestBatchRead | None = None
+    created_events: list[RealtimeEventRead] = []
     version_id: int | None = None
     diagnostics_allowed = False
     try:
@@ -610,6 +644,7 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                                 raise
                             batch.duplicate_frame_count += 1
                             continue
+                        created_events.extend(_build_realtime_events(frame_row))
 
                         for track in frame.tracks:
                             db.add(
@@ -642,6 +677,12 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
         if duplicate_response is not None:
             return duplicate_response
         if accepted_response is not None:
+            publish_result_events(created_events)
+            publish_overlay_updated(
+                camera_id=accepted_response.camera_id,
+                result_version_id=accepted_response.result_version_id,
+                result_version_slug=accepted_response.result_version_slug,
+            )
             return accepted_response
         raise RuntimeError("Result ingest finished without an acknowledgment")
     except ResultIngestConflictError as error:

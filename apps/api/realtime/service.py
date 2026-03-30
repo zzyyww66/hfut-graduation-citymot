@@ -13,6 +13,7 @@ from apps.api.recordings.service import get_camera_recording_status
 from apps.api.results.schemas import CameraResultStatusRead, ResultOverlayRead
 from apps.api.results.service import list_camera_result_statuses, query_camera_result_overlay
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
+from apps.api.realtime.event_hub import publish_focus_updated
 from apps.api.realtime.focus import FocusCandidate, FocusPolicy, resolve_focus_transition
 from apps.api.realtime.schemas import (
     RealtimeChannelSummaryRead,
@@ -522,7 +523,7 @@ def update_focus_preference(
     db.commit()
 
     cameras, result_statuses, _active_sessions_by_camera, events = _load_dashboard_context(db)
-    return resolve_focus_state(
+    focus_state = resolve_focus_state(
         db,
         user_id=user_id,
         cameras=cameras,
@@ -530,6 +531,8 @@ def update_focus_preference(
         recent_events=events,
         now=datetime.now(UTC),
     )
+    publish_focus_updated(user_id=user_id, focus=focus_state)
+    return focus_state
 
 
 def query_realtime_overlay(
