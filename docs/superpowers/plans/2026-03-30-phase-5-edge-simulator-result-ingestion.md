@@ -831,6 +831,50 @@ def test_duplicate_resend_increments_duplicate_delivery_counter(configured_db) -
         assert len(session.scalars(select(FrameResult)).all()) == 1
 
 
+def test_same_sequence_different_checksum_is_rejected_as_conflict(configured_db) -> None:
+    camera_id, stream_session_id = seed_runtime_objects()
+    conflicting_payload = build_payload(camera_id, stream_session_id).model_copy(
+        update={
+            "frames": [
+                ResultFrameIngest(
+                    frame_index=1,
+                    frame_timestamp_ms=40,
+                    detections=[{"bbox": [99, 99, 120, 120], "score": 0.50, "class_id": 0}],
+                    tracks=[],
+                    track_points=[],
+                    events=[],
+                )
+            ]
+        }
+    )
+
+    with SessionLocal() as session:
+        results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        with pytest.raises(results_service.ResultIngestConflictError, match="conflicts with an existing checksum"):
+            results_service.ingest_result_batch(session, conflicting_payload)
+
+
+def test_out_of_order_frame_timestamps_are_rejected_as_conflict(configured_db) -> None:
+    camera_id, stream_session_id = seed_runtime_objects()
+    payload = ResultIngestBatchCreate(
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        dataset_slug="city-demo-16",
+        dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+        result_source_type="realtime",
+        channel_offset_ms=0,
+        batch_sequence=1,
+        frames=[
+            ResultFrameIngest(frame_index=1, frame_timestamp_ms=80, detections=[], tracks=[], track_points=[], events=[]),
+            ResultFrameIngest(frame_index=2, frame_timestamp_ms=40, detections=[], tracks=[], track_points=[], events=[]),
+        ],
+    )
+
+    with SessionLocal() as session:
+        with pytest.raises(results_service.ResultIngestConflictError, match="out of order"):
+            results_service.ingest_result_batch(session, payload)
+
+
 def test_ingest_result_batch_rolls_back_on_track_point_failure(configured_db, monkeypatch: pytest.MonkeyPatch) -> None:
     camera_id, stream_session_id = seed_runtime_objects()
 
@@ -1100,6 +1144,16 @@ def _persist_track_points(
             )
 
 
+def _validate_frame_ordering(frames: list[ResultFrameIngest]) -> None:
+    previous_timestamp_ms: int | None = None
+    for frame in frames:
+        if previous_timestamp_ms is not None and frame.frame_timestamp_ms < previous_timestamp_ms:
+            raise ResultIngestConflictError(
+                f"Result batch contains out of order timestamps: {frame.frame_timestamp_ms} < {previous_timestamp_ms}"
+            )
+        previous_timestamp_ms = frame.frame_timestamp_ms
+
+
 def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> ResultIngestBatchRead:
     version = ensure_analysis_result_version(db, payload.result_source_type)
     stream_session = db.get(StreamSession, payload.stream_session_id)
@@ -1109,6 +1163,8 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
         )
     if db.get(Camera, payload.camera_id) is None:
         raise ResultIngestConflictError(f"Camera {payload.camera_id} does not exist")
+
+    _validate_frame_ordering(payload.frames)
 
     checksum = _checksum(payload)
     existing_batch = db.scalar(
@@ -1918,6 +1974,44 @@ def test_malformed_result_file_degrades_only_affected_channel(configured_db, mon
         assert "malformed" in str(bad_snapshot.last_publish_error).lower() or "json" in str(bad_snapshot.last_publish_error).lower()
 
 
+def test_out_of_order_replay_file_marks_channel_degraded_after_ingest_conflict(
+    configured_db,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    manifest_path = write_manifest(tmp_path / "result-dataset")
+    (manifest_path.parent / "results/demo-01.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"frame_index": 1, "frame_timestamp_ms": 80, "detections": [], "tracks": [], "track_points": [], "events": []}),
+                json.dumps({"frame_index": 2, "frame_timestamp_ms": 40, "detections": [], "tracks": [], "track_points": [], "events": []}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
+    monkeypatch.setenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", "0.01")
+
+    def build_local_publisher(**kwargs):
+        return build_result_ingest_publisher(app=create_app(), **kwargs)
+
+    monkeypatch.setattr("apps.api.devices.runtime.build_result_ingest_publisher", build_local_publisher)
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", lambda source: iter([np.zeros((8, 8, 3), dtype=np.uint8)] * 100))
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="result-node", name="Result Node", node_type="simulated_edge")
+        camera = Camera(slug="demo-01", name="Demo Camera 01", edge_node=edge_node, source_type="simulated_edge", source_uri="videos/demo-01.mp4")
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        start_stream_session(session, camera.id)
+        degraded = wait_for_result_snapshot(camera.id, lambda current: current and current.replay_state == "degraded")
+        stop_stream_session(session, camera.id)
+
+        assert "out of order" in str(degraded.last_publish_error).lower()
+
+
 def test_replayer_duplicate_resend_is_idempotent_after_restart(configured_db, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     manifest_path = write_manifest(tmp_path / "result-dataset")
     publisher = build_result_ingest_publisher(app=create_app(), api_base_url="http://testserver/api/v1", edge_ingest_token="phase5-edge-token")
@@ -2288,7 +2382,7 @@ uv run pytest tests/system/test_result_replay_runtime.py tests/system/test_strea
 
 Expected:
 
-- PASS with authenticated API publishing, shared-clock replay pacing, malformed-package handling, isolated failure behavior, and restart-safe duplicate resend covered
+- PASS with authenticated API publishing, shared-clock replay pacing, malformed-package handling, out-of-order replay degradation, isolated failure behavior, and restart-safe duplicate resend covered
 
 - [ ] **Step 5: Commit**
 
@@ -2353,7 +2447,7 @@ afterEach(() => {
   resetApiRuntimeConfigForTests();
 });
 
-test("realtime page shows last ingest time and duplicate warning counters", async () => {
+test("realtime page shows last ingest time, duplicate counters, and channel error detail", async () => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
@@ -2393,7 +2487,7 @@ test("realtime page shows last ingest time and duplicate warning counters", asyn
             latest_frame_timestamp: "2026-03-30T08:30:00.080000Z",
             duplicate_delivery_count_total: 3,
             alignment_warning_count_total: 1,
-            latest_error: null,
+            latest_error: "out of order timestamps: 40 < 80",
           },
         ]);
       }
@@ -2434,6 +2528,8 @@ test("realtime page shows last ingest time and duplicate warning counters", asyn
   expect(screen.getByText("Duplicate deliveries")).toBeInTheDocument();
   expect(screen.getByText("3")).toBeInTheDocument();
   expect(screen.getByText("Alignment warnings")).toBeInTheDocument();
+  expect(screen.getByText("Latest channel error")).toBeInTheDocument();
+  expect(screen.getByText("out of order timestamps: 40 < 80")).toBeInTheDocument();
   expect(screen.getByText("Track 7")).toBeInTheDocument();
 });
 ```
@@ -2498,7 +2594,7 @@ npm --prefix apps/web test -- --run src/pages/RealtimePage.test.tsx src/App.test
 
 Expected:
 
-- FAIL because the realtime verification page, result query helpers, and counter rendering do not exist yet
+- FAIL because the realtime verification page, result query helpers, counter rendering, and channel-error display do not exist yet
 
 - [ ] **Step 3: Write the minimal implementation**
 
@@ -2673,7 +2769,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
       <p className="page__description">
         This page validates replay state, last successful ingest time, duplicate deliveries,
-        alignment warnings, and recent overlays before Phase 6 expands the realtime workspace.
+        alignment warnings, per-channel error detail, and recent overlays before Phase 6 expands the realtime workspace.
       </p>
 
       <div className="devices-grid">
@@ -2692,6 +2788,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   <div>Last successful ingest: {status?.last_successful_ingest_at ?? "n/a"}</div>
                   <div>Duplicate deliveries: {status?.duplicate_delivery_count_total ?? 0}</div>
                   <div>Alignment warnings: {status?.alignment_warning_count_total ?? 0}</div>
+                  <div>Latest channel error: {status?.latest_error ?? "none"}</div>
                 </li>
               );
             })}
@@ -2768,7 +2865,7 @@ npm --prefix apps/web test -- --run src/pages/RealtimePage.test.tsx src/App.test
 
 Expected:
 
-- PASS with the Phase 5 verification surface, last-ingest rendering, duplicate counters, and overlay route integration covered
+- PASS with the Phase 5 verification surface, last-ingest rendering, duplicate counters, channel-error detail, and overlay route integration covered
 
 - [ ] **Step 5: Commit**
 
@@ -2817,7 +2914,7 @@ def test_readme_documents_phase_five_result_replay_workflow() -> None:
     assert "## Phase 5 Structured Result Replay Workflow" in readme
     assert "CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json" in readme
     assert "CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token" in readme
-    assert "Open `/realtime` to verify replay dataset status, last successful ingest time, duplicate deliveries, and recent overlay output." in readme
+    assert "Open `/realtime` to verify replay dataset status, last successful ingest time, duplicate deliveries, latest channel error, and recent overlay output." in readme
     assert "curl -H \"Authorization: Bearer <access-token>\" \"http://localhost:8000/api/v1/results/statuses?camera_ids=1\"" in readme
 ```
 
@@ -2860,7 +2957,7 @@ mkdir -p runtime/demo/results
 3. Set `CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json` in `.env`.
 4. Keep `CITYMOT_EDGE_INGEST_API_BASE_URL=http://127.0.0.1:8000/api/v1` and `CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token` aligned between the API runtime and the simulated replay publisher.
 5. Start the API and web shells, then start the simulated-edge camera sessions from `/devices`.
-6. Open `/realtime` to verify replay dataset status, last successful ingest time, duplicate deliveries, warning counters, and recent overlay output.
+6. Open `/realtime` to verify replay dataset status, last successful ingest time, duplicate deliveries, warning counters, latest channel error, and recent overlay output.
 7. Query the protected result status API directly when needed with `curl -H "Authorization: Bearer <access-token>" "http://localhost:8000/api/v1/results/statuses?camera_ids=1"`.
 ```
 
