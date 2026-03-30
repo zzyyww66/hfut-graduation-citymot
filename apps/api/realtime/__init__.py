@@ -1,5 +1,6 @@
 REALTIME_FOCUS_MODES = ("manual_locked", "manual_with_auto_follow", "auto_follow")
 REALTIME_EVENT_SOURCES = ("result", "platform")
+PLATFORM_RUNTIME_EVENT_SOURCES = ("platform",)
 REALTIME_EVENT_SEVERITIES = ("info", "warning", "critical")
 HLS_MEDIA_PROFILES = ("tile", "primary")
 REALTIME_WS_EVENT_TYPES = (
@@ -32,6 +33,7 @@ __all__ = [
     "DEFAULT_REALTIME_MEDIA_TICKET_TTL_SECONDS",
     "DEFAULT_REALTIME_WS_TICKET_TTL_SECONDS",
     "HLS_MEDIA_PROFILES",
+    "PLATFORM_RUNTIME_EVENT_SOURCES",
     "REALTIME_EVENT_SEVERITIES",
     "REALTIME_EVENT_SOURCES",
     "REALTIME_FOCUS_MODES",

@@ -1,12 +1,16 @@
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import jwt
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import ForeignKeyConstraint, create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 
 from apps.api.db.base import Base
 from apps.api.db.models import PlatformRuntimeEvent, RealtimeOperatorPreference
+from apps.api.db.session import build_engine
 from apps.api.realtime import (
     HLS_MEDIA_PROFILES,
     REALTIME_EVENT_SEVERITIES,
@@ -44,6 +48,18 @@ def clear_phase_six_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT",
     ):
         monkeypatch.delenv(key, raising=False)
+
+
+def encode_signed_ticket(monkeypatch: pytest.MonkeyPatch, payload: dict[str, object]) -> str:
+    clear_phase_six_env(monkeypatch)
+    monkeypatch.setenv("CITYMOT_AUTH_SECRET_KEY", "phase6-secret-key-with-32-bytes!!")
+    now = datetime.now(UTC)
+    signed_payload = {
+        "iat": now,
+        "exp": now + timedelta(minutes=5),
+        **payload,
+    }
+    return jwt.encode(signed_payload, "phase6-secret-key-with-32-bytes!!", algorithm="HS256")
 
 
 def test_phase_six_realtime_constants_are_canonical() -> None:
@@ -90,6 +106,21 @@ def test_phase_six_tables_are_registered() -> None:
         "occurred_at",
         "created_at",
     }
+    assert tuple(PlatformRuntimeEvent.__table__.c.source_kind.type.enums) == ("platform",)
+    event_foreign_keys = {
+        (
+            tuple(column.name for column in constraint.columns),
+            tuple(element.column.name for element in constraint.elements),
+            tuple(element.column.table.name for element in constraint.elements),
+        )
+        for constraint in PlatformRuntimeEvent.__table__.constraints
+        if isinstance(constraint, ForeignKeyConstraint)
+    }
+    assert (
+        ("camera_id", "stream_session_id"),
+        ("camera_id", "id"),
+        ("stream_sessions", "stream_sessions"),
+    ) in event_foreign_keys
 
 
 def test_phase_six_ws_ticket_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -120,6 +151,45 @@ def test_phase_six_media_ticket_round_trip(monkeypatch: pytest.MonkeyPatch) -> N
     assert payload.stream_session_id == 11
 
 
+@pytest.mark.parametrize(("claim_name", "claim_value"), [("sub", "operator-seven"), ("sub", [])])
+def test_phase_six_ws_ticket_rejects_malformed_signed_subject(
+    monkeypatch: pytest.MonkeyPatch, claim_name: str, claim_value: object
+) -> None:
+    ticket = encode_signed_ticket(
+        monkeypatch,
+        {
+            claim_name: claim_value,
+            "aud": "realtime-ws",
+        },
+    )
+
+    with pytest.raises(jwt.InvalidTokenError):
+        decode_ws_ticket(ticket)
+
+
+@pytest.mark.parametrize(
+    ("claim_name", "claim_value"),
+    [("sub", "operator-seven"), ("camera_id", "camera-three"), ("stream_session_id", "session-eleven")],
+)
+def test_phase_six_media_ticket_rejects_malformed_signed_numeric_claims(
+    monkeypatch: pytest.MonkeyPatch, claim_name: str, claim_value: object
+) -> None:
+    ticket = encode_signed_ticket(
+        monkeypatch,
+        {
+            "sub": "7",
+            "aud": "realtime-media",
+            "camera_id": 3,
+            "profile": "tile",
+            "stream_session_id": 11,
+            claim_name: claim_value,
+        },
+    )
+
+    with pytest.raises(jwt.InvalidTokenError):
+        decode_media_ticket(ticket)
+
+
 def test_phase_six_tickets_require_auth_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_phase_six_env(monkeypatch)
 
@@ -141,6 +211,14 @@ def test_phase_six_migration_creates_realtime_tables(
         inspector = inspect(engine)
         preference_columns = {column["name"] for column in inspector.get_columns("realtime_operator_preferences")}
         event_columns = {column["name"] for column in inspector.get_columns("platform_runtime_events")}
+        event_foreign_keys = {
+            (
+                tuple(foreign_key["constrained_columns"]),
+                tuple(foreign_key["referred_columns"]),
+                foreign_key["referred_table"],
+            )
+            for foreign_key in inspector.get_foreign_keys("platform_runtime_events")
+        }
 
         assert {
             "user_id",
@@ -166,5 +244,146 @@ def test_phase_six_migration_creates_realtime_tables(
             "occurred_at",
             "created_at",
         } <= event_columns
+        assert (
+            ("camera_id", "stream_session_id"),
+            ("camera_id", "id"),
+            "stream_sessions",
+        ) in event_foreign_keys
+    finally:
+        engine.dispose()
+
+
+def test_phase_six_migration_rejects_non_platform_event_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clear_phase_six_env(monkeypatch)
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase6_realtime_invalid_source.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    command.upgrade(build_alembic_config(), "head")
+
+    engine = build_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO platform_runtime_events (
+                        id,
+                        camera_id,
+                        stream_session_id,
+                        event_type,
+                        source_kind,
+                        severity,
+                        title,
+                        detail,
+                        focus_recommended,
+                        focus_reason,
+                        occurred_at
+                    )
+                    VALUES (
+                        1,
+                        NULL,
+                        NULL,
+                        'recorder_stale',
+                        'result',
+                        'warning',
+                        'Recorder stale',
+                        'unexpected result source',
+                        0,
+                        NULL,
+                        '2026-03-30 08:30:05+00:00'
+                    )
+                    """
+                )
+            )
+    except IntegrityError:
+        pass
+    else:
+        pytest.fail("platform_runtime_events.source_kind accepted a non-platform value")
+    finally:
+        engine.dispose()
+
+
+def test_phase_six_migration_rejects_mismatched_camera_and_stream_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clear_phase_six_env(monkeypatch)
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase6_realtime_mismatched_camera_session.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    command.upgrade(build_alembic_config(), "head")
+
+    engine = build_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO cameras (id, slug, name, source_type, source_uri, status)
+                    VALUES
+                        (1, 'cam-01', 'Camera 01', 'file', 'runtime/demo/streams/cam-01.mp4', 'idle'),
+                        (2, 'cam-02', 'Camera 02', 'file', 'runtime/demo/streams/cam-02.mp4', 'idle')
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO stream_sessions (
+                        id,
+                        camera_id,
+                        status,
+                        health_state,
+                        reconnect_attempts,
+                        reconnect_backoff_seconds,
+                        normalized_source
+                    )
+                    VALUES (
+                        10,
+                        1,
+                        'running',
+                        'healthy',
+                        0,
+                        5,
+                        '{"source_type":"file"}'
+                    )
+                    """
+                )
+            )
+
+            with pytest.raises(IntegrityError):
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO platform_runtime_events (
+                            id,
+                            camera_id,
+                            stream_session_id,
+                            event_type,
+                            source_kind,
+                            severity,
+                            title,
+                            detail,
+                            focus_recommended,
+                            focus_reason,
+                            occurred_at
+                        )
+                        VALUES (
+                            1,
+                            2,
+                            10,
+                            'recorder_stale',
+                            'platform',
+                            'warning',
+                            'Recorder stale',
+                            'camera/session mismatch',
+                            0,
+                            NULL,
+                            '2026-03-30 08:30:05+00:00'
+                        )
+                        """
+                    )
+                )
     finally:
         engine.dispose()

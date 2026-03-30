@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum, ForeignKey, ForeignKeyConstraint, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from apps.api.db.base import Base
-from apps.api.realtime import REALTIME_EVENT_SEVERITIES, REALTIME_EVENT_SOURCES, REALTIME_FOCUS_MODES
+from apps.api.realtime import (
+    PLATFORM_RUNTIME_EVENT_SOURCES,
+    REALTIME_EVENT_SEVERITIES,
+    REALTIME_FOCUS_MODES,
+)
 
 realtime_focus_mode_enum = Enum(
     *REALTIME_FOCUS_MODES,
@@ -15,9 +19,9 @@ realtime_focus_mode_enum = Enum(
     create_constraint=True,
     validate_strings=True,
 )
-realtime_event_source_enum = Enum(
-    *REALTIME_EVENT_SOURCES,
-    name="realtime_event_source",
+platform_runtime_event_source_enum = Enum(
+    *PLATFORM_RUNTIME_EVENT_SOURCES,
+    name="platform_runtime_event_source",
     native_enum=False,
     create_constraint=True,
     validate_strings=True,
@@ -54,16 +58,24 @@ class RealtimeOperatorPreference(Base):
 
 class PlatformRuntimeEvent(Base):
     __tablename__ = "platform_runtime_events"
+    __table_args__ = (
+        CheckConstraint(
+            "stream_session_id IS NULL OR camera_id IS NOT NULL",
+            name="platform_runtime_events_stream_session_requires_camera",
+        ),
+        ForeignKeyConstraint(
+            ["camera_id", "stream_session_id"],
+            ["stream_sessions.camera_id", "stream_sessions.id"],
+            ondelete="CASCADE",
+            name="fk_platform_runtime_events_camera_stream_session",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     camera_id: Mapped[int | None] = mapped_column(ForeignKey("cameras.id", ondelete="CASCADE"), nullable=True, index=True)
-    stream_session_id: Mapped[int | None] = mapped_column(
-        ForeignKey("stream_sessions.id", ondelete="CASCADE"),
-        nullable=True,
-        index=True,
-    )
+    stream_session_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    source_kind: Mapped[str] = mapped_column(realtime_event_source_enum, nullable=False)
+    source_kind: Mapped[str] = mapped_column(platform_runtime_event_source_enum, nullable=False)
     severity: Mapped[str] = mapped_column(realtime_event_severity_enum, nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     detail: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -77,6 +89,6 @@ __all__ = [
     "PlatformRuntimeEvent",
     "RealtimeOperatorPreference",
     "realtime_event_severity_enum",
-    "realtime_event_source_enum",
+    "platform_runtime_event_source_enum",
     "realtime_focus_mode_enum",
 ]

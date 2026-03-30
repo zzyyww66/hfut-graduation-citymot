@@ -4,7 +4,7 @@ from alembic import op
 import sqlalchemy as sa
 
 REALTIME_FOCUS_MODES = ("manual_locked", "manual_with_auto_follow", "auto_follow")
-REALTIME_EVENT_SOURCES = ("result", "platform")
+PLATFORM_RUNTIME_EVENT_SOURCES = ("platform",)
 REALTIME_EVENT_SEVERITIES = ("info", "warning", "critical")
 
 revision = "20260330_0008"
@@ -49,8 +49,8 @@ def upgrade() -> None:
         sa.Column(
             "source_kind",
             sa.Enum(
-                *REALTIME_EVENT_SOURCES,
-                name="realtime_event_source",
+                *PLATFORM_RUNTIME_EVENT_SOURCES,
+                name="platform_runtime_event_source",
                 native_enum=False,
                 create_constraint=True,
                 validate_strings=True,
@@ -74,8 +74,17 @@ def upgrade() -> None:
         sa.Column("focus_reason", sa.String(length=255), nullable=True),
         sa.Column("occurred_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),
+        sa.CheckConstraint(
+            "stream_session_id IS NULL OR camera_id IS NOT NULL",
+            name="platform_runtime_events_stream_session_requires_camera",
+        ),
         sa.ForeignKeyConstraint(["camera_id"], ["cameras.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["stream_session_id"], ["stream_sessions.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(
+            ["camera_id", "stream_session_id"],
+            ["stream_sessions.camera_id", "stream_sessions.id"],
+            name="fk_platform_runtime_events_camera_stream_session",
+            ondelete="CASCADE",
+        ),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(

@@ -32,6 +32,13 @@ def _algorithm() -> str:
     return get_settings().auth_algorithm
 
 
+def _coerce_int_claim(value: object, *, claim_name: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise jwt.InvalidTokenError(f"Realtime ticket has invalid {claim_name}") from exc
+
+
 def _decode_ticket(token: str, *, audience: str) -> TicketPayload:
     payload = jwt.decode(
         token,
@@ -48,10 +55,12 @@ def _decode_ticket(token: str, *, audience: str) -> TicketPayload:
     stream_session_id = payload.get("stream_session_id")
     return TicketPayload(
         audience=str(payload["aud"]),
-        user_id=int(subject),
-        camera_id=None if camera_id is None else int(camera_id),
+        user_id=_coerce_int_claim(subject, claim_name="sub"),
+        camera_id=None if camera_id is None else _coerce_int_claim(camera_id, claim_name="camera_id"),
         profile=None if payload.get("profile") is None else str(payload["profile"]),
-        stream_session_id=None if stream_session_id is None else int(stream_session_id),
+        stream_session_id=None
+        if stream_session_id is None
+        else _coerce_int_claim(stream_session_id, claim_name="stream_session_id"),
     )
 
 
