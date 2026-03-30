@@ -170,6 +170,25 @@ def build_camera_ingest_payload(
     return payload
 
 
+def build_empty_camera_ingest_payload(
+    *,
+    camera_id: int,
+    camera_slug: str,
+    stream_session_id: int,
+    frame_timestamp_ms: int,
+    batch_sequence: int,
+) -> dict[str, object]:
+    payload = build_ingest_payload(
+        camera_id,
+        stream_session_id,
+        batch_sequence=batch_sequence,
+    )
+    payload["camera_slug"] = camera_slug
+    payload["frames"][0]["frame_timestamp_ms"] = frame_timestamp_ms
+    payload["frames"][0]["events"] = []
+    return payload
+
+
 def insert_platform_runtime_event(
     *,
     camera_id: int | None,
@@ -241,6 +260,53 @@ def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_han
     assert sum(1 for item in body["media"] if item["profile"] == "tile") == len(body["channels"]) - 1
     assert {item["camera_id"] for item in body["media"]} == set(camera_ids)
     assert isinstance(body["ws_ticket"], str) and body["ws_ticket"]
+
+
+def test_realtime_dashboard_snapshot_keeps_sparse_recent_result_event_after_many_newer_empty_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    event_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=build_camera_ingest_payload(
+            camera_id=camera_id,
+            camera_slug="demo-01",
+            stream_session_id=stream_session_id,
+            frame_timestamp_ms=1000,
+            batch_sequence=1,
+            event_type="alignment_warning",
+            title="Alignment warning",
+            detail="Sparse warning event that should survive later empty frames",
+        ),
+    )
+    assert event_response.status_code == 202
+
+    for batch_sequence in range(2, 108):
+        empty_response = client.post(
+            "/api/v1/results/ingest/batches",
+            headers=EDGE_HEADERS,
+            json=build_empty_camera_ingest_payload(
+                camera_id=camera_id,
+                camera_slug="demo-01",
+                stream_session_id=stream_session_id,
+                frame_timestamp_ms=1000 + (batch_sequence * 40),
+                batch_sequence=batch_sequence,
+            ),
+        )
+        assert empty_response.status_code == 202
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    result_event = next(
+        event
+        for event in body["events"]
+        if event["source_kind"] == "result" and event["detail"] == "Sparse warning event that should survive later empty frames"
+    )
+    assert result_event["camera_id"] == camera_id
 
 
 def test_realtime_dashboard_snapshot_persists_auto_focus_state_across_repeated_snapshots(
@@ -340,6 +406,31 @@ def test_realtime_dashboard_snapshot_includes_global_platform_runtime_events(
     assert global_platform_event["title"] == "System warning"
 
 
+def test_realtime_focus_patch_rejects_manual_modes_without_camera_id(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    response = client.patch(
+        "/api/v1/realtime/focus",
+        headers=headers,
+        json={"mode": "manual_locked", "auto_follow_enabled": False},
+    )
+
+    assert response.status_code == 422
+    assert "camera_id" in str(response.json())
+
+    auto_follow_with_camera_response = client.patch(
+        "/api/v1/realtime/focus",
+        headers=headers,
+        json={"mode": "auto_follow", "camera_id": 1, "auto_follow_enabled": True},
+    )
+
+    assert auto_follow_with_camera_response.status_code == 422
+    assert "camera_id" in str(auto_follow_with_camera_response.json())
+
+
 def test_realtime_focus_patch_persists_operator_preference(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -376,6 +467,53 @@ def test_realtime_focus_patch_persists_operator_preference(
     assert preference.locked_camera_id == camera_id
     assert preference.last_manual_camera_id == camera_id
     assert preference.auto_follow_enabled is True
+
+
+def test_realtime_auto_follow_patch_returns_state_consistent_with_followup_dashboard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    manual_response = client.patch(
+        "/api/v1/realtime/focus",
+        headers=headers,
+        json={"mode": "manual_locked", "camera_id": camera_id, "auto_follow_enabled": False},
+    )
+    assert manual_response.status_code == 200
+
+    with SessionLocal() as session:
+        operator_user_id = session.scalar(select(User.id).where(User.email == "operator@citymot.io"))
+        manual_preference = session.scalar(
+            select(RealtimeOperatorPreference).where(RealtimeOperatorPreference.user_id == operator_user_id)
+        )
+
+    assert manual_preference is not None
+    last_manual_override_at = manual_preference.last_manual_override_at
+    assert last_manual_override_at is not None
+
+    auto_follow_response = client.patch(
+        "/api/v1/realtime/focus",
+        headers=headers,
+        json={"mode": "auto_follow", "auto_follow_enabled": True},
+    )
+
+    assert auto_follow_response.status_code == 200
+    auto_follow_body = auto_follow_response.json()
+
+    dashboard_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert dashboard_response.status_code == 200
+    dashboard_body = dashboard_response.json()
+    assert auto_follow_body["mode"] == dashboard_body["focus"]["mode"]
+    assert auto_follow_body["camera_id"] == dashboard_body["focus"]["camera_id"]
+    assert auto_follow_body["cooldown_active"] == dashboard_body["focus"]["cooldown_active"]
+
+    with SessionLocal() as session:
+        auto_follow_preference = session.scalar(
+            select(RealtimeOperatorPreference).where(RealtimeOperatorPreference.user_id == operator_user_id)
+        )
+
+    assert auto_follow_preference is not None
+    assert auto_follow_preference.last_manual_override_at == last_manual_override_at
 
 
 def test_realtime_overlay_proxy_uses_phase_five_result_window(

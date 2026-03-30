@@ -150,23 +150,7 @@ def _persist_effective_focus_state(
 
 def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnapshotRead:
     now = datetime.now(UTC)
-    cameras = list_cameras(db)
-    camera_ids = [camera.id for camera in cameras]
-    runtime_manager = get_ingestion_runtime_manager()
-    result_snapshots = {
-        camera_id: runtime_manager.get_result_snapshot(camera_id)
-        for camera_id in camera_ids
-    }
-    result_statuses = {
-        item.camera_id: item
-        for item in list_camera_result_statuses(db, camera_ids, result_snapshots)
-    }
-    active_sessions_by_camera = {
-        stream_session.camera_id: stream_session
-        for stream_session in list_stream_sessions(db)
-        if stream_session.stopped_at is None
-    }
-    events = list_recent_realtime_events(db, camera_ids=camera_ids)
+    cameras, result_statuses, active_sessions_by_camera, events = _load_dashboard_context(db)
     focus = resolve_focus_state(
         db,
         user_id=user_id,
@@ -198,6 +182,29 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
         server_time=now,
         ws_ticket=issue_ws_ticket(user_id=user_id),
     )
+
+
+def _load_dashboard_context(
+    db: Session,
+) -> tuple[list[Camera], dict[int, CameraResultStatusRead], dict[int, StreamSession], list[RealtimeEventRead]]:
+    cameras = list_cameras(db)
+    camera_ids = [camera.id for camera in cameras]
+    runtime_manager = get_ingestion_runtime_manager()
+    result_snapshots = {
+        camera_id: runtime_manager.get_result_snapshot(camera_id)
+        for camera_id in camera_ids
+    }
+    result_statuses = {
+        item.camera_id: item
+        for item in list_camera_result_statuses(db, camera_ids, result_snapshots)
+    }
+    active_sessions_by_camera = {
+        stream_session.camera_id: stream_session
+        for stream_session in list_stream_sessions(db)
+        if stream_session.stopped_at is None
+    }
+    events = list_recent_realtime_events(db, camera_ids=camera_ids)
+    return cameras, result_statuses, active_sessions_by_camera, events
 
 
 def resolve_focus_state(
@@ -363,31 +370,46 @@ def _list_recent_result_events(
     if not camera_ids or limit <= 0:
         return []
 
-    frame_rows = db.scalars(
-        select(FrameResult)
-        .where(FrameResult.camera_id.in_(camera_ids))
-        .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
-        .limit(limit * 4)
-    ).all()
-
     events: list[RealtimeEventRead] = []
-    for frame_row in frame_rows:
-        raw_events = frame_row.raw_events or []
-        for index, event in enumerate(raw_events):
-            events.append(
-                RealtimeEventRead(
-                    event_id=f"result-{frame_row.id}-{index}",
-                    camera_id=frame_row.camera_id,
-                    event_type=str(event.get("event_type", "result_event")),
-                    source_kind="result",
-                    severity=_normalize_result_event_severity(event),
-                    occurred_at=_normalize_utc(frame_row.absolute_timestamp),
-                    title=str(event.get("title") or event.get("event_type") or "Result event"),
-                    detail=None if event.get("detail") is None else str(event["detail"]),
-                    focus_recommended=bool(event.get("focus_recommended", False)),
-                    focus_reason=None if event.get("focus_reason") is None else str(event["focus_reason"]),
+    frame_batch_size = max(limit * 4, 100)
+    offset = 0
+
+    while len(events) < limit:
+        frame_rows = db.scalars(
+            select(FrameResult)
+            .where(FrameResult.camera_id.in_(camera_ids))
+            .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
+            .offset(offset)
+            .limit(frame_batch_size)
+        ).all()
+        if not frame_rows:
+            break
+
+        for frame_row in frame_rows:
+            raw_events = frame_row.raw_events or []
+            for index, event in enumerate(raw_events):
+                events.append(
+                    RealtimeEventRead(
+                        event_id=f"result-{frame_row.id}-{index}",
+                        camera_id=frame_row.camera_id,
+                        event_type=str(event.get("event_type", "result_event")),
+                        source_kind="result",
+                        severity=_normalize_result_event_severity(event),
+                        occurred_at=_normalize_utc(frame_row.absolute_timestamp),
+                        title=str(event.get("title") or event.get("event_type") or "Result event"),
+                        detail=None if event.get("detail") is None else str(event["detail"]),
+                        focus_recommended=bool(event.get("focus_recommended", False)),
+                        focus_reason=None if event.get("focus_reason") is None else str(event["focus_reason"]),
+                    )
                 )
-            )
+                if len(events) >= limit:
+                    break
+            if len(events) >= limit:
+                break
+
+        if len(frame_rows) < frame_batch_size:
+            break
+        offset += frame_batch_size
 
     events.sort(key=lambda item: (item.occurred_at, item.event_id), reverse=True)
     return events[:limit]
@@ -452,22 +474,23 @@ def update_focus_preference(
 
     now = datetime.now(UTC)
     preference.focus_mode = payload.mode
-    preference.locked_camera_id = payload.camera_id
-    preference.last_manual_camera_id = payload.camera_id
     preference.auto_follow_enabled = payload.auto_follow_enabled
-    preference.last_manual_override_at = now
-    preference.last_focus_changed_at = now
+    if payload.camera_id is not None:
+        preference.locked_camera_id = payload.camera_id
+        preference.last_manual_camera_id = payload.camera_id
+        preference.last_manual_override_at = now
+        preference.last_focus_changed_at = now
     db.add(preference)
     db.commit()
 
-    return RealtimeFocusStateRead(
-        mode=preference.focus_mode,
-        camera_id=payload.camera_id,
-        locked_camera_id=preference.locked_camera_id,
-        return_camera_id=preference.last_manual_camera_id,
-        auto_follow_enabled=preference.auto_follow_enabled,
-        last_switch_reason="operator:focus_patch",
-        cooldown_active=False,
+    cameras, result_statuses, _active_sessions_by_camera, events = _load_dashboard_context(db)
+    return resolve_focus_state(
+        db,
+        user_id=user_id,
+        cameras=cameras,
+        result_statuses=result_statuses,
+        recent_events=events,
+        now=datetime.now(UTC),
     )
 
 

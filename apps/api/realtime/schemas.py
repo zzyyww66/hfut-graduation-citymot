@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 class RealtimeChannelSummaryRead(BaseModel):
@@ -68,3 +68,10 @@ class RealtimeFocusUpdate(BaseModel):
     camera_id: int | None = None
     auto_follow_enabled: bool = True
 
+    @model_validator(mode="after")
+    def validate_mode_specific_camera_id(self) -> "RealtimeFocusUpdate":
+        if self.mode in {"manual_locked", "manual_with_auto_follow"} and self.camera_id is None:
+            raise ValueError("camera_id is required for manual focus modes")
+        if self.mode == "auto_follow" and self.camera_id is not None:
+            raise ValueError("camera_id must be omitted for auto_follow mode")
+        return self
