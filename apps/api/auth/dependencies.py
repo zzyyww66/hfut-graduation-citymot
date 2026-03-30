@@ -1,6 +1,7 @@
 from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from secrets import compare_digest
 from typing import Any
 
 import jwt
@@ -12,8 +13,10 @@ from apps.api.auth.security import AuthConfigurationError, decode_access_token
 from apps.api.auth.service import collect_permissions, get_user_by_id
 from apps.api.db.models.auth import User
 from apps.api.db.session import SessionLocal
+from apps.api.settings import get_settings
 
 bearer = HTTPBearer(auto_error=False)
+edge_ingest_bearer = HTTPBearer(auto_error=False)
 BEARER_CHALLENGE = "Bearer"
 
 
@@ -97,6 +100,21 @@ def get_current_user(session: AuthenticatedSession = Depends(get_current_auth_se
     """Resolve the active user from a bearer token."""
 
     return session.user
+
+
+def require_edge_ingest_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(edge_ingest_bearer),
+) -> str:
+    """Validate the dedicated edge-ingest bearer token."""
+
+    if credentials is None:
+        raise _unauthorized("Not authenticated")
+
+    expected_token = get_settings().edge_ingest_token.get_secret_value()
+    if not compare_digest(credentials.credentials, expected_token):
+        raise _unauthorized("Invalid edge ingest token")
+
+    return credentials.credentials
 
 
 def require_permission(permission_slug: str):
