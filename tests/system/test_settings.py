@@ -76,6 +76,35 @@ def test_phase_five_result_settings_defaults_ignore_env_file(monkeypatch, tmp_pa
     assert settings.edge_ingest_token.get_secret_value() == "dev-phase5-edge-token"
 
 
+def test_phase_six_realtime_settings_defaults(monkeypatch, tmp_path) -> None:
+    clear_citymot_env(monkeypatch)
+    monkeypatch.delenv("CITYMOT_REALTIME_HLS_ROOT", raising=False)
+    monkeypatch.delenv("CITYMOT_REALTIME_WS_TICKET_TTL_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_REALTIME_MEDIA_TICKET_TTL_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_REALTIME_EVENT_LIMIT", raising=False)
+    monkeypatch.delenv("CITYMOT_REALTIME_HLS_SEGMENT_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH", raising=False)
+    monkeypatch.delenv("CITYMOT_REALTIME_HLS_TILE_WIDTH", raising=False)
+    monkeypatch.delenv("CITYMOT_REALTIME_HLS_TILE_HEIGHT", raising=False)
+    monkeypatch.delenv("CITYMOT_REALTIME_HLS_PRIMARY_WIDTH", raising=False)
+    monkeypatch.delenv("CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("CITYMOT_REALTIME_EVENT_LIMIT=99\n", encoding="utf-8")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.realtime_hls_root == Path("runtime/hls")
+    assert settings.realtime_ws_ticket_ttl_seconds == 30
+    assert settings.realtime_media_ticket_ttl_seconds == 120
+    assert settings.realtime_event_limit == 25
+    assert settings.realtime_hls_segment_seconds == 2
+    assert settings.realtime_hls_playlist_length == 6
+    assert settings.realtime_hls_tile_width == 480
+    assert settings.realtime_hls_tile_height == 270
+    assert settings.realtime_hls_primary_width == 1280
+    assert settings.realtime_hls_primary_height == 720
+
+
 def test_settings_honor_citymot_env_overrides(monkeypatch, tmp_path):
     clear_citymot_env(monkeypatch)
     monkeypatch.chdir(tmp_path)

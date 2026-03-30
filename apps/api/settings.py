@@ -4,6 +4,18 @@ from pathlib import Path
 from pydantic import EmailStr, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from apps.api.realtime import (
+    DEFAULT_REALTIME_EVENT_LIMIT,
+    DEFAULT_REALTIME_HLS_PLAYLIST_LENGTH,
+    DEFAULT_REALTIME_HLS_PRIMARY_HEIGHT,
+    DEFAULT_REALTIME_HLS_PRIMARY_WIDTH,
+    DEFAULT_REALTIME_HLS_SEGMENT_SECONDS,
+    DEFAULT_REALTIME_HLS_TILE_HEIGHT,
+    DEFAULT_REALTIME_HLS_TILE_WIDTH,
+    DEFAULT_REALTIME_MEDIA_TICKET_TTL_SECONDS,
+    DEFAULT_REALTIME_WS_TICKET_TTL_SECONDS,
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -24,6 +36,16 @@ class Settings(BaseSettings):
     result_replay_tick_seconds: float = Field(default=0.25, gt=0)
     edge_ingest_api_base_url: str = "http://127.0.0.1:8000/api/v1"
     edge_ingest_token: SecretStr = SecretStr("dev-phase5-edge-token")
+    realtime_hls_root: Path = Field(default_factory=lambda: Path("runtime/hls"))
+    realtime_ws_ticket_ttl_seconds: int = Field(default=DEFAULT_REALTIME_WS_TICKET_TTL_SECONDS, gt=0)
+    realtime_media_ticket_ttl_seconds: int = Field(default=DEFAULT_REALTIME_MEDIA_TICKET_TTL_SECONDS, gt=0)
+    realtime_event_limit: int = Field(default=DEFAULT_REALTIME_EVENT_LIMIT, gt=0)
+    realtime_hls_segment_seconds: int = Field(default=DEFAULT_REALTIME_HLS_SEGMENT_SECONDS, gt=0)
+    realtime_hls_playlist_length: int = Field(default=DEFAULT_REALTIME_HLS_PLAYLIST_LENGTH, gt=1)
+    realtime_hls_tile_width: int = Field(default=DEFAULT_REALTIME_HLS_TILE_WIDTH, gt=0)
+    realtime_hls_tile_height: int = Field(default=DEFAULT_REALTIME_HLS_TILE_HEIGHT, gt=0)
+    realtime_hls_primary_width: int = Field(default=DEFAULT_REALTIME_HLS_PRIMARY_WIDTH, gt=0)
+    realtime_hls_primary_height: int = Field(default=DEFAULT_REALTIME_HLS_PRIMARY_HEIGHT, gt=0)
     ui_origin: str = "http://localhost:5173"
     timezone: str = "UTC"
     rtsp_connect_timeout_seconds: int = Field(default=10, gt=0)
