@@ -7,19 +7,32 @@ from dataclasses import dataclass, field
 from apps.api.realtime.schemas import RealtimeEventRead, RealtimeFocusStateRead
 
 RealtimeHubMessage = dict[str, object]
+REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE = 32
 _QUEUE_CLOSE_SENTINEL = object()
 
 
 @dataclass(eq=False, slots=True)
 class RealtimeEventSubscription:
     user_id: int
-    _messages: queue.Queue[RealtimeHubMessage | object] = field(default_factory=queue.Queue)
+    _messages: queue.Queue[RealtimeHubMessage | object] = field(
+        default_factory=lambda: queue.Queue(maxsize=REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE)
+    )
     _closed: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def _enqueue_with_overflow(self, message: RealtimeHubMessage | object) -> None:
+        if self._messages.full():
+            try:
+                self._messages.get_nowait()
+            except queue.Empty:
+                pass
+        self._messages.put_nowait(message)
 
     def publish(self, message: RealtimeHubMessage) -> None:
-        if self._closed:
-            return
-        self._messages.put(message)
+        with self._lock:
+            if self._closed:
+                return
+            self._enqueue_with_overflow(message)
 
     def get(self) -> RealtimeHubMessage | None:
         message = self._messages.get()
@@ -28,10 +41,11 @@ class RealtimeEventSubscription:
         return message
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._messages.put(_QUEUE_CLOSE_SENTINEL)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._enqueue_with_overflow(_QUEUE_CLOSE_SENTINEL)
 
 
 class RealtimeEventHub:
@@ -143,6 +157,7 @@ def publish_overlay_updated(
 
 
 __all__ = [
+    "REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE",
     "RealtimeEventHub",
     "RealtimeEventSubscription",
     "RealtimeHubMessage",

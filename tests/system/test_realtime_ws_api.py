@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from apps.api.realtime.event_hub import reset_realtime_event_hub
+from apps.api.realtime.event_hub import get_realtime_event_hub, reset_realtime_event_hub
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from tests.system.test_realtime_api import build_operator_client
@@ -127,3 +127,25 @@ def test_realtime_websocket_rejects_invalid_ticket(
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/api/v1/realtime/ws?ticket=invalid-ticket"):
             pass
+
+
+def test_realtime_event_hub_bounds_subscription_backlog_and_drops_oldest_messages() -> None:
+    hub = get_realtime_event_hub()
+    subscription = hub.subscribe(user_id=99)
+    queue_size = 32
+    overflow = 5
+
+    try:
+        for sequence in range(queue_size + overflow):
+            hub.publish({"type": "event.created", "sequence": sequence}, user_id=99)
+
+        assert subscription._messages.qsize() == queue_size
+
+        messages = [
+            subscription._messages.get_nowait()
+            for _ in range(queue_size)
+        ]
+    finally:
+        hub.unsubscribe(subscription)
+
+    assert [message["sequence"] for message in messages] == list(range(overflow, overflow + queue_size))
