@@ -10,6 +10,7 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 mkdir -p runtime/recordings
+mkdir -p runtime/demo/results
 
 echo "Starting PostgreSQL and Redis and waiting for readiness..."
 docker compose -f compose.system.yml up -d --wait postgres redis

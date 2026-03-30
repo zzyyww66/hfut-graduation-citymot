@@ -44,6 +44,12 @@ def test_env_template_declares_exact_system_defaults() -> None:
         "CITYMOT_RECORDING_RETENTION_DAYS=7",
         "CITYMOT_RECORDING_HEALTH_STALE_SECONDS=30",
         "CITYMOT_SIMULATED_EDGE_ROOT=runtime/demo/streams",
+        "CITYMOT_RESULTS_ROOT=runtime/demo/results",
+        "CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json",
+        "CITYMOT_RESULT_REPLAY_BATCH_SIZE=12",
+        "CITYMOT_RESULT_REPLAY_TICK_SECONDS=0.25",
+        "CITYMOT_EDGE_INGEST_API_BASE_URL=http://127.0.0.1:8000/api/v1",
+        "CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token",
         "CITYMOT_UI_ORIGIN=http://localhost:5173",
         "CITYMOT_TIMEZONE=UTC",
     } <= lines
@@ -55,6 +61,7 @@ def test_start_system_script_uses_preflight_wait_and_env_driven_flow() -> None:
     assert 'command -v docker >/dev/null 2>&1' in script
     assert 'docker compose -f compose.system.yml up -d --wait postgres redis' in script
     assert 'mkdir -p runtime/recordings' in script
+    assert 'mkdir -p runtime/demo/results' in script
     assert 'echo "  cp .env.system.example .env"' in script
     assert 'echo "  uv sync --all-extras --all-groups"' in script
     assert 'echo "  uv run alembic upgrade head"' in script
@@ -101,6 +108,22 @@ def test_readme_documents_phase_four_recording_workflow() -> None:
     assert "Recording health and recent segments now surface inside `/devices`." in readme
     assert "Use the inline time-range query to inspect indexed segments and explicit gaps." in readme
     assert "RTSP remains contract-only for persisted recording segments in Phase 4." in readme
+
+
+def test_readme_documents_phase_five_result_replay_workflow() -> None:
+    readme = Path("README.md").read_text(encoding="utf-8")
+
+    assert "## Phase 5 Structured Result Replay Workflow" in readme
+    assert "CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json" in readme
+    assert "CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token" in readme
+    assert (
+        "Open `/realtime` to verify replay dataset status, last successful ingest time, "
+        "duplicate deliveries, latest channel error, and recent overlay output."
+    ) in readme
+    assert (
+        'curl -H "Authorization: Bearer <access-token>" '
+        '"http://localhost:8000/api/v1/results/statuses?camera_ids=1"'
+    ) in readme
 
 
 def test_spec_freezes_phase_one_tracking_baseline_to_dual_tuned() -> None:

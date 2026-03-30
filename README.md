@@ -133,6 +133,20 @@ Use the inline time-range query to inspect indexed segments and explicit gaps.
 4. Treat `failed` or `partial` segments as degraded recording coverage rather than continuous history.
 5. RTSP remains contract-only for persisted recording segments in Phase 4.
 
+## Phase 5 Structured Result Replay Workflow
+
+1. Put the active replay manifest and per-camera JSONL outputs under `runtime/demo/results`.
+2. Keep the manifest camera slugs aligned with the platform cameras, for example `demo-01` through `demo-16`.
+3. Set `CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json` in `.env`.
+4. Keep `CITYMOT_EDGE_INGEST_API_BASE_URL=http://127.0.0.1:8000/api/v1` and `CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token` aligned between the API runtime and the simulated replay publisher.
+5. Start the API and web shells, then start simulated-edge camera sessions from `/devices`.
+6. Open `/realtime` to verify replay dataset status, last successful ingest time, duplicate deliveries, latest channel error, and recent overlay output.
+7. Query the protected result status API directly when needed:
+
+```bash
+curl -H "Authorization: Bearer <access-token>" "http://localhost:8000/api/v1/results/statuses?camera_ids=1"
+```
+
 ## Phase 1 Frozen Defaults
 
 - Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_dual_tuned.yaml`.
