@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_edge_ingest_token, require_permission
 from apps.api.db.models import AnalysisResultVersion, Camera
+from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.results.schemas import (
     CameraResultStatusRead,
     ResultIngestBatchCreate,
@@ -65,10 +66,15 @@ def get_result_statuses(
 ) -> list[CameraResultStatusRead]:
     _require_cameras_exist(db, camera_ids)
     _require_result_version_exists(db, result_version_id)
+    runtime_manager = get_ingestion_runtime_manager()
+    runtime_snapshots = {
+        camera_id: runtime_manager.get_result_snapshot(camera_id)
+        for camera_id in camera_ids
+    }
     return list_camera_result_statuses(
         db,
         camera_ids,
-        {},
+        runtime_snapshots,
         result_version_id=result_version_id,
     )
 

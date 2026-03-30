@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -290,6 +291,50 @@ def test_result_query_routes_require_realtime_view_permission_and_return_version
     assert overlay.status_code == 200
     assert overlay.json()["result_version_slug"] == "offline-v1"
     assert overlay.json()["frames"][0]["tracks"][0]["track_id"] == 11
+
+
+def test_result_statuses_include_runtime_snapshot_fields_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_EDGE_INGEST_TOKEN", "phase5-edge-token")
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id = seed_result_targets()
+
+    accepted = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=build_ingest_payload(camera_id, stream_session_id),
+    )
+    assert accepted.status_code == 202
+
+    class RuntimeManagerStub:
+        @staticmethod
+        def get_result_snapshot(requested_camera_id: int):
+            assert requested_camera_id == camera_id
+            return SimpleNamespace(
+                dataset_slug="city-demo-runtime",
+                replay_state="running",
+                publisher_active=True,
+                last_publish_error="runtime warning",
+            )
+
+    monkeypatch.setattr(
+        "apps.api.routes.results.get_ingestion_runtime_manager",
+        lambda: RuntimeManagerStub(),
+    )
+
+    response = client.get(
+        "/api/v1/results/statuses",
+        headers=bearer_headers(access_token),
+        params={"camera_ids": camera_id},
+    )
+
+    assert response.status_code == 200
+    assert response.json()[0]["dataset_slug"] == "city-demo-runtime"
+    assert response.json()[0]["replay_state"] == "running"
+    assert response.json()[0]["publisher_active"] is True
+    assert response.json()[0]["latest_error"] == "runtime warning"
 
 
 def test_result_statuses_reject_unknown_camera_ids(

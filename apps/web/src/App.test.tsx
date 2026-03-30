@@ -160,6 +160,9 @@ describe("frontend auth shell", () => {
       }
 
       if (url.includes("/results/cameras/44/overlay")) {
+        expect(url).toContain("start=");
+        expect(url).toContain("end=");
+        expect(url).toContain("result_version_id=1");
         return jsonResponse({
           camera_id: 44,
           result_version_id: 1,

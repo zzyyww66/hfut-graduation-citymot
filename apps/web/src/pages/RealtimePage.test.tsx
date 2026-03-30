@@ -87,6 +87,9 @@ test("realtime page shows last ingest time, duplicate counters, and channel erro
         ]);
       }
       if (url.includes("/results/cameras/1/overlay")) {
+        expect(url).toContain("start=");
+        expect(url).toContain("end=");
+        expect(url).toContain("result_version_id=1");
         return jsonResponse({
           camera_id: 1,
           result_version_id: 1,
