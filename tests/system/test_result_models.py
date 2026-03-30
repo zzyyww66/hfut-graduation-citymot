@@ -1,0 +1,160 @@
+import json
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect
+
+from apps.api.db.base import Base
+from apps.api.db.models import (
+    AnalysisResultVersion,
+    FrameResult,
+    ResultIngestBatch,
+    TrackObservation,
+    TrackPoint,
+)
+from apps.api.results.package import (
+    ReplayDatasetManifestError,
+    load_replay_dataset_manifest,
+    resolve_result_frame_timestamp_ms,
+)
+from apps.api.settings import Settings, get_settings
+
+
+def clear_phase_five_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CITYMOT_RESULTS_ROOT", raising=False)
+    monkeypatch.delenv("CITYMOT_RESULT_MANIFEST_PATH", raising=False)
+    monkeypatch.delenv("CITYMOT_RESULT_REPLAY_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_EDGE_INGEST_API_BASE_URL", raising=False)
+    monkeypatch.delenv("CITYMOT_EDGE_INGEST_TOKEN", raising=False)
+
+
+def test_phase_five_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_phase_five_env(monkeypatch)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.results_root == Path("runtime/demo/results")
+    assert settings.result_manifest_path == Path("runtime/demo/results/manifest.json")
+    assert settings.result_replay_batch_size == 12
+    assert settings.result_replay_tick_seconds == 0.25
+    assert settings.edge_ingest_api_base_url == "http://127.0.0.1:8000/api/v1"
+    assert settings.edge_ingest_token.get_secret_value() == "dev-phase5-edge-token"
+
+
+def test_replay_manifest_loader_preserves_channel_mapping_without_forcing_fps(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "city-demo"
+    dataset_dir.mkdir()
+    manifest_path = dataset_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "dataset_slug": "city-demo-16",
+                "dataset_start_at": "2026-03-30T08:00:00Z",
+                "channels": [
+                    {
+                        "camera_slug": "demo-01",
+                        "video_relpath": "videos/demo-01.mp4",
+                        "result_relpath": "results/demo-01.jsonl",
+                        "offset_ms": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = load_replay_dataset_manifest(manifest_path)
+
+    assert manifest.dataset_slug == "city-demo-16"
+    assert manifest.channels_by_camera_slug["demo-01"].result_path == dataset_dir / "results/demo-01.jsonl"
+    assert manifest.channels_by_camera_slug["demo-01"].fps is None
+
+
+def test_manifest_timestamp_helper_falls_back_to_frame_index_and_fps(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "city-demo"
+    dataset_dir.mkdir()
+    manifest_path = dataset_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "dataset_slug": "city-demo-16",
+                "dataset_start_at": "2026-03-30T08:00:00Z",
+                "channels": [
+                    {
+                        "camera_slug": "demo-01",
+                        "video_relpath": "videos/demo-01.mp4",
+                        "result_relpath": "results/demo-01.jsonl",
+                        "offset_ms": 0,
+                        "fps": 25.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = load_replay_dataset_manifest(manifest_path)
+    channel = manifest.channels_by_camera_slug["demo-01"]
+
+    assert resolve_result_frame_timestamp_ms({"frame_index": 10}, channel) == 400
+
+
+def test_replay_manifest_loader_rejects_missing_required_fields(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "dataset_slug": "city-demo-16",
+                "channels": [
+                    {
+                        "camera_slug": "demo-01",
+                        "video_relpath": "videos/demo-01.mp4",
+                        "result_relpath": "results/demo-01.jsonl",
+                        "offset_ms": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ReplayDatasetManifestError, match="dataset_start_at"):
+        load_replay_dataset_manifest(manifest_path)
+
+
+def test_phase_five_tables_are_registered() -> None:
+    assert AnalysisResultVersion
+    assert ResultIngestBatch
+    assert FrameResult
+    assert TrackObservation
+    assert TrackPoint
+    assert {
+        "analysis_result_versions",
+        "result_ingest_batches",
+        "frame_results",
+        "track_observations",
+        "track_points",
+    } <= set(Base.metadata.tables)
+
+
+def test_phase_five_migration_creates_result_tables(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase5_results.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+
+    command.upgrade(Config("alembic.ini"), "head")
+
+    engine = create_engine(database_url)
+    try:
+        inspector = inspect(engine)
+        assert "analysis_result_versions" in inspector.get_table_names()
+        assert "result_ingest_batches" in inspector.get_table_names()
+        assert "frame_results" in inspector.get_table_names()
+        assert "track_observations" in inspector.get_table_names()
+        assert "track_points" in inspector.get_table_names()
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()

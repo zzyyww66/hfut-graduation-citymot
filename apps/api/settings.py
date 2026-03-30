@@ -18,6 +18,12 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     recordings_root: Path = Field(default_factory=lambda: Path("runtime/recordings"))
     simulated_edge_root: Path = Field(default_factory=lambda: Path("runtime/demo/streams"))
+    results_root: Path = Field(default_factory=lambda: Path("runtime/demo/results"))
+    result_manifest_path: Path = Field(default_factory=lambda: Path("runtime/demo/results/manifest.json"))
+    result_replay_batch_size: int = Field(default=12, gt=0)
+    result_replay_tick_seconds: float = Field(default=0.25, gt=0)
+    edge_ingest_api_base_url: str = "http://127.0.0.1:8000/api/v1"
+    edge_ingest_token: SecretStr = SecretStr("dev-phase5-edge-token")
     ui_origin: str = "http://localhost:5173"
     timezone: str = "UTC"
     rtsp_connect_timeout_seconds: int = Field(default=10, gt=0)

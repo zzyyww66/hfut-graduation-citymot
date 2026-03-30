@@ -18,6 +18,12 @@ def clear_citymot_env(monkeypatch):
     monkeypatch.delenv("CITYMOT_RECORDING_SEGMENT_DURATION_SECONDS", raising=False)
     monkeypatch.delenv("CITYMOT_RECORDING_RETENTION_DAYS", raising=False)
     monkeypatch.delenv("CITYMOT_RECORDING_HEALTH_STALE_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_RESULTS_ROOT", raising=False)
+    monkeypatch.delenv("CITYMOT_RESULT_MANIFEST_PATH", raising=False)
+    monkeypatch.delenv("CITYMOT_RESULT_REPLAY_BATCH_SIZE", raising=False)
+    monkeypatch.delenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_EDGE_INGEST_API_BASE_URL", raising=False)
+    monkeypatch.delenv("CITYMOT_EDGE_INGEST_TOKEN", raising=False)
 
 
 def test_settings_defaults_ignore_env_file(monkeypatch, tmp_path):
@@ -53,6 +59,21 @@ def test_phase_four_recording_settings_defaults_ignore_env_file(monkeypatch, tmp
     assert settings.recording_segment_duration_seconds == 15
     assert settings.recording_retention_days == 7
     assert settings.recording_health_stale_seconds == 30
+
+
+def test_phase_five_result_settings_defaults_ignore_env_file(monkeypatch, tmp_path) -> None:
+    clear_citymot_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("CITYMOT_EDGE_INGEST_TOKEN=env-override\n", encoding="utf-8")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.results_root == Path("runtime/demo/results")
+    assert settings.result_manifest_path == Path("runtime/demo/results/manifest.json")
+    assert settings.result_replay_batch_size == 12
+    assert settings.result_replay_tick_seconds == 0.25
+    assert settings.edge_ingest_api_base_url == "http://127.0.0.1:8000/api/v1"
+    assert settings.edge_ingest_token.get_secret_value() == "dev-phase5-edge-token"
 
 
 def test_settings_honor_citymot_env_overrides(monkeypatch, tmp_path):
