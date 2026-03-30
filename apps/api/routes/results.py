@@ -1,9 +1,11 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_edge_ingest_token, require_permission
+from apps.api.db.models import AnalysisResultVersion, Camera
 from apps.api.results.schemas import (
     CameraResultStatusRead,
     ResultIngestBatchCreate,
@@ -22,6 +24,24 @@ router = APIRouter(prefix="/results", tags=["results"])
 
 def _conflict(error: ValueError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+
+
+def _not_found(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+
+def _require_cameras_exist(db: Session, camera_ids: list[int]) -> None:
+    existing_camera_ids = set(db.scalars(select(Camera.id).where(Camera.id.in_(camera_ids))).all())
+    for camera_id in camera_ids:
+        if camera_id not in existing_camera_ids:
+            raise _not_found(f"Camera {camera_id} does not exist")
+
+
+def _require_result_version_exists(db: Session, result_version_id: int | None) -> None:
+    if result_version_id is None:
+        return
+    if db.get(AnalysisResultVersion, result_version_id) is None:
+        raise _not_found(f"Result version {result_version_id} does not exist")
 
 
 @router.post("/ingest/batches", response_model=ResultIngestBatchRead, status_code=status.HTTP_202_ACCEPTED)
@@ -43,6 +63,8 @@ def get_result_statuses(
     db: Session = Depends(get_db),
     _: object = Depends(require_permission("realtime:view")),
 ) -> list[CameraResultStatusRead]:
+    _require_cameras_exist(db, camera_ids)
+    _require_result_version_exists(db, result_version_id)
     return list_camera_result_statuses(
         db,
         camera_ids,
@@ -60,6 +82,8 @@ def get_camera_overlay(
     db: Session = Depends(get_db),
     _: object = Depends(require_permission("realtime:view")),
 ) -> ResultOverlayRead:
+    _require_cameras_exist(db, [camera_id])
+    _require_result_version_exists(db, result_version_id)
     return query_camera_result_overlay(
         db,
         camera_id,
