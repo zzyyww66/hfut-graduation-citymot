@@ -9,6 +9,7 @@ from apps.api.db.models import AnalysisResultVersion, Camera
 from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.results.schemas import (
     CameraResultStatusRead,
+    ResultCoverageRead,
     ResultIngestBatchCreate,
     ResultIngestBatchRead,
     ResultOverlayRead,
@@ -17,6 +18,7 @@ from apps.api.results.service import (
     ResultIngestConflictError,
     ingest_result_batch,
     list_camera_result_statuses,
+    query_camera_result_coverage,
     query_camera_result_overlay,
 )
 
@@ -91,6 +93,26 @@ def get_camera_overlay(
     _require_cameras_exist(db, [camera_id])
     _require_result_version_exists(db, result_version_id)
     return query_camera_result_overlay(
+        db,
+        camera_id,
+        start=start,
+        end=end,
+        result_version_id=result_version_id,
+    )
+
+
+@router.get("/cameras/{camera_id}/coverage", response_model=ResultCoverageRead)
+def get_camera_coverage(
+    camera_id: int,
+    start: datetime,
+    end: datetime,
+    result_version_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("realtime:view")),
+) -> ResultCoverageRead:
+    _require_cameras_exist(db, [camera_id])
+    _require_result_version_exists(db, result_version_id)
+    return query_camera_result_coverage(
         db,
         camera_id,
         start=start,

@@ -2,8 +2,16 @@ import { useEffect, useState } from "react";
 
 import { listCameras } from "../devices/deviceApi";
 import type { Camera } from "../devices/types";
-import { getCameraOverlay, listResultStatuses } from "../realtime/realtimeApi";
-import type { CameraResultOverlay, ResultIngestStatus } from "../realtime/types";
+import {
+  getCameraCoverage,
+  getCameraOverlay,
+  listResultStatuses,
+} from "../realtime/realtimeApi";
+import type {
+  CameraResultCoverage,
+  CameraResultOverlay,
+  ResultIngestStatus,
+} from "../realtime/types";
 
 type RealtimePageProps = {
   accessToken: string;
@@ -59,10 +67,14 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [statuses, setStatuses] = useState<ResultIngestStatus[]>([]);
   const [selectedCameraId, setSelectedCameraId] = useState<number | null>(null);
+  const [selectedCoverage, setSelectedCoverage] =
+    useState<CameraResultCoverage | null>(null);
   const [selectedOverlay, setSelectedOverlay] = useState<CameraResultOverlay | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isCoverageLoading, setIsCoverageLoading] = useState(false);
   const [isOverlayLoading, setIsOverlayLoading] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
+  const [coverageError, setCoverageError] = useState<string | null>(null);
   const [overlayError, setOverlayError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -121,6 +133,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
   useEffect(() => {
     if (selectedCameraId === null) {
+      setSelectedCoverage(null);
+      setCoverageError(null);
+      setIsCoverageLoading(false);
       setSelectedOverlay(null);
       setOverlayError(null);
       setIsOverlayLoading(false);
@@ -128,10 +143,38 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     }
 
     let isCurrent = true;
+    setIsCoverageLoading(true);
     setIsOverlayLoading(true);
+    setCoverageError(null);
     setOverlayError(null);
+    setSelectedCoverage(null);
+    setSelectedOverlay(null);
     const selectedStatus = getStatusForCamera(selectedCameraId, statuses);
     const recentWindow = buildRecentWindow(selectedStatus);
+
+    getCameraCoverage(selectedCameraId, accessToken, {
+      start: recentWindow.start,
+      end: recentWindow.end,
+      resultVersionId: selectedStatus?.result_version_id,
+    })
+      .then((coverage) => {
+        if (!isCurrent) {
+          return;
+        }
+        setSelectedCoverage(coverage);
+      })
+      .catch((error: unknown) => {
+        if (!isCurrent) {
+          return;
+        }
+        setSelectedCoverage(null);
+        setCoverageError(formatErrorMessage(error));
+      })
+      .finally(() => {
+        if (isCurrent) {
+          setIsCoverageLoading(false);
+        }
+      });
 
     getCameraOverlay(selectedCameraId, accessToken, {
       start: recentWindow.start,
@@ -290,6 +333,44 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
           <div className="page__band">
             <div>
+              <p className="page__band-label">Recent coverage window</p>
+              <p className="page__band-value">
+                {selectedCoverage?.window_start ?? "Not available"} to{" "}
+                {selectedCoverage?.window_end ?? "Not available"}
+              </p>
+            </div>
+            <div>
+              <p className="page__band-label">First result in window</p>
+              <p className="page__band-value">
+                {selectedCoverage?.first_frame_timestamp ?? "No frame available"}
+              </p>
+            </div>
+            <div>
+              <p className="page__band-label">Last result in window</p>
+              <p className="page__band-value">
+                {selectedCoverage?.last_frame_timestamp ?? "No frame available"}
+              </p>
+            </div>
+          </div>
+
+          <div className="page__band">
+            <div>
+              <p className="page__band-label">Frames in window</p>
+              <p className="page__band-value">{selectedCoverage?.frame_count ?? 0}</p>
+            </div>
+            <div>
+              <p className="page__band-label">Aligned frames</p>
+              <p className="page__band-value">
+                {selectedCoverage?.aligned_frame_count ?? 0}
+              </p>
+            </div>
+            <div>
+              <p className="page__band-label">Unaligned frames</p>
+              <p className="page__band-value">
+                {selectedCoverage?.unaligned_frame_count ?? 0}
+              </p>
+            </div>
+            <div>
               <p className="page__band-label">Recent overlay data</p>
               <p className="page__band-value">
                 {selectedOverlay?.frames[0]?.absolute_timestamp ?? "No frame available"}
@@ -302,6 +383,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
               </p>
             </div>
           </div>
+
+          {isCoverageLoading ? <p>Loading recent coverage...</p> : null}
+
+          {coverageError === null ? null : (
+            <p role="alert">Failed to load coverage data: {coverageError}</p>
+          )}
 
           {isOverlayLoading ? <p>Loading recent overlay...</p> : null}
 

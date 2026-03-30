@@ -246,6 +246,59 @@ def test_out_of_order_frame_timestamps_are_rejected_as_conflict(configured_db: s
             results_service.ingest_result_batch(session, payload)
 
 
+def test_new_frames_earlier_than_persisted_timeline_are_rejected_as_conflict(configured_db: str) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+
+    with SessionLocal() as session:
+        results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                batch_sequence=1,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=10,
+                        frame_timestamp_ms=1000,
+                        detections=[],
+                        tracks=[],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+
+        with pytest.raises(results_service.ResultIngestConflictError, match="persisted result timeline"):
+            results_service.ingest_result_batch(
+                session,
+                build_payload(
+                    camera_id,
+                    stream_session_id,
+                    batch_sequence=2,
+                    frames=[
+                        ResultFrameIngest(
+                            frame_index=1,
+                            frame_timestamp_ms=40,
+                            detections=[],
+                            tracks=[],
+                            track_points=[],
+                            events=[],
+                        )
+                    ],
+                ),
+            )
+
+    with SessionLocal() as session:
+        frames = session.scalars(
+            select(FrameResult)
+            .where(FrameResult.camera_id == camera_id)
+            .order_by(FrameResult.source_frame_index.asc())
+        ).all()
+        assert [frame.source_frame_index for frame in frames] == [10]
+
+
 def test_ingest_result_batch_rejects_camera_slug_mismatch(configured_db: str) -> None:
     del configured_db
     camera_id, stream_session_id = seed_runtime_objects()
@@ -261,6 +314,7 @@ def test_ingest_result_batch_rolls_back_on_track_point_failure(
 ) -> None:
     del configured_db
     camera_id, stream_session_id = seed_runtime_objects()
+    original_persist_track_points = results_service._persist_track_points
 
     def explode(*args, **kwargs):
         del args, kwargs
@@ -273,8 +327,70 @@ def test_ingest_result_batch_rolls_back_on_track_point_failure(
             results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
 
     with SessionLocal() as session:
-        assert session.scalars(select(ResultIngestBatch)).all() == []
+        batches = session.scalars(select(ResultIngestBatch)).all()
+        assert len(batches) == 1
+        assert batches[0].status == "failed"
+        assert batches[0].failed_delivery_count == 1
+        assert batches[0].last_error_detail == "track point persistence failed"
         assert session.scalars(select(FrameResult)).all() == []
+
+    monkeypatch.setattr(results_service, "_persist_track_points", original_persist_track_points)
+
+    with SessionLocal() as session:
+        ack = results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+
+    assert ack.status == "accepted"
+
+    with SessionLocal() as session:
+        batches = session.scalars(select(ResultIngestBatch)).all()
+        assert len(batches) == 1
+        assert batches[0].status == "accepted"
+        assert batches[0].failed_delivery_count == 1
+        assert batches[0].last_error_detail is None
+        assert session.scalars(select(FrameResult)).all()
+
+
+def test_result_status_keeps_last_successful_ingest_after_failed_retry(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+
+    with SessionLocal() as session:
+        accepted = results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+
+    def explode(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("track point persistence failed")
+
+    monkeypatch.setattr(results_service, "_persist_track_points", explode)
+
+    with SessionLocal() as session:
+        with pytest.raises(RuntimeError, match="track point persistence failed"):
+            results_service.ingest_result_batch(
+                session,
+                build_payload(
+                    camera_id,
+                    stream_session_id,
+                    batch_sequence=2,
+                    frames=[
+                        ResultFrameIngest(
+                            frame_index=2,
+                            frame_timestamp_ms=80,
+                            detections=[],
+                            tracks=[],
+                            track_points=[ResultTrackPointIngest(track_id=7, anchor_x=0.1, anchor_y=0.2)],
+                            events=[],
+                        )
+                    ],
+                ),
+            )
+
+    with SessionLocal() as session:
+        statuses = results_service.list_camera_result_statuses(session, [camera_id], {})
+
+    assert statuses[0].latest_batch_sequence == 2
+    assert statuses[0].last_successful_ingest_at == accepted.last_received_at
 
 
 def test_ingest_result_batch_generates_alignment_warnings_when_recording_segment_missing(configured_db: str) -> None:
@@ -331,6 +447,13 @@ def test_result_status_and_overlay_queries_include_version_last_ingest_and_dupli
             end=datetime(2026, 3, 30, 8, 31, tzinfo=UTC),
             result_version_id=accepted.result_version_id,
         )
+        coverage = results_service.query_camera_result_coverage(
+            session,
+            camera_id,
+            start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            end=datetime(2026, 3, 30, 8, 31, tzinfo=UTC),
+            result_version_id=accepted.result_version_id,
+        )
 
     assert statuses[0].result_version_slug == "realtime"
     assert statuses[0].last_successful_ingest_at is not None
@@ -340,6 +463,43 @@ def test_result_status_and_overlay_queries_include_version_last_ingest_and_dupli
     assert overlay.result_version_slug == "realtime"
     assert overlay.alignment_warning_count_total == 0
     assert overlay.frames[0].tracks[0].track_id == 7
+    assert coverage.result_version_slug == "realtime"
+    assert coverage.frame_count == 1
+    assert coverage.aligned_frame_count == 1
+    assert coverage.unaligned_frame_count == 0
+    assert coverage.first_frame_timestamp == datetime(2026, 3, 30, 8, 30, 0, 40000, tzinfo=UTC)
+    assert coverage.last_frame_timestamp == datetime(2026, 3, 30, 8, 30, 0, 40000, tzinfo=UTC)
+
+
+def test_conflicting_duplicate_resend_increments_conflict_diagnostics(configured_db: str) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+    conflicting_payload = build_payload(camera_id, stream_session_id).model_copy(
+        update={
+            "frames": [
+                ResultFrameIngest(
+                    frame_index=1,
+                    frame_timestamp_ms=40,
+                    detections=[{"bbox": [99, 99, 120, 120], "score": 0.50, "class_id": 0}],
+                    tracks=[],
+                    track_points=[],
+                    events=[],
+                )
+            ]
+        }
+    )
+
+    with SessionLocal() as session:
+        acknowledged = results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        with pytest.raises(results_service.ResultIngestConflictError, match="conflicts with an existing checksum"):
+            results_service.ingest_result_batch(session, conflicting_payload)
+
+    with SessionLocal() as session:
+        batch = session.scalars(select(ResultIngestBatch)).one()
+        assert batch.status == "accepted"
+        assert batch.conflict_count == 1
+        assert "conflicts with an existing checksum" in (batch.last_error_detail or "")
+        assert batch.last_received_at.replace(tzinfo=UTC) == acknowledged.last_received_at
 
 
 def test_ingest_result_batch_supports_distinct_version_slugs_with_same_source_type(configured_db: str) -> None:
@@ -574,36 +734,7 @@ def test_frame_race_recovery_counts_duplicate_frame_and_accepts_new_frames(
     def inject_frame_race(db, frame_row):
         if not race_injected["done"] and frame_row.source_frame_index == 1:
             race_injected["done"] = True
-            with SessionLocal() as competing_session:
-                version = results_service.ensure_analysis_result_version(
-                    competing_session,
-                    payload.result_source_type,
-                    payload.result_version_slug,
-                )
-                competing_batch = results_service._find_batch(
-                    competing_session,
-                    version_id=version.id,
-                    camera_id=payload.camera_id,
-                    stream_session_id=payload.stream_session_id,
-                    batch_sequence=payload.batch_sequence,
-                )
-                assert competing_batch is not None
-                competing_session.add(
-                    FrameResult(
-                        analysis_result_version_id=version.id,
-                        ingest_batch_id=competing_batch.id,
-                        camera_id=frame_row.camera_id,
-                        stream_session_id=frame_row.stream_session_id,
-                        dataset_slug=frame_row.dataset_slug,
-                        source_frame_index=frame_row.source_frame_index,
-                        source_timestamp_ms=frame_row.source_timestamp_ms,
-                        absolute_timestamp=frame_row.absolute_timestamp,
-                        alignment_status=frame_row.alignment_status,
-                        raw_detections=frame_row.raw_detections,
-                        raw_events=frame_row.raw_events,
-                    )
-                )
-                competing_session.commit()
+            original_insert(db, frame_row)
             raise IntegrityError("insert", {}, Exception("simulated frame race"))
         return original_insert(db, frame_row)
 

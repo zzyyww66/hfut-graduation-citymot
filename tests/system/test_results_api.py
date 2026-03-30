@@ -284,9 +284,18 @@ def test_result_query_routes_require_realtime_view_permission_and_return_version
             "end": "2026-03-30T08:31:00Z",
         },
     )
+    coverage_forbidden = client.get(
+        f"/api/v1/results/cameras/{camera_id}/coverage",
+        headers=insufficient_headers,
+        params={
+            "start": "2026-03-30T08:30:00Z",
+            "end": "2026-03-30T08:31:00Z",
+        },
+    )
 
     assert statuses_forbidden.status_code == 403
     assert overlay_forbidden.status_code == 403
+    assert coverage_forbidden.status_code == 403
 
     admin_headers = bearer_headers(access_token)
     default_statuses = client.get(
@@ -296,6 +305,14 @@ def test_result_query_routes_require_realtime_view_permission_and_return_version
     )
     default_overlay = client.get(
         f"/api/v1/results/cameras/{camera_id}/overlay",
+        headers=admin_headers,
+        params={
+            "start": "2026-03-30T08:30:00Z",
+            "end": "2026-03-30T08:31:00Z",
+        },
+    )
+    default_coverage = client.get(
+        f"/api/v1/results/cameras/{camera_id}/coverage",
         headers=admin_headers,
         params={
             "start": "2026-03-30T08:30:00Z",
@@ -316,6 +333,15 @@ def test_result_query_routes_require_realtime_view_permission_and_return_version
             "result_version_id": old_result.json()["result_version_id"],
         },
     )
+    coverage = client.get(
+        f"/api/v1/results/cameras/{camera_id}/coverage",
+        headers=admin_headers,
+        params={
+            "start": "2026-03-30T08:30:00Z",
+            "end": "2026-03-30T08:31:00Z",
+            "result_version_id": old_result.json()["result_version_id"],
+        },
+    )
     latest_offline_statuses = client.get(
         "/api/v1/results/statuses",
         headers=admin_headers,
@@ -328,12 +354,19 @@ def test_result_query_routes_require_realtime_view_permission_and_return_version
     assert default_overlay.status_code == 200
     assert default_overlay.json()["result_version_slug"] == "realtime"
     assert default_overlay.json()["frames"] == []
+    assert default_coverage.status_code == 200
+    assert default_coverage.json()["result_version_slug"] == "realtime"
+    assert default_coverage.json()["frame_count"] == 0
     assert statuses.status_code == 200
     assert statuses.json()[0]["result_version_slug"] == "offline-v1"
     assert statuses.json()[0]["latest_batch_sequence"] == 1
     assert overlay.status_code == 200
     assert overlay.json()["result_version_slug"] == "offline-v1"
     assert overlay.json()["frames"][0]["tracks"][0]["track_id"] == 11
+    assert coverage.status_code == 200
+    assert coverage.json()["result_version_slug"] == "offline-v1"
+    assert coverage.json()["frame_count"] == 1
+    assert coverage.json()["aligned_frame_count"] == 1
     assert latest_offline_statuses.status_code == 200
     assert latest_offline_statuses.json()[0]["result_version_slug"] == "offline-v2"
     assert latest_offline_statuses.json()[0]["latest_batch_sequence"] == 2
@@ -446,6 +479,27 @@ def test_result_overlay_rejects_unknown_camera_ids(
     assert response.json()["detail"] == "Camera 999 does not exist"
 
 
+def test_result_coverage_rejects_unknown_camera_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_EDGE_INGEST_TOKEN", "phase5-edge-token")
+    client, access_token = create_system_admin_client(monkeypatch, tmp_path)
+    headers = bearer_headers(access_token)
+
+    response = client.get(
+        "/api/v1/results/cameras/999/coverage",
+        headers=headers,
+        params={
+            "start": "2026-03-30T08:30:00Z",
+            "end": "2026-03-30T08:31:00Z",
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Camera 999 does not exist"
+
+
 def test_result_query_routes_reject_invalid_result_version_ids(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -469,8 +523,19 @@ def test_result_query_routes_reject_invalid_result_version_ids(
             "result_version_id": 999,
         },
     )
+    coverage = client.get(
+        f"/api/v1/results/cameras/{camera_id}/coverage",
+        headers=headers,
+        params={
+            "start": "2026-03-30T08:30:00Z",
+            "end": "2026-03-30T08:31:00Z",
+            "result_version_id": 999,
+        },
+    )
 
     assert statuses.status_code == 404
     assert statuses.json()["detail"] == "Result version 999 does not exist"
     assert overlay.status_code == 404
     assert overlay.json()["detail"] == "Result version 999 does not exist"
+    assert coverage.status_code == 404
+    assert coverage.json()["detail"] == "Result version 999 does not exist"

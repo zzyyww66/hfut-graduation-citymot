@@ -5,7 +5,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Mapping
 
-from sqlalchemy import and_, asc, desc, func, or_, select
+from sqlalchemy import and_, asc, case, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from apps.api.db.models.results import (
 )
 from apps.api.results.schemas import (
     CameraResultStatusRead,
+    ResultCoverageRead,
     ResultFrameIngest,
     ResultIngestBatchCreate,
     ResultIngestBatchRead,
@@ -95,6 +96,14 @@ def _checksum(payload: ResultIngestBatchCreate) -> str:
 
 def _absolute_timestamp(payload: ResultIngestBatchCreate, frame: ResultFrameIngest) -> datetime:
     return payload.dataset_started_at + timedelta(milliseconds=payload.channel_offset_ms + frame.frame_timestamp_ms)
+
+
+def _ensure_utc_timestamp(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _validate_frame_ordering(frames: list[ResultFrameIngest]) -> None:
@@ -223,6 +232,28 @@ def _find_frame_result(
     )
 
 
+def _latest_frame_result(
+    db: Session,
+    *,
+    version_id: int,
+    camera_id: int,
+    stream_session_id: int,
+) -> FrameResult | None:
+    return db.scalar(
+        select(FrameResult)
+        .where(
+            FrameResult.analysis_result_version_id == version_id,
+            FrameResult.camera_id == camera_id,
+            FrameResult.stream_session_id == stream_session_id,
+        )
+        .order_by(
+            desc(FrameResult.absolute_timestamp),
+            desc(FrameResult.source_frame_index),
+            desc(FrameResult.id),
+        )
+    )
+
+
 def _find_track_point(
     db: Session,
     *,
@@ -244,23 +275,20 @@ def _find_track_point(
 
 
 def _insert_batch_row(db: Session, batch: ResultIngestBatch) -> ResultIngestBatch:
-    with db.begin_nested():
-        db.add(batch)
-        db.flush()
+    db.add(batch)
+    db.flush()
     return batch
 
 
 def _insert_frame_row(db: Session, frame_row: FrameResult) -> FrameResult:
-    with db.begin_nested():
-        db.add(frame_row)
-        db.flush()
+    db.add(frame_row)
+    db.flush()
     return frame_row
 
 
 def _insert_track_point_row(db: Session, point_row: TrackPoint) -> TrackPoint:
-    with db.begin_nested():
-        db.add(point_row)
-        db.flush()
+    db.add(point_row)
+    db.flush()
     return point_row
 
 
@@ -281,8 +309,102 @@ def _build_ingest_batch_read(
         duplicate_frame_count=batch.duplicate_frame_count,
         duplicate_delivery_count=batch.duplicate_delivery_count,
         alignment_warning_count=batch.alignment_warning_count,
-        last_received_at=batch.last_received_at,
+        last_received_at=_ensure_utc_timestamp(batch.last_received_at),
     )
+
+
+def _record_failed_batch_delivery(
+    db: Session,
+    *,
+    payload: ResultIngestBatchCreate,
+    version_id: int,
+    checksum: str,
+    error_detail: str,
+) -> None:
+    received_at = datetime.now(UTC)
+    with db.begin():
+        batch = _find_batch(
+            db,
+            version_id=version_id,
+            camera_id=payload.camera_id,
+            stream_session_id=payload.stream_session_id,
+            batch_sequence=payload.batch_sequence,
+        )
+        if batch is None:
+            batch = ResultIngestBatch(
+                analysis_result_version_id=version_id,
+                camera_id=payload.camera_id,
+                stream_session_id=payload.stream_session_id,
+                dataset_slug=payload.dataset_slug,
+                batch_sequence=payload.batch_sequence,
+                payload_checksum=checksum,
+                dataset_started_at=payload.dataset_started_at,
+                frame_count=len(payload.frames),
+                duplicate_frame_count=0,
+                duplicate_delivery_count=0,
+                conflict_count=0,
+                failed_delivery_count=0,
+                alignment_warning_count=0,
+                status="failed",
+                last_error_detail=error_detail,
+                last_received_at=received_at,
+            )
+            db.add(batch)
+        else:
+            batch.dataset_slug = payload.dataset_slug
+            batch.dataset_started_at = payload.dataset_started_at
+            batch.frame_count = len(payload.frames)
+            batch.status = "failed"
+            batch.last_error_detail = error_detail
+            batch.last_received_at = received_at
+
+        batch.failed_delivery_count += 1
+
+
+def _record_conflict_batch_delivery(
+    db: Session,
+    *,
+    payload: ResultIngestBatchCreate,
+    version_id: int,
+    checksum: str,
+    error_detail: str,
+) -> None:
+    received_at = datetime.now(UTC)
+    with db.begin():
+        batch = _find_batch(
+            db,
+            version_id=version_id,
+            camera_id=payload.camera_id,
+            stream_session_id=payload.stream_session_id,
+            batch_sequence=payload.batch_sequence,
+        )
+        if batch is None:
+            batch = ResultIngestBatch(
+                analysis_result_version_id=version_id,
+                camera_id=payload.camera_id,
+                stream_session_id=payload.stream_session_id,
+                dataset_slug=payload.dataset_slug,
+                batch_sequence=payload.batch_sequence,
+                payload_checksum=checksum,
+                dataset_started_at=payload.dataset_started_at,
+                frame_count=len(payload.frames),
+                duplicate_frame_count=0,
+                duplicate_delivery_count=0,
+                conflict_count=0,
+                failed_delivery_count=0,
+                alignment_warning_count=0,
+                status="conflict",
+                last_error_detail=error_detail,
+                last_received_at=received_at,
+            )
+            db.add(batch)
+        else:
+            batch.last_error_detail = error_detail
+            if batch.status != "accepted":
+                batch.last_received_at = received_at
+                batch.status = "conflict"
+
+        batch.conflict_count += 1
 
 
 def _resolve_effective_version_id_for_camera(
@@ -308,11 +430,15 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
     """Persist a versioned analysis result batch with batch and record idempotency."""
 
     checksum = _checksum(payload)
-    batch_id: int | None = None
-    inserted_new_batch = False
+    conflict_message: str | None = None
+    duplicate_response: ResultIngestBatchRead | None = None
+    accepted_response: ResultIngestBatchRead | None = None
+    version_id: int | None = None
+    diagnostics_allowed = False
     try:
         with db.begin():
             version = ensure_analysis_result_version(db, payload.result_source_type, payload.result_version_slug)
+            version_id = version.id
             camera = db.get(Camera, payload.camera_id)
             if camera is None:
                 raise ResultIngestConflictError(f"Camera {payload.camera_id} does not exist")
@@ -329,6 +455,7 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                 raise ResultIngestConflictError(
                     f"Stream session {payload.stream_session_id} is not active for result ingest"
                 )
+            diagnostics_allowed = True
             existing_batch = _find_batch(
                 db,
                 version_id=version.id,
@@ -338,144 +465,208 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
             )
             if existing_batch is not None:
                 if existing_batch.payload_checksum != checksum:
-                    raise ResultIngestConflictError(
-                        f"Batch sequence {payload.batch_sequence} conflicts with an existing checksum"
+                    conflict_message = f"Batch sequence {payload.batch_sequence} conflicts with an existing checksum"
+                    existing_batch.conflict_count += 1
+                    existing_batch.last_error_detail = conflict_message
+                    if existing_batch.status != "accepted":
+                        existing_batch.last_received_at = datetime.now(UTC)
+                elif existing_batch.status == "accepted":
+                    existing_batch.duplicate_delivery_count += 1
+                    existing_batch.last_error_detail = None
+                    existing_batch.last_received_at = datetime.now(UTC)
+                    duplicate_response = _build_ingest_batch_read(
+                        existing_batch,
+                        result_version_slug=version.slug,
+                        status="duplicate_ignored",
                     )
-                existing_batch.duplicate_delivery_count += 1
-                existing_batch.last_received_at = datetime.now(UTC)
-                return _build_ingest_batch_read(
-                    existing_batch,
-                    result_version_slug=version.slug,
-                    status="duplicate_ignored",
-                )
 
-            _validate_frame_ordering(payload.frames)
-            received_at = datetime.now(UTC)
-
-            batch = ResultIngestBatch(
-                analysis_result_version_id=version.id,
-                camera_id=payload.camera_id,
-                stream_session_id=payload.stream_session_id,
-                dataset_slug=payload.dataset_slug,
-                batch_sequence=payload.batch_sequence,
-                payload_checksum=checksum,
-                dataset_started_at=payload.dataset_started_at,
-                frame_count=len(payload.frames),
-                duplicate_frame_count=0,
-                duplicate_delivery_count=0,
-                alignment_warning_count=0,
-                status="accepted",
-                last_received_at=received_at,
-            )
-            try:
-                _insert_batch_row(db, batch)
-                batch_id = batch.id
-                inserted_new_batch = True
-            except IntegrityError:
-                existing_batch = _find_batch(
+            if conflict_message is not None or duplicate_response is not None:
+                pass
+            else:
+                _validate_frame_ordering(payload.frames)
+                received_at = datetime.now(UTC)
+                latest_frame = _latest_frame_result(
                     db,
                     version_id=version.id,
                     camera_id=payload.camera_id,
                     stream_session_id=payload.stream_session_id,
-                    batch_sequence=payload.batch_sequence,
-                )
-                if existing_batch is None:
-                    raise
-                if existing_batch.payload_checksum != checksum:
-                    raise ResultIngestConflictError(
-                        f"Batch sequence {payload.batch_sequence} conflicts with an existing checksum"
-                    )
-                existing_batch.duplicate_delivery_count += 1
-                existing_batch.last_received_at = received_at
-                return _build_ingest_batch_read(
-                    existing_batch,
-                    result_version_slug=version.slug,
-                    status="duplicate_ignored",
                 )
 
-            for frame in payload.frames:
-                absolute_timestamp = _absolute_timestamp(payload, frame)
-                existing_frame = _find_frame_result(
-                    db,
-                    version_id=version.id,
-                    camera_id=payload.camera_id,
-                    stream_session_id=payload.stream_session_id,
-                    absolute_timestamp=absolute_timestamp,
-                    source_frame_index=frame.frame_index,
-                )
-                if existing_frame is not None:
-                    batch.duplicate_frame_count += 1
-                    continue
-
-                aligned = _frame_is_aligned(
-                    db,
-                    camera_id=payload.camera_id,
-                    stream_session_id=payload.stream_session_id,
-                    absolute_timestamp=absolute_timestamp,
-                )
-                if not aligned:
-                    batch.alignment_warning_count += 1
-
-                frame_row = FrameResult(
-                    analysis_result_version_id=version.id,
-                    ingest_batch_id=batch.id,
-                    camera_id=payload.camera_id,
-                    stream_session_id=payload.stream_session_id,
-                    dataset_slug=payload.dataset_slug,
-                    source_frame_index=frame.frame_index,
-                    source_timestamp_ms=frame.frame_timestamp_ms,
-                    absolute_timestamp=absolute_timestamp,
-                    alignment_status="aligned" if aligned else "unaligned",
-                    raw_detections=frame.detections,
-                    raw_events=frame.events,
-                )
-                try:
-                    _insert_frame_row(db, frame_row)
-                except IntegrityError:
-                    existing_frame = _find_frame_result(
-                        db,
-                        version_id=version.id,
+                if existing_batch is not None:
+                    batch = existing_batch
+                    batch.dataset_slug = payload.dataset_slug
+                    batch.payload_checksum = checksum
+                    batch.dataset_started_at = payload.dataset_started_at
+                    batch.frame_count = len(payload.frames)
+                    batch.duplicate_frame_count = 0
+                    batch.alignment_warning_count = 0
+                    batch.status = "accepted"
+                    batch.last_error_detail = None
+                    batch.last_received_at = received_at
+                else:
+                    batch = ResultIngestBatch(
+                        analysis_result_version_id=version.id,
                         camera_id=payload.camera_id,
                         stream_session_id=payload.stream_session_id,
-                        absolute_timestamp=absolute_timestamp,
-                        source_frame_index=frame.frame_index,
+                        dataset_slug=payload.dataset_slug,
+                        batch_sequence=payload.batch_sequence,
+                        payload_checksum=checksum,
+                        dataset_started_at=payload.dataset_started_at,
+                        frame_count=len(payload.frames),
+                        duplicate_frame_count=0,
+                        duplicate_delivery_count=0,
+                        conflict_count=0,
+                        failed_delivery_count=0,
+                        alignment_warning_count=0,
+                        status="accepted",
+                        last_error_detail=None,
+                        last_received_at=received_at,
                     )
-                    if existing_frame is None:
-                        raise
-                    batch.duplicate_frame_count += 1
-                    continue
-
-                for track in frame.tracks:
-                    db.add(
-                        TrackObservation(
-                            frame_result_id=frame_row.id,
-                            track_id=track.track_id,
-                            class_id=track.class_id,
-                            score=track.score,
-                            bbox_x1=track.bbox[0],
-                            bbox_y1=track.bbox[1],
-                            bbox_x2=track.bbox[2],
-                            bbox_y2=track.bbox[3],
+                    try:
+                        _insert_batch_row(db, batch)
+                    except IntegrityError:
+                        existing_batch = _find_batch(
+                            db,
+                            version_id=version.id,
+                            camera_id=payload.camera_id,
+                            stream_session_id=payload.stream_session_id,
+                            batch_sequence=payload.batch_sequence,
                         )
-                    )
+                        if existing_batch is None:
+                            raise
+                        if existing_batch.payload_checksum != checksum:
+                            raise ResultIngestConflictError(
+                                f"Batch sequence {payload.batch_sequence} conflicts with an existing checksum"
+                            )
+                        existing_batch.duplicate_delivery_count += 1
+                        existing_batch.last_error_detail = None
+                        existing_batch.last_received_at = received_at
+                        duplicate_response = _build_ingest_batch_read(
+                            existing_batch,
+                            result_version_slug=version.slug,
+                            status="duplicate_ignored",
+                        )
 
-                _persist_track_points(
-                    db,
-                    version_id=version.id,
-                    camera_id=payload.camera_id,
-                    stream_session_id=payload.stream_session_id,
-                    absolute_timestamp=absolute_timestamp,
-                    points=frame.track_points,
-                )
+                if duplicate_response is None:
+                    for frame in payload.frames:
+                        absolute_timestamp = _absolute_timestamp(payload, frame)
+                        existing_frame = _find_frame_result(
+                            db,
+                            version_id=version.id,
+                            camera_id=payload.camera_id,
+                            stream_session_id=payload.stream_session_id,
+                            absolute_timestamp=absolute_timestamp,
+                            source_frame_index=frame.frame_index,
+                        )
+                        if existing_frame is not None:
+                            batch.duplicate_frame_count += 1
+                            continue
 
-            return _build_ingest_batch_read(batch, result_version_slug=version.slug)
-    except Exception:
+                        if latest_frame is not None and (
+                            absolute_timestamp,
+                            frame.frame_index,
+                        ) < (
+                            _ensure_utc_timestamp(latest_frame.absolute_timestamp),
+                            latest_frame.source_frame_index,
+                        ):
+                            raise ResultIngestConflictError(
+                                "Result batch contains timestamps earlier than the persisted result timeline"
+                            )
+
+                        aligned = _frame_is_aligned(
+                            db,
+                            camera_id=payload.camera_id,
+                            stream_session_id=payload.stream_session_id,
+                            absolute_timestamp=absolute_timestamp,
+                        )
+                        if not aligned:
+                            batch.alignment_warning_count += 1
+
+                        frame_row = FrameResult(
+                            analysis_result_version_id=version.id,
+                            ingest_batch_id=batch.id,
+                            camera_id=payload.camera_id,
+                            stream_session_id=payload.stream_session_id,
+                            dataset_slug=payload.dataset_slug,
+                            source_frame_index=frame.frame_index,
+                            source_timestamp_ms=frame.frame_timestamp_ms,
+                            absolute_timestamp=absolute_timestamp,
+                            alignment_status="aligned" if aligned else "unaligned",
+                            raw_detections=frame.detections,
+                            raw_events=frame.events,
+                        )
+                        try:
+                            _insert_frame_row(db, frame_row)
+                        except IntegrityError:
+                            existing_frame = _find_frame_result(
+                                db,
+                                version_id=version.id,
+                                camera_id=payload.camera_id,
+                                stream_session_id=payload.stream_session_id,
+                                absolute_timestamp=absolute_timestamp,
+                                source_frame_index=frame.frame_index,
+                            )
+                            if existing_frame is None:
+                                raise
+                            batch.duplicate_frame_count += 1
+                            continue
+
+                        for track in frame.tracks:
+                            db.add(
+                                TrackObservation(
+                                    frame_result_id=frame_row.id,
+                                    track_id=track.track_id,
+                                    class_id=track.class_id,
+                                    score=track.score,
+                                    bbox_x1=track.bbox[0],
+                                    bbox_y1=track.bbox[1],
+                                    bbox_x2=track.bbox[2],
+                                    bbox_y2=track.bbox[3],
+                                )
+                            )
+
+                        _persist_track_points(
+                            db,
+                            version_id=version.id,
+                            camera_id=payload.camera_id,
+                            stream_session_id=payload.stream_session_id,
+                            absolute_timestamp=absolute_timestamp,
+                            points=frame.track_points,
+                        )
+                        latest_frame = frame_row
+
+                    if duplicate_response is None:
+                        accepted_response = _build_ingest_batch_read(batch, result_version_slug=version.slug)
+        if conflict_message is not None:
+            raise ResultIngestConflictError(conflict_message)
+        if duplicate_response is not None:
+            return duplicate_response
+        if accepted_response is not None:
+            return accepted_response
+        raise RuntimeError("Result ingest finished without an acknowledgment")
+    except ResultIngestConflictError as error:
         db.rollback()
-        if inserted_new_batch and batch_id is not None:
-            with db.begin():
-                persisted_batch = db.get(ResultIngestBatch, batch_id)
-                if persisted_batch is not None:
-                    db.delete(persisted_batch)
+        db.expunge_all()
+        if diagnostics_allowed and version_id is not None and conflict_message is None:
+            _record_conflict_batch_delivery(
+                db,
+                payload=payload,
+                version_id=version_id,
+                checksum=checksum,
+                error_detail=str(error),
+            )
+        raise
+    except Exception as error:
+        db.rollback()
+        db.expunge_all()
+        if diagnostics_allowed and version_id is not None:
+            _record_failed_batch_delivery(
+                db,
+                payload=payload,
+                version_id=version_id,
+                checksum=checksum,
+                error_detail=str(error),
+            )
         raise
 
 
@@ -507,6 +698,14 @@ def list_camera_result_statuses(
                 desc(ResultIngestBatch.id),
             )
         )
+        latest_successful_batch = db.scalar(
+            select(ResultIngestBatch)
+            .where(*batch_filters, ResultIngestBatch.status == "accepted")
+            .order_by(
+                desc(ResultIngestBatch.last_received_at),
+                desc(ResultIngestBatch.id),
+            )
+        )
         latest_frame = db.scalar(
             select(FrameResult).where(*frame_filters).order_by(
                 desc(FrameResult.absolute_timestamp),
@@ -534,8 +733,14 @@ def list_camera_result_statuses(
                 publisher_active=getattr(runtime_snapshot, "publisher_active", False),
                 latest_stream_session_id=latest_batch.stream_session_id if latest_batch is not None else None,
                 latest_batch_sequence=latest_batch.batch_sequence if latest_batch is not None else None,
-                last_successful_ingest_at=latest_batch.last_received_at if latest_batch is not None else None,
-                latest_frame_timestamp=latest_frame.absolute_timestamp if latest_frame is not None else None,
+                last_successful_ingest_at=(
+                    _ensure_utc_timestamp(latest_successful_batch.last_received_at)
+                    if latest_successful_batch is not None
+                    else None
+                ),
+                latest_frame_timestamp=(
+                    _ensure_utc_timestamp(latest_frame.absolute_timestamp) if latest_frame is not None else None
+                ),
                 duplicate_delivery_count_total=int(duplicate_delivery_count_total or 0),
                 alignment_warning_count_total=int(alignment_warning_count_total or 0),
                 latest_error=getattr(runtime_snapshot, "last_publish_error", None),
@@ -584,7 +789,7 @@ def query_camera_result_overlay(
         frames.append(
             ResultOverlayFrameRead(
                 id=frame_row.id,
-                absolute_timestamp=frame_row.absolute_timestamp,
+                absolute_timestamp=_ensure_utc_timestamp(frame_row.absolute_timestamp),
                 alignment_status=frame_row.alignment_status,
                 detections=frame_row.raw_detections,
                 tracks=[
@@ -612,10 +817,67 @@ def query_camera_result_overlay(
     )
 
 
+def query_camera_result_coverage(
+    db: Session,
+    camera_id: int,
+    *,
+    start: datetime,
+    end: datetime,
+    result_version_id: int | None = None,
+) -> ResultCoverageRead:
+    """Return result coverage counters for a camera/time window."""
+
+    effective_version_id = _resolve_effective_version_id_for_camera(
+        db,
+        camera_id,
+        result_version_id=result_version_id,
+        start=start,
+        end=end,
+    )
+    frame_filters = [
+        FrameResult.camera_id == camera_id,
+        FrameResult.absolute_timestamp >= start,
+        FrameResult.absolute_timestamp <= end,
+    ]
+    if effective_version_id is not None:
+        frame_filters.append(FrameResult.analysis_result_version_id == effective_version_id)
+
+    aggregate = db.execute(
+        select(
+            func.min(FrameResult.absolute_timestamp),
+            func.max(FrameResult.absolute_timestamp),
+            func.count(FrameResult.id),
+            func.sum(case((FrameResult.alignment_status == "aligned", 1), else_=0)),
+            func.sum(case((FrameResult.alignment_status == "unaligned", 1), else_=0)),
+            func.min(FrameResult.analysis_result_version_id),
+            func.min(FrameResult.dataset_slug),
+        ).where(*frame_filters)
+    ).one()
+
+    first_frame_timestamp, last_frame_timestamp, frame_count, aligned_count, unaligned_count, resolved_version_id, dataset_slug = aggregate
+    resolved_version_id = resolved_version_id or effective_version_id
+    version = db.get(AnalysisResultVersion, resolved_version_id) if resolved_version_id is not None else None
+
+    return ResultCoverageRead(
+        camera_id=camera_id,
+        result_version_id=resolved_version_id,
+        result_version_slug=version.slug if version is not None else None,
+        dataset_slug=dataset_slug,
+        window_start=start,
+        window_end=end,
+        first_frame_timestamp=_ensure_utc_timestamp(first_frame_timestamp),
+        last_frame_timestamp=_ensure_utc_timestamp(last_frame_timestamp),
+        frame_count=int(frame_count or 0),
+        aligned_frame_count=int(aligned_count or 0),
+        unaligned_frame_count=int(unaligned_count or 0),
+    )
+
+
 __all__ = [
     "ResultIngestConflictError",
     "ensure_analysis_result_version",
     "ingest_result_batch",
     "list_camera_result_statuses",
+    "query_camera_result_coverage",
     "query_camera_result_overlay",
 ]

@@ -98,8 +98,11 @@ class ResultIngestBatch(Base):
     frame_count: Mapped[int] = mapped_column(Integer, nullable=False)
     duplicate_frame_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     duplicate_delivery_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    conflict_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    failed_delivery_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     alignment_warning_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     status: Mapped[str] = mapped_column(ingest_batch_status_enum, nullable=False)
+    last_error_detail: Mapped[str | None] = mapped_column(String(512), nullable=True)
     last_received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -5,9 +6,12 @@ from sqlalchemy.orm import Session
 
 from apps.api.db.models.devices import Camera, StreamSession
 from apps.api.devices import SESSION_STATUSES
-from apps.api.devices.adapters import get_source_adapter, normalize_camera_source
+from apps.api.devices.adapters import NormalizedSource, get_source_adapter, normalize_camera_source
 from apps.api.devices.runtime import RuntimeSessionDescriptor, get_ingestion_runtime_manager
+from apps.api.results.package import ReplayDatasetManifestError, load_replay_dataset_manifest
 from apps.api.settings import get_settings
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _supports_row_locking(db: Session) -> bool:
@@ -38,6 +42,40 @@ def _database_url_for_session(db: Session) -> str:
     if bind is None:
         raise ValueError("Database bind is not configured")
     return bind.url.render_as_string(hide_password=False)
+
+
+def _resolve_manifest_bound_simulated_edge_source(camera: Camera) -> NormalizedSource | None:
+    settings = get_settings()
+
+    try:
+        manifest = load_replay_dataset_manifest(settings.result_manifest_path)
+    except ReplayDatasetManifestError as error:
+        LOGGER.debug("Falling back to camera source for %s because replay manifest was unavailable: %s", camera.slug, error)
+        return None
+
+    channel = manifest.channels_by_camera_slug.get(camera.slug)
+    if channel is None:
+        return None
+
+    exists = channel.video_path.exists()
+    return NormalizedSource(
+        source_type="simulated_edge",
+        resolved_uri=str(channel.video_path),
+        health_state="healthy" if exists else "waiting_for_source",
+        last_error=None if exists else f"Simulated edge source does not exist: {channel.video_path}",
+    )
+
+
+def _resolve_runtime_source(camera: Camera) -> NormalizedSource:
+    if camera.source_type == "simulated_edge":
+        manifest_source = _resolve_manifest_bound_simulated_edge_source(camera)
+        if manifest_source is not None:
+            return manifest_source
+    return normalize_camera_source(camera)
+
+
+def _persist_runtime_source(stream_session: StreamSession, normalized_source: NormalizedSource) -> None:
+    stream_session.normalized_source = normalized_source.to_json()
 
 
 def _collapse_active_stream_sessions(
@@ -77,7 +115,9 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
     existing_stream_session = _collapse_active_stream_sessions(db, camera, keep_active=True)
     if existing_stream_session is not None:
         if not runtime_manager.has_active_session(camera.id):
-            normalized_source = normalize_camera_source(camera)
+            normalized_source = _resolve_runtime_source(camera)
+            _persist_runtime_source(existing_stream_session, normalized_source)
+            db.add(existing_stream_session)
             runtime_manager.start_session(
                 RuntimeSessionDescriptor(
                     camera_id=camera.id,
@@ -99,13 +139,12 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
                     database_url=_database_url_for_session(db),
                 )
             )
-            db.refresh(existing_stream_session)
         db.commit()
         db.refresh(existing_stream_session)
         return existing_stream_session
 
     source_adapter = get_source_adapter(camera.source_type)
-    normalized_source = normalize_camera_source(camera)
+    normalized_source = _resolve_runtime_source(camera)
     status = "starting"
     if status not in SESSION_STATUSES:
         raise ValueError(f"Unsupported stream session status: {status}")

@@ -159,6 +159,25 @@ describe("frontend auth shell", () => {
         ]);
       }
 
+      if (url.includes("/results/cameras/44/coverage")) {
+        expect(url).toContain("start=");
+        expect(url).toContain("end=");
+        expect(url).toContain("result_version_id=1");
+        return jsonResponse({
+          camera_id: 44,
+          result_version_id: 1,
+          result_version_slug: "realtime",
+          dataset_slug: "city-demo-16",
+          window_start: "2026-03-29T09:17:03Z",
+          window_end: "2026-03-29T09:22:03Z",
+          first_frame_timestamp: "2026-03-29T09:21:58Z",
+          last_frame_timestamp: "2026-03-29T09:22:03Z",
+          frame_count: 6,
+          aligned_frame_count: 5,
+          unaligned_frame_count: 1,
+        });
+      }
+
       if (url.includes("/results/cameras/44/overlay")) {
         expect(url).toContain("start=");
         expect(url).toContain("end=");
@@ -218,7 +237,7 @@ describe("frontend auth shell", () => {
     ).not.toBeInTheDocument();
     expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
     expect(screen.getByText("monitoring_operator")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 
   test("shows only analyst sections in the shell navigation", async () => {

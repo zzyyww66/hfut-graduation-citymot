@@ -105,8 +105,23 @@ class ResultOverlayRead(BaseModel):
     alignment_warning_count_total: int
 
 
+class ResultCoverageRead(BaseModel):
+    camera_id: int
+    result_version_id: int | None
+    result_version_slug: str | None
+    dataset_slug: str | None
+    window_start: datetime
+    window_end: datetime
+    first_frame_timestamp: datetime | None
+    last_frame_timestamp: datetime | None
+    frame_count: int
+    aligned_frame_count: int
+    unaligned_frame_count: int
+
+
 __all__ = [
     "CameraResultStatusRead",
+    "ResultCoverageRead",
     "ResultFrameIngest",
     "ResultIngestBatchCreate",
     "ResultIngestBatchRead",

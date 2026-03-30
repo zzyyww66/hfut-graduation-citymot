@@ -48,3 +48,17 @@ export type CameraResultOverlay = {
   alignment_warning_count_total: number;
   frames: OverlayFrame[];
 };
+
+export type CameraResultCoverage = {
+  camera_id: number;
+  result_version_id: number | null;
+  result_version_slug: string | null;
+  dataset_slug: string | null;
+  window_start: string;
+  window_end: string;
+  first_frame_timestamp: string | null;
+  last_frame_timestamp: string | null;
+  frame_count: number;
+  aligned_frame_count: number;
+  unaligned_frame_count: number;
+};

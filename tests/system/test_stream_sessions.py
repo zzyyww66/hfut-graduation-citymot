@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -22,6 +23,22 @@ from apps.api.settings import get_settings
 
 def make_frame() -> np.ndarray:
     return np.zeros((8, 8, 3), dtype=np.uint8)
+
+
+def write_result_manifest(root: Path, *, channels: list[dict[str, object]]) -> Path:
+    manifest_path = root / "manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "dataset_slug": "city-demo-16",
+                "dataset_start_at": "2026-03-30T08:00:00Z",
+                "channels": channels,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return manifest_path
 
 
 @pytest.fixture(autouse=True)
@@ -267,6 +284,180 @@ def test_missing_simulated_edge_source_starts_degraded(
         assert stream_session.reconnect_backoff_seconds == 5
         assert "demo-01.mp4" in stream_session.last_error
         assert stream_session.normalized_source["source_type"] == "simulated_edge"
+
+
+def test_simulated_edge_session_prefers_manifest_video_for_mapped_camera(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    del configured_db
+    dataset_root = tmp_path / "result-dataset"
+    manifest_path = write_result_manifest(
+        dataset_root,
+        channels=[
+            {
+                "camera_slug": "demo-01",
+                "video_relpath": "videos/demo-01.mp4",
+                "result_relpath": "results/demo-01.jsonl",
+                "offset_ms": 0,
+            }
+        ],
+    )
+    expected_video_path = dataset_root / "videos/demo-01.mp4"
+    expected_video_path.parent.mkdir(parents=True, exist_ok=True)
+    expected_video_path.write_bytes(b"video")
+    (dataset_root / "results").mkdir(parents=True, exist_ok=True)
+    (dataset_root / "results/demo-01.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(dataset_root))
+    monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
+    get_settings.cache_clear()
+
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield make_frame()
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="manifest-node", name="Manifest Node", node_type="simulated_edge")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="simulated_edge",
+            source_uri="wrong/demo-01.mp4",
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+
+        assert stream_session.status == "running"
+        assert stream_session.health_state == "healthy"
+        assert stream_session.normalized_source["resolved_uri"] == str(expected_video_path)
+
+
+def test_existing_simulated_edge_session_repair_updates_persisted_manifest_video_source(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    del configured_db
+    dataset_root = tmp_path / "result-dataset"
+    manifest_path = write_result_manifest(
+        dataset_root,
+        channels=[
+            {
+                "camera_slug": "demo-01",
+                "video_relpath": "videos/demo-01.mp4",
+                "result_relpath": "results/demo-01.jsonl",
+                "offset_ms": 0,
+            }
+        ],
+    )
+    expected_video_path = dataset_root / "videos/demo-01.mp4"
+    expected_video_path.parent.mkdir(parents=True, exist_ok=True)
+    expected_video_path.write_bytes(b"video")
+    (dataset_root / "results").mkdir(parents=True, exist_ok=True)
+    (dataset_root / "results/demo-01.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(dataset_root))
+    monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
+    get_settings.cache_clear()
+
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield make_frame()
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="manifest-node", name="Manifest Node", node_type="simulated_edge")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="simulated_edge",
+            source_uri="wrong/demo-01.mp4",
+            status="running",
+        )
+        session.add_all([edge_node, camera])
+        session.flush()
+        existing_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"source_type": "simulated_edge", "resolved_uri": "wrong/demo-01.mp4"},
+            started_at=datetime.now(UTC),
+        )
+        session.add(existing_stream_session)
+        session.commit()
+
+        repaired_stream_session = start_stream_session(session, camera.id)
+
+        assert repaired_stream_session.id == existing_stream_session.id
+        assert repaired_stream_session.normalized_source["resolved_uri"] == str(expected_video_path)
+
+
+def test_simulated_edge_session_falls_back_to_camera_source_when_manifest_has_no_channel_mapping(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    del configured_db
+    dataset_root = tmp_path / "result-dataset"
+    manifest_path = write_result_manifest(
+        dataset_root,
+        channels=[
+            {
+                "camera_slug": "other-camera",
+                "video_relpath": "videos/other-camera.mp4",
+                "result_relpath": "results/other-camera.jsonl",
+                "offset_ms": 0,
+            }
+        ],
+    )
+    fallback_video_path = dataset_root / "videos/demo-01.mp4"
+    fallback_video_path.parent.mkdir(parents=True, exist_ok=True)
+    fallback_video_path.write_bytes(b"video")
+    (dataset_root / "videos/other-camera.mp4").write_bytes(b"video")
+    (dataset_root / "results").mkdir(parents=True, exist_ok=True)
+    (dataset_root / "results/other-camera.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(dataset_root))
+    monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
+    get_settings.cache_clear()
+
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield make_frame()
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="fallback-node", name="Fallback Node", node_type="simulated_edge")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="simulated_edge",
+            source_uri="videos/demo-01.mp4",
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+
+        assert stream_session.status == "running"
+        assert stream_session.health_state == "healthy"
+        assert stream_session.normalized_source["resolved_uri"] == str(fallback_video_path)
 
 
 @pytest.mark.parametrize("unsafe_source_uri", ["/tmp/demo-unsafe.mp4", "../outside/demo-unsafe.mp4"])

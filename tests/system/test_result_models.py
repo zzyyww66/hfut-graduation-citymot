@@ -171,6 +171,9 @@ def test_phase_five_tables_are_registered() -> None:
         if isinstance(constraint, UniqueConstraint)
     }
     assert ("frame_result_id", "track_id") in unique_constraints
+    assert "conflict_count" in ResultIngestBatch.__table__.c
+    assert "failed_delivery_count" in ResultIngestBatch.__table__.c
+    assert "last_error_detail" in ResultIngestBatch.__table__.c
     batch_unique_constraints = {
         tuple(column.name for column in constraint.columns)
         for constraint in ResultIngestBatch.__table__.constraints
@@ -218,6 +221,8 @@ def test_phase_five_migration_creates_result_tables(monkeypatch: pytest.MonkeyPa
             for constraint in inspector.get_unique_constraints("result_ingest_batches")
         }
         assert ("id", "analysis_result_version_id", "camera_id", "stream_session_id") in batch_unique_constraints
+        batch_columns = {column["name"] for column in inspector.get_columns("result_ingest_batches")}
+        assert {"conflict_count", "failed_delivery_count", "last_error_detail"} <= batch_columns
         frame_foreign_keys = {
             (
                 tuple(foreign_key["constrained_columns"]),
@@ -242,6 +247,38 @@ def test_phase_five_migration_creates_result_tables(monkeypatch: pytest.MonkeyPa
                 )
             ).all()
         assert versions == [("realtime", "realtime", "Realtime", True)]
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_phase_five_diagnostics_migration_upgrades_existing_phase_five_schema(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase5_results_upgrade.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+
+    alembic_config = Config("alembic.ini")
+    command.upgrade(alembic_config, "20260330_0006")
+
+    engine = create_engine(database_url)
+    try:
+        inspector = inspect(engine)
+        batch_columns = {column["name"] for column in inspector.get_columns("result_ingest_batches")}
+        assert "conflict_count" not in batch_columns
+        assert "failed_delivery_count" not in batch_columns
+        assert "last_error_detail" not in batch_columns
+    finally:
+        engine.dispose()
+
+    command.upgrade(alembic_config, "head")
+
+    engine = create_engine(database_url)
+    try:
+        inspector = inspect(engine)
+        batch_columns = {column["name"] for column in inspector.get_columns("result_ingest_batches")}
+        assert {"conflict_count", "failed_delivery_count", "last_error_detail"} <= batch_columns
     finally:
         engine.dispose()
         get_settings.cache_clear()

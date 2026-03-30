@@ -1,6 +1,10 @@
 import { apiRequest } from "../lib/api";
 
-import type { CameraResultOverlay, ResultIngestStatus } from "./types";
+import type {
+  CameraResultCoverage,
+  CameraResultOverlay,
+  ResultIngestStatus,
+} from "./types";
 
 export function listResultStatuses(cameraIds: number[], accessToken: string) {
   const params = new URLSearchParams();
@@ -38,6 +42,36 @@ export function getCameraOverlay(
 
   return apiRequest<CameraResultOverlay>(
     `/results/cameras/${cameraId}/overlay?${params.toString()}`,
+    {
+      accessToken,
+    },
+  );
+}
+
+export function getCameraCoverage(
+  cameraId: number,
+  accessToken: string,
+  {
+    start,
+    end,
+    resultVersionId,
+  }: {
+    start: string;
+    end: string;
+    resultVersionId?: number | null;
+  },
+) {
+  const params = new URLSearchParams({
+    start,
+    end,
+  });
+
+  if (resultVersionId !== undefined && resultVersionId !== null) {
+    params.set("result_version_id", String(resultVersionId));
+  }
+
+  return apiRequest<CameraResultCoverage>(
+    `/results/cameras/${cameraId}/coverage?${params.toString()}`,
     {
       accessToken,
     },
