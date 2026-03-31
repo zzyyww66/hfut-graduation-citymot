@@ -127,6 +127,41 @@ def test_result_ingest_emits_event_created_and_overlay_updated_websocket_message
     assert second_message["result_version_slug"] == "realtime"
 
 
+def test_result_ingest_requests_dashboard_snapshot_refresh_for_connected_realtime_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    ticket = _get_ws_ticket(client, headers)
+    payload = build_ingest_payload(camera_id, stream_session_id)
+    payload["frames"][0]["events"] = [
+        {
+            "event_type": "intrusion_detected",
+            "severity": "critical",
+            "title": "Intrusion detected",
+            "detail": "Realtime subscribers should be told to refresh the dashboard snapshot.",
+            "focus_recommended": True,
+            "focus_reason": "result:intrusion_detected",
+        }
+    ]
+
+    with client.websocket_connect(f"/api/v1/realtime/ws?ticket={ticket}") as websocket:
+        response = client.post(
+            "/api/v1/results/ingest/batches",
+            headers=EDGE_HEADERS,
+            json=payload,
+        )
+
+        assert response.status_code == 202
+        observed_types: set[str] = set()
+        for _ in range(3):
+            observed_types.add(_receive_json_with_timeout(websocket)["type"])
+
+    assert "dashboard.snapshot.refreshed" in observed_types
+    assert "event.created" in observed_types
+    assert "overlay.updated" in observed_types
+
+
 def test_realtime_websocket_rejects_invalid_ticket(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

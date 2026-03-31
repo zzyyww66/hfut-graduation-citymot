@@ -23,6 +23,9 @@ export type RealtimeChannelSummary = {
   recording_health: string;
   result_freshness: string;
   alert_count: number;
+  latest_detection_count: number;
+  latest_track_count: number;
+  focus_recommended: boolean;
   latest_error: string | null;
   history_handoff_url: string;
   focused: boolean;

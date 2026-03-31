@@ -5,7 +5,13 @@ import threading
 from collections import deque
 from dataclasses import dataclass, field
 
-from apps.api.realtime.schemas import RealtimeEventRead, RealtimeFocusStateRead
+from apps.api.realtime.schemas import (
+    RealtimeChannelSummaryRead,
+    RealtimeDashboardSnapshotRead,
+    RealtimeEventRead,
+    RealtimeFocusStateRead,
+    RealtimeMediaDescriptorRead,
+)
 
 RealtimeHubMessage = dict[str, object]
 REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE = 32
@@ -118,6 +124,14 @@ class RealtimeEventHub:
         for subscription in subscribers:
             subscription.publish(message)
 
+    def subscribed_user_ids(self) -> list[int]:
+        with self._lock:
+            return [
+                user_id
+                for user_id, subscriptions in self._subscriptions.items()
+                if subscriptions
+            ]
+
     def reset(self) -> None:
         with self._lock:
             subscriptions = [
@@ -146,6 +160,19 @@ def focus_updated_message(focus: RealtimeFocusStateRead) -> RealtimeHubMessage:
     return {"type": "focus.updated", "focus": focus.model_dump(mode="json")}
 
 
+def dashboard_snapshot_refreshed_message(
+    snapshot: RealtimeDashboardSnapshotRead,
+) -> RealtimeHubMessage:
+    return {
+        "type": "dashboard.snapshot.refreshed",
+        "snapshot": snapshot.model_dump(mode="json"),
+    }
+
+
+def channel_updated_message(channel: RealtimeChannelSummaryRead) -> RealtimeHubMessage:
+    return {"type": "channel.updated", "channel": channel.model_dump(mode="json")}
+
+
 def event_created_message(event: RealtimeEventRead) -> RealtimeHubMessage:
     return {"type": "event.created", "event": event.model_dump(mode="json")}
 
@@ -162,6 +189,31 @@ def overlay_updated_message(
         "result_version_id": result_version_id,
         "result_version_slug": result_version_slug,
     }
+
+
+def media_status_changed_message(
+    media: RealtimeMediaDescriptorRead,
+) -> RealtimeHubMessage:
+    return {"type": "media.status.changed", "media": media.model_dump(mode="json")}
+
+
+def publish_dashboard_snapshot_refreshed(
+    *,
+    user_id: int,
+    snapshot: RealtimeDashboardSnapshotRead,
+) -> None:
+    get_realtime_event_hub().publish(
+        dashboard_snapshot_refreshed_message(snapshot),
+        user_id=user_id,
+    )
+
+
+def publish_channel_updated(
+    *,
+    channel: RealtimeChannelSummaryRead,
+    user_id: int | None = None,
+) -> None:
+    get_realtime_event_hub().publish(channel_updated_message(channel), user_id=user_id)
 
 
 def publish_focus_updated(*, user_id: int, focus: RealtimeFocusStateRead) -> None:
@@ -189,16 +241,30 @@ def publish_overlay_updated(
     )
 
 
+def publish_media_status_changed(
+    *,
+    media: RealtimeMediaDescriptorRead,
+    user_id: int | None = None,
+) -> None:
+    get_realtime_event_hub().publish(media_status_changed_message(media), user_id=user_id)
+
+
 __all__ = [
     "REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE",
     "RealtimeEventHub",
     "RealtimeEventSubscription",
     "RealtimeHubMessage",
+    "channel_updated_message",
+    "dashboard_snapshot_refreshed_message",
     "event_created_message",
     "focus_updated_message",
     "get_realtime_event_hub",
+    "media_status_changed_message",
     "overlay_updated_message",
+    "publish_channel_updated",
+    "publish_dashboard_snapshot_refreshed",
     "publish_focus_updated",
+    "publish_media_status_changed",
     "publish_overlay_updated",
     "publish_result_events",
     "reset_realtime_event_hub",

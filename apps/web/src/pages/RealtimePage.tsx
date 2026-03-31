@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { HlsVideo } from "../realtime/HlsVideo";
+import { RealtimeOverlayLayer } from "../realtime/RealtimeOverlayLayer";
 import {
   getRealtimeDashboard,
   patchRealtimeFocus,
@@ -127,11 +128,22 @@ function getFocusModeLabel(focus: RealtimeFocusState | null | undefined) {
   }
 }
 
+function getEffectiveFocusCameraId(focus: RealtimeFocusState) {
+  switch (focus.mode) {
+    case "manual_locked":
+      return focus.camera_id ?? focus.locked_camera_id;
+    case "manual_with_auto_follow":
+    case "auto_follow":
+    default:
+      return focus.camera_id;
+  }
+}
+
 function resolveFocusCameraId(
   focus: RealtimeFocusState,
   channels: RealtimeChannelSummary[],
 ) {
-  const explicitCameraId = focus.locked_camera_id ?? focus.camera_id;
+  const explicitCameraId = getEffectiveFocusCameraId(focus);
 
   if (
     explicitCameraId !== null &&
@@ -269,7 +281,11 @@ function shouldIgnoreIncomingFocus(
 }
 
 function getLatestOverlayFrame(overlay: RealtimeOverlay | null) {
-  return overlay?.frames[0] ?? null;
+  if (overlay === null || overlay.frames.length === 0) {
+    return null;
+  }
+
+  return overlay.frames[overlay.frames.length - 1] ?? null;
 }
 
 function getLatestOverlayFrameTimestampMs(overlay: RealtimeOverlay | null) {
@@ -282,6 +298,24 @@ function getFocusReasonText(focus: RealtimeFocusState | null | undefined) {
   }
 
   return focus.last_switch_reason.replace(":", " / ");
+}
+
+function getSummaryCount(value: number | null | undefined) {
+  if (value === null || value === undefined || Number.isNaN(value)) {
+    return 0;
+  }
+
+  return Math.max(0, value);
+}
+
+function formatSummaryCount(
+  value: number | null | undefined,
+  singularLabel: string,
+  pluralLabel: string,
+) {
+  const count = getSummaryCount(value);
+
+  return `${count} ${count === 1 ? singularLabel : pluralLabel}`;
 }
 
 function applySocketMessage(
@@ -1087,6 +1121,21 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                       {channel.latest_error === null ? null : (
                         <p className="channel-rail__error">{channel.latest_error}</p>
                       )}
+
+                      {!isActiveChannel ? (
+                        <div className="channel-rail__actions">
+                          <button
+                            className="session-button session-button--secondary channel-rail__focus-button"
+                            disabled={isFocusUpdating}
+                            onClick={() => {
+                              handlePromoteCamera(channel.camera_id);
+                            }}
+                            type="button"
+                          >
+                            {`Focus ${channel.display_name}`}
+                          </button>
+                        </div>
+                      ) : null}
                     </article>
                   </li>
                 );
@@ -1200,6 +1249,13 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   }}
                   playsInline
                 />
+                {overlay === null ? null : (
+                  <RealtimeOverlayLayer
+                    ariaLabel="Primary overlay layer"
+                    className="primary-stage__overlay"
+                    overlay={overlay}
+                  />
+                )}
 
                 <div className="primary-stage__hud">
                   <div>
@@ -1251,6 +1307,16 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 const isTileMediaDegraded =
                   tileMediaFailureKey !== null &&
                   mediaFailures[tileMediaFailureKey] === true;
+                const latestTrackSummary = formatSummaryCount(
+                  channel.latest_track_count,
+                  "track",
+                  "tracks",
+                );
+                const latestDetectionSummary = formatSummaryCount(
+                  channel.latest_detection_count,
+                  "detection",
+                  "detections",
+                );
 
                 return (
                   <button
@@ -1286,6 +1352,19 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                       <span className="secondary-tile__meta">
                         {formatStatusValue(channel.result_freshness)}
                       </span>
+                      <div className="secondary-tile__summary">
+                        <span className="secondary-tile__summary-item">
+                          {latestTrackSummary}
+                        </span>
+                        <span className="secondary-tile__summary-item">
+                          {latestDetectionSummary}
+                        </span>
+                        {channel.focus_recommended ? (
+                          <span className="secondary-tile__summary-hint">
+                            Focus recommended
+                          </span>
+                        ) : null}
+                      </div>
                       {isTileMediaDegraded ? (
                         <span className="secondary-tile__status">
                           Playback degraded

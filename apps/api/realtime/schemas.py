@@ -15,6 +15,9 @@ class RealtimeChannelSummaryRead(BaseModel):
     recording_health: str
     result_freshness: str
     alert_count: int
+    latest_detection_count: int = 0
+    latest_track_count: int = 0
+    focus_recommended: bool = False
     latest_error: str | None = None
     history_handoff_url: str
     focused: bool

@@ -802,6 +802,8 @@ a {
 .detail-stack__incident-title,
 .detail-stack__incident-copy,
 .secondary-tile__meta,
+.secondary-tile__summary-item,
+.secondary-tile__summary-hint,
 .focus-reason,
 .primary-stage__status,
 .primary-stage__hud-label,
@@ -862,6 +864,16 @@ a {
 .channel-rail__error {
   color: #991b1b;
   line-height: 1.5;
+}
+
+.channel-rail__actions {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.channel-rail__focus-button {
+  padding: 8px 12px;
+  font-size: 0.82rem;
 }
 
 .focus-controls {
@@ -957,10 +969,19 @@ a {
   aspect-ratio: 16 / 9;
 }
 
+.primary-stage__overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
 .primary-stage__hud {
   position: absolute;
   right: 14px;
   bottom: 14px;
+  z-index: 1;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
@@ -1031,6 +1052,36 @@ a {
 .secondary-tile__copy {
   display: grid;
   gap: 4px;
+}
+
+.secondary-tile__summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.secondary-tile__summary-item,
+.secondary-tile__summary-hint {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.secondary-tile__summary-item {
+  border: 1px solid rgba(15, 118, 105, 0.14);
+  background: rgba(15, 118, 105, 0.08);
+  color: #0f5f56;
+}
+
+.secondary-tile__summary-hint {
+  border: 1px solid rgba(180, 83, 9, 0.16);
+  background: rgba(245, 158, 11, 0.12);
+  color: #9a3412;
 }
 
 .secondary-tile__title {

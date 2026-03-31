@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import Camera, RecordingSegment, StreamSession
+from apps.api.db.session import SessionLocal
 from apps.api.db.models.results import (
     AnalysisResultVersion,
     FrameResult,
@@ -19,7 +20,14 @@ from apps.api.db.models.results import (
     TrackPoint,
 )
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
-from apps.api.realtime.event_hub import publish_overlay_updated, publish_result_events
+from apps.api.realtime.event_hub import (
+    get_realtime_event_hub,
+    publish_channel_updated,
+    publish_dashboard_snapshot_refreshed,
+    publish_media_status_changed,
+    publish_overlay_updated,
+    publish_result_events,
+)
 from apps.api.realtime.schemas import RealtimeEventRead
 from apps.api.results.schemas import (
     CameraResultStatusRead,
@@ -726,6 +734,14 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                 accepted_response.camera_id,
                 accepted_response.batch_sequence,
             )
+        try:
+            _publish_realtime_dashboard_refreshes(accepted_response.camera_id)
+        except Exception:
+            LOGGER.exception(
+                "Failed to publish realtime dashboard refresh for camera %s batch %s",
+                accepted_response.camera_id,
+                accepted_response.batch_sequence,
+            )
         return accepted_response
 
 
@@ -807,6 +823,84 @@ def list_camera_result_statuses(
         )
 
     return statuses
+
+
+def list_camera_latest_frame_summaries(
+    db: Session,
+    camera_ids: list[int],
+    *,
+    result_version_id: int | None = None,
+) -> dict[int, dict[str, int]]:
+    """Return latest-frame detection/track counts per camera."""
+
+    summaries: dict[int, dict[str, int]] = {}
+    for camera_id in camera_ids:
+        effective_version_id = _resolve_effective_version_id_for_camera(
+            db,
+            camera_id,
+            result_version_id=result_version_id,
+        )
+        frame_filters = [FrameResult.camera_id == camera_id]
+        if effective_version_id is not None:
+            frame_filters.append(FrameResult.analysis_result_version_id == effective_version_id)
+
+        latest_frame = db.scalar(
+            select(FrameResult)
+            .where(*frame_filters)
+            .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
+        )
+        if latest_frame is None:
+            summaries[camera_id] = {
+                "latest_detection_count": 0,
+                "latest_track_count": 0,
+            }
+            continue
+
+        latest_track_count = db.scalar(
+            select(func.count(TrackObservation.id)).where(
+                TrackObservation.frame_result_id == latest_frame.id,
+            )
+        )
+        summaries[camera_id] = {
+            "latest_detection_count": len(latest_frame.raw_detections or []),
+            "latest_track_count": int(latest_track_count or 0),
+        }
+
+    return summaries
+
+
+def _publish_realtime_dashboard_refreshes(camera_id: int) -> None:
+    user_ids = get_realtime_event_hub().subscribed_user_ids()
+    if not user_ids:
+        return
+
+    from apps.api.realtime.service import build_dashboard_snapshot
+
+    for user_id in user_ids:
+        try:
+            with SessionLocal() as session:
+                snapshot = build_dashboard_snapshot(session, user_id)
+                publish_dashboard_snapshot_refreshed(user_id=user_id, snapshot=snapshot)
+
+                channel = next(
+                    (item for item in snapshot.channels if item.camera_id == camera_id),
+                    None,
+                )
+                if channel is not None:
+                    publish_channel_updated(user_id=user_id, channel=channel)
+
+                media = next(
+                    (item for item in snapshot.media if item.camera_id == camera_id),
+                    None,
+                )
+                if media is not None:
+                    publish_media_status_changed(user_id=user_id, media=media)
+        except Exception:
+            LOGGER.exception(
+                "Failed to publish realtime dashboard refresh for camera %s user %s",
+                camera_id,
+                user_id,
+            )
 
 
 def query_camera_result_overlay(

@@ -348,6 +348,57 @@ def test_realtime_dashboard_snapshot_prefers_higher_priority_event_over_newer_wa
     assert body["focus"]["camera_id"] == critical_camera_id
 
 
+def test_realtime_dashboard_snapshot_penalizes_degraded_channel_when_equal_priority_events_compete(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    healthy_camera_id = camera_ids[1]
+    degraded_camera_id = camera_ids[2]
+    healthy_session_id = lookup_active_stream_session_id(healthy_camera_id)
+    degraded_session_id = lookup_active_stream_session_id(degraded_camera_id)
+
+    with SessionLocal() as session:
+        degraded_stream_session = session.get(StreamSession, degraded_session_id)
+        degraded_camera = session.get(Camera, degraded_camera_id)
+        assert degraded_stream_session is not None
+        assert degraded_camera is not None
+        degraded_stream_session.status = "degraded"
+        degraded_stream_session.health_state = "degraded"
+        degraded_stream_session.last_error = "Decode jitter exceeded threshold"
+        degraded_camera.status = "degraded"
+        degraded_camera.last_error = "Decode jitter exceeded threshold"
+        session.add_all([degraded_stream_session, degraded_camera])
+        session.commit()
+
+    insert_platform_runtime_event(
+        camera_id=healthy_camera_id,
+        stream_session_id=healthy_session_id,
+        event_type="alignment_warning",
+        severity="warning",
+        title="Healthy channel warning",
+        detail="A healthy channel should outrank a degraded channel when event severity ties.",
+        focus_reason="platform:healthy_warning",
+        occurred_at=datetime(2026, 3, 30, 8, 30, 5, tzinfo=UTC),
+    )
+    insert_platform_runtime_event(
+        camera_id=degraded_camera_id,
+        stream_session_id=degraded_session_id,
+        event_type="alignment_warning",
+        severity="warning",
+        title="Degraded channel warning",
+        detail="A slightly newer warning landed on a degraded channel.",
+        focus_reason="platform:degraded_warning",
+        occurred_at=datetime(2026, 3, 30, 8, 30, 6, tzinfo=UTC),
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["focus"]["camera_id"] == healthy_camera_id
+
+
 def test_realtime_dashboard_snapshot_persists_auto_focus_state_across_repeated_snapshots(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

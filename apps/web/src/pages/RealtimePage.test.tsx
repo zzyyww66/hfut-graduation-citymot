@@ -504,6 +504,33 @@ test("keeps the operator selection when a websocket focus suggestion arrives aft
   ).toBeInTheDocument();
 });
 
+test("uses focus.camera_id as the effective primary channel when auto-follow keeps a return target", async () => {
+  installFetchStub({
+    initialFocusCameraId: 112,
+    initialFocusOverrides: {
+      auto_follow_enabled: true,
+      camera_id: 112,
+      last_switch_reason: "result:queue_build_up",
+      locked_camera_id: 105,
+      mode: "manual_with_auto_follow",
+      return_camera_id: 105,
+    },
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "112",
+    );
+  });
+
+  expect(screen.getByRole("button", { name: "Return to Channel 05" })).toBeInTheDocument();
+});
+
 test("resumes auto-follow with a backend-valid payload that omits camera_id", async () => {
   const { patchPayloads } = installFetchStub();
 
@@ -914,6 +941,29 @@ test("focuses an event channel when the operator clicks an event while follow be
   });
 });
 
+test("promotes a channel directly from the device state rail", async () => {
+  const { patchPayloads } = installFetchStub();
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  fireEvent.click(screen.getByRole("button", { name: "Focus Channel 07" }));
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "107",
+    );
+  });
+
+  expect(patchPayloads).toContainEqual({
+    auto_follow_enabled: true,
+    camera_id: 107,
+    mode: "manual_with_auto_follow",
+  });
+});
+
 test("does not override a manual lock when the operator clicks an event and surfaces an explicit notice", async () => {
   const { patchPayloads } = installFetchStub();
 
@@ -1305,6 +1355,87 @@ test("surfaces a history handoff link and a return-to-manual affordance from the
     camera_id: 104,
     mode: "manual_with_auto_follow",
   });
+});
+
+test("renders the newest overlay counts and lightweight secondary overlay summaries", async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (url.endsWith("/realtime/dashboard")) {
+      const dashboard = createDashboard(101);
+      dashboard.channels = dashboard.channels.map((channel) =>
+        channel.camera_id === 106
+          ? {
+              ...channel,
+              focus_recommended: true,
+              latest_detection_count: 5,
+              latest_track_count: 4,
+            }
+          : channel,
+      );
+      return jsonResponse(dashboard);
+    }
+
+    if (url.endsWith("/realtime/focus")) {
+      return jsonResponse(createFocusState(101));
+    }
+
+    const overlayMatch = url.match(/\/realtime\/cameras\/(\d+)\/overlay\?/);
+    if (overlayMatch) {
+      return jsonResponse({
+        ...createOverlay(Number(overlayMatch[1])),
+        frames: [
+          {
+            absolute_timestamp: "2026-03-31T02:00:01Z",
+            alignment_status: "aligned",
+            detections: [{ bbox: [20, 30, 150, 210], score: 0.92, class_id: 0 }],
+            id: 1_001,
+            tracks: [{ track_id: 101, bbox: [20, 30, 150, 210], score: 0.89, class_id: 0 }],
+          },
+          {
+            absolute_timestamp: "2026-03-31T02:00:09Z",
+            alignment_status: "aligned",
+            detections: [
+              { bbox: [24, 34, 154, 214], score: 0.93, class_id: 0 },
+              { bbox: [160, 60, 230, 190], score: 0.87, class_id: 0 },
+            ],
+            id: 1_002,
+            tracks: [
+              { track_id: 101, bbox: [24, 34, 154, 214], score: 0.91, class_id: 0 },
+              { track_id: 202, bbox: [160, 60, 230, 190], score: 0.84, class_id: 0 },
+              { track_id: 303, bbox: [250, 90, 320, 220], score: 0.8, class_id: 0 },
+            ],
+          },
+        ],
+      });
+    }
+
+    throw new Error(`Unhandled request: ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  expect(screen.getByLabelText("Primary overlay layer")).toBeInTheDocument();
+  expect(
+    within(screen.getByRole("region", { name: "Main analysis workspace" })).getByText(
+      "3",
+      { selector: ".primary-stage__hud-value" },
+    ),
+  ).toBeInTheDocument();
+  const secondarySummaryTile = screen.getByRole("button", {
+    name: "Promote Channel 06 to primary analysis",
+  });
+
+  expect(within(secondarySummaryTile).getByText("4 tracks")).toBeInTheDocument();
+  expect(within(secondarySummaryTile).getByText("5 detections")).toBeInTheDocument();
+  expect(within(secondarySummaryTile).getByText("Focus recommended")).toBeInTheDocument();
 });
 
 test("isolates local media degradation to the affected channel tile", async () => {

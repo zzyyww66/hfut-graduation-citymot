@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from sqlalchemy import select
 
-from apps.api.db.models import RecordingSegment
+from apps.api.db.models import PlatformRuntimeEvent, RecordingSegment
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from apps.api.settings import get_settings
@@ -204,6 +204,21 @@ def test_realtime_dashboard_snapshot_marks_unusable_primary_media_unavailable_an
     )
     assert media_event["severity"] == "warning"
     assert "primary media is unavailable" in media_event["detail"].lower()
+
+    with SessionLocal() as session:
+        persisted_media_event = session.scalar(
+            select(PlatformRuntimeEvent)
+            .where(
+                PlatformRuntimeEvent.camera_id == camera_id,
+                PlatformRuntimeEvent.stream_session_id == stream_session_id,
+                PlatformRuntimeEvent.event_type == "realtime_media_unavailable",
+            )
+            .order_by(PlatformRuntimeEvent.occurred_at.desc(), PlatformRuntimeEvent.id.desc())
+        )
+
+    assert persisted_media_event is not None
+    assert persisted_media_event.source_kind == "platform"
+    assert persisted_media_event.severity == "warning"
 
 
 def test_realtime_dashboard_snapshot_keeps_real_events_visible_when_media_failures_fill_event_window(

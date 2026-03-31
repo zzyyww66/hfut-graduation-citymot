@@ -13,7 +13,11 @@ from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.devices.service import list_cameras, list_stream_sessions
 from apps.api.recordings.service import get_camera_recording_status
 from apps.api.results.schemas import CameraResultStatusRead, ResultOverlayRead
-from apps.api.results.service import list_camera_result_statuses, query_camera_result_overlay
+from apps.api.results.service import (
+    list_camera_latest_frame_summaries,
+    list_camera_result_statuses,
+    query_camera_result_overlay,
+)
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
 from apps.api.realtime.event_hub import publish_focus_updated
 from apps.api.realtime.focus import FocusCandidate, FocusPolicy, resolve_focus_transition
@@ -69,9 +73,51 @@ def _event_priority(event: RealtimeEventRead) -> int:
     return 70
 
 
+def _focus_priority_adjustment(channel: RealtimeChannelSummaryRead | None) -> int:
+    if channel is None:
+        return -20
+
+    adjustment = 0
+    normalized_stream_status = channel.stream_status.lower()
+    if normalized_stream_status in {"degraded", "failed", "offline", "stopped", "idle"}:
+        adjustment -= 12
+    elif normalized_stream_status not in {"running", "healthy"}:
+        adjustment -= 4
+
+    normalized_recording_health = channel.recording_health.lower()
+    if normalized_recording_health in {"degraded", "failed", "warning"}:
+        adjustment -= 8
+    elif normalized_recording_health in {"stale", "idle"}:
+        adjustment -= 5
+
+    normalized_result_freshness = channel.result_freshness.lower()
+    if "missing" in normalized_result_freshness:
+        adjustment -= 10
+    elif "stale" in normalized_result_freshness:
+        adjustment -= 6
+
+    if channel.latest_error is not None:
+        adjustment -= 4
+
+    return adjustment
+
+
+def _event_ranking_key(
+    event: RealtimeEventRead,
+    *,
+    channels_by_camera: dict[int, RealtimeChannelSummaryRead],
+) -> tuple[int, datetime, str]:
+    return (
+        _event_priority(event) + _focus_priority_adjustment(channels_by_camera.get(event.camera_id)),
+        event.occurred_at,
+        event.event_id,
+    )
+
+
 def _select_best_focus_event(
     events: Iterable[RealtimeEventRead],
     *,
+    channels_by_camera: dict[int, RealtimeChannelSummaryRead],
     camera_id: int | None = None,
 ) -> RealtimeEventRead | None:
     best_event: RealtimeEventRead | None = None
@@ -83,25 +129,32 @@ def _select_best_focus_event(
         if best_event is None:
             best_event = event
             continue
-        if (_event_priority(event), event.occurred_at, event.event_id) > (
-            _event_priority(best_event),
-            best_event.occurred_at,
-            best_event.event_id,
+        if _event_ranking_key(event, channels_by_camera=channels_by_camera) > _event_ranking_key(
+            best_event,
+            channels_by_camera=channels_by_camera,
         ):
             best_event = event
 
     return best_event
 
 
-def _build_focus_candidate(events: Iterable[RealtimeEventRead]) -> FocusCandidate | None:
-    best_event = _select_best_focus_event(events)
+def _build_focus_candidate(
+    events: Iterable[RealtimeEventRead],
+    *,
+    channels_by_camera: dict[int, RealtimeChannelSummaryRead],
+) -> FocusCandidate | None:
+    best_event = _select_best_focus_event(
+        events,
+        channels_by_camera=channels_by_camera,
+    )
 
     if best_event is None:
         return None
 
     return FocusCandidate(
         camera_id=best_event.camera_id,
-        priority=_event_priority(best_event),
+        priority=_event_priority(best_event)
+        + _focus_priority_adjustment(channels_by_camera.get(best_event.camera_id)),
         reason=best_event.focus_reason or f"event:{best_event.event_type}",
     )
 
@@ -109,25 +162,39 @@ def _build_focus_candidate(events: Iterable[RealtimeEventRead]) -> FocusCandidat
 def _build_current_focus_candidate(
     *,
     current_camera_id: int | None,
+    channels_by_camera: dict[int, RealtimeChannelSummaryRead],
     recent_events: Iterable[RealtimeEventRead],
     result_statuses: dict[int, CameraResultStatusRead],
 ) -> FocusCandidate:
     if current_camera_id is None:
         return FocusCandidate(camera_id=None, priority=0, reason="steady_state")
 
-    best_current_event = _select_best_focus_event(recent_events, camera_id=current_camera_id)
+    best_current_event = _select_best_focus_event(
+        recent_events,
+        channels_by_camera=channels_by_camera,
+        camera_id=current_camera_id,
+    )
     if best_current_event is not None:
         return FocusCandidate(
             camera_id=current_camera_id,
-            priority=_event_priority(best_current_event),
+            priority=_event_priority(best_current_event)
+            + _focus_priority_adjustment(channels_by_camera.get(current_camera_id)),
             reason=best_current_event.focus_reason or f"event:{best_current_event.event_type}",
         )
 
     current_status = result_statuses.get(current_camera_id)
     if current_status is not None and current_status.latest_error is not None:
-        return FocusCandidate(camera_id=current_camera_id, priority=100, reason="event:channel_error")
+        return FocusCandidate(
+            camera_id=current_camera_id,
+            priority=45 + _focus_priority_adjustment(channels_by_camera.get(current_camera_id)),
+            reason="event:channel_error",
+        )
 
-    return FocusCandidate(camera_id=current_camera_id, priority=50, reason="steady_state")
+    return FocusCandidate(
+        camera_id=current_camera_id,
+        priority=50 + _focus_priority_adjustment(channels_by_camera.get(current_camera_id)),
+        reason="steady_state",
+    )
 
 
 def _persist_effective_focus_state(
@@ -176,26 +243,40 @@ def _persist_effective_focus_state(
         db.commit()
 
 
+def _mark_focused_channels(
+    channels: list[RealtimeChannelSummaryRead],
+    *,
+    focus_camera_id: int | None,
+) -> list[RealtimeChannelSummaryRead]:
+    return [
+        channel.model_copy(
+            update={"focused": channel.camera_id == focus_camera_id},
+        )
+        for channel in channels
+    ]
+
+
 def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnapshotRead:
     now = datetime.now(UTC)
     cameras, result_statuses, active_sessions_by_camera, events = _load_dashboard_context(db)
-    focus = resolve_focus_state(
-        db,
-        user_id=user_id,
-        cameras=cameras,
-        result_statuses=result_statuses,
-        recent_events=events,
-        now=now,
-    )
     channels = build_channel_summaries(
         db,
         cameras=cameras,
         result_statuses=result_statuses,
         active_sessions_by_camera=active_sessions_by_camera,
-        focus=focus,
+        focus_camera_id=None,
         recent_events=events,
         now=now,
     )
+    focus = resolve_focus_state(
+        db,
+        user_id=user_id,
+        channels=channels,
+        result_statuses=result_statuses,
+        recent_events=events,
+        now=now,
+    )
+    channels = _mark_focused_channels(channels, focus_camera_id=focus.camera_id)
     media = build_media_descriptors(
         db=db,
         user_id=user_id,
@@ -203,7 +284,16 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
         focus_camera_id=focus.camera_id,
         now=now,
     )
-    events = merge_realtime_events(events, build_media_runtime_events(channels=channels, media=media, now=now))
+    events = merge_realtime_events(
+        events,
+        build_media_runtime_events(
+            db=db,
+            channels=channels,
+            media=media,
+            now=now,
+            existing_events=events,
+        ),
+    )
     return RealtimeDashboardSnapshotRead(
         channels=channels,
         focus=focus,
@@ -241,7 +331,7 @@ def resolve_focus_state(
     db: Session,
     *,
     user_id: int,
-    cameras: list[Camera],
+    channels: list[RealtimeChannelSummaryRead],
     result_statuses: dict[int, CameraResultStatusRead],
     recent_events: list[RealtimeEventRead],
     now: datetime,
@@ -249,8 +339,9 @@ def resolve_focus_state(
     preference = db.get(RealtimeOperatorPreference, user_id)
     mode = "auto_follow" if preference is None else preference.focus_mode
     auto_follow_enabled = True if preference is None else preference.auto_follow_enabled
-    camera_ids = {camera.id for camera in cameras}
-    fallback_camera_id = cameras[0].id if cameras else None
+    camera_ids = {channel.camera_id for channel in channels}
+    fallback_camera_id = channels[0].camera_id if channels else None
+    channels_by_camera = {channel.camera_id: channel for channel in channels}
     locked_camera_id = None if preference is None else preference.locked_camera_id
     manual_camera_id = None if preference is None else preference.last_manual_camera_id
     if manual_camera_id not in camera_ids:
@@ -267,10 +358,14 @@ def resolve_focus_state(
         mode=mode,
         current=_build_current_focus_candidate(
             current_camera_id=current_camera_id,
+            channels_by_camera=channels_by_camera,
             recent_events=recent_events,
             result_statuses=result_statuses,
         ),
-        incoming=_build_focus_candidate(recent_events),
+        incoming=_build_focus_candidate(
+            recent_events,
+            channels_by_camera=channels_by_camera,
+        ),
         manual_camera_id=manual_camera_id,
         last_switched_at=(
             None if preference is None or preference.last_focus_changed_at is None else _normalize_utc(preference.last_focus_changed_at)
@@ -283,7 +378,7 @@ def resolve_focus_state(
     )
 
     resolved_camera_id = transition.camera_id if transition.camera_id in camera_ids else fallback_camera_id
-    if cameras and resolved_camera_id is None:
+    if channels and resolved_camera_id is None:
         resolved_camera_id = fallback_camera_id
 
     _persist_effective_focus_state(
@@ -314,7 +409,7 @@ def build_channel_summaries(
     cameras: list[Camera],
     result_statuses: dict[int, CameraResultStatusRead],
     active_sessions_by_camera: dict[int, StreamSession],
-    focus: RealtimeFocusStateRead,
+    focus_camera_id: int | None,
     recent_events: list[RealtimeEventRead],
     now: datetime,
 ) -> list[RealtimeChannelSummaryRead]:
@@ -324,11 +419,27 @@ def build_channel_summaries(
             continue
         event_counts[event.camera_id] = event_counts.get(event.camera_id, 0) + 1
 
+    latest_frame_summaries = list_camera_latest_frame_summaries(
+        db,
+        [camera.id for camera in cameras],
+    )
+    focus_recommended_cameras = {
+        event.camera_id
+        for event in recent_events
+        if event.camera_id is not None and event.focus_recommended
+    }
     summaries: list[RealtimeChannelSummaryRead] = []
     for camera in cameras:
         active_session = active_sessions_by_camera.get(camera.id)
         result_status = result_statuses.get(camera.id)
         recording_status = get_camera_recording_status(db, camera.id)
+        latest_frame_summary = latest_frame_summaries.get(
+            camera.id,
+            {
+                "latest_detection_count": 0,
+                "latest_track_count": 0,
+            },
+        )
         anchor_at = (
             result_status.latest_frame_timestamp
             if result_status is not None and result_status.latest_frame_timestamp is not None
@@ -349,9 +460,12 @@ def build_channel_summaries(
                 recording_health=str(recording_status["health_state"]),
                 result_freshness=_result_freshness(result_status, now=now),
                 alert_count=event_counts.get(camera.id, 0),
+                latest_detection_count=int(latest_frame_summary["latest_detection_count"]),
+                latest_track_count=int(latest_frame_summary["latest_track_count"]),
+                focus_recommended=camera.id in focus_recommended_cameras,
                 latest_error=latest_error,
                 history_handoff_url=build_history_handoff(camera.id, anchor_at=anchor_at),
-                focused=camera.id == focus.camera_id,
+                focused=camera.id == focus_camera_id,
             )
         )
     return summaries
@@ -406,12 +520,26 @@ def build_media_descriptors(
 
 def build_media_runtime_events(
     *,
+    db: Session,
     channels: list[RealtimeChannelSummaryRead],
     media: list[RealtimeMediaDescriptorRead],
     now: datetime,
+    existing_events: list[RealtimeEventRead],
 ) -> list[RealtimeEventRead]:
     channels_by_camera = {channel.camera_id: channel for channel in channels}
+    existing_signatures = {
+        (
+            event.camera_id,
+            event.event_type,
+            event.title,
+            event.detail,
+        )
+        for event in existing_events
+        if event.source_kind == "platform"
+        and event.event_type == "realtime_media_unavailable"
+    }
     events: list[RealtimeEventRead] = []
+    persisted_rows: list[PlatformRuntimeEvent] = []
     for descriptor in media:
         if descriptor.status == "ready":
             continue
@@ -421,23 +549,50 @@ def build_media_runtime_events(
             continue
 
         severity = "critical" if descriptor.status == "degraded" else "warning"
-        events.append(
-            RealtimeEventRead(
-                event_id=f"runtime-media-{descriptor.camera_id}-{descriptor.profile}",
+        event = RealtimeEventRead(
+            event_id=f"runtime-media-{descriptor.camera_id}-{descriptor.profile}",
+            camera_id=descriptor.camera_id,
+            event_type="realtime_media_unavailable",
+            source_kind="platform",
+            severity=severity,
+            occurred_at=now,
+            title=f"{channel.display_name} realtime media {descriptor.status}",
+            detail=(
+                f"{descriptor.profile} media is {descriptor.status} for "
+                f"{channel.display_name} (stream status: {channel.stream_status})."
+            ),
+            focus_recommended=False,
+            focus_reason=None,
+        )
+        signature = (
+            event.camera_id,
+            event.event_type,
+            event.title,
+            event.detail,
+        )
+        if signature in existing_signatures:
+            continue
+
+        events.append(event)
+        persisted_rows.append(
+            PlatformRuntimeEvent(
                 camera_id=descriptor.camera_id,
-                event_type="realtime_media_unavailable",
+                stream_session_id=channel.active_stream_session_id,
+                event_type=event.event_type,
                 source_kind="platform",
-                severity=severity,
+                severity=event.severity,
+                title=event.title,
+                detail=event.detail,
+                focus_recommended=event.focus_recommended,
+                focus_reason=event.focus_reason,
                 occurred_at=now,
-                title=f"{channel.display_name} realtime media {descriptor.status}",
-                detail=(
-                    f"{descriptor.profile} media is {descriptor.status} for "
-                    f"{channel.display_name} (stream status: {channel.stream_status})."
-                ),
-                focus_recommended=False,
-                focus_reason=None,
             )
         )
+
+    if persisted_rows:
+        db.add_all(persisted_rows)
+        db.commit()
+
     return events
 
 
@@ -602,11 +757,20 @@ def update_focus_preference(
     db.add(preference)
     db.commit()
 
-    cameras, result_statuses, _active_sessions_by_camera, events = _load_dashboard_context(db)
+    cameras, result_statuses, active_sessions_by_camera, events = _load_dashboard_context(db)
+    channels = build_channel_summaries(
+        db,
+        cameras=cameras,
+        result_statuses=result_statuses,
+        active_sessions_by_camera=active_sessions_by_camera,
+        focus_camera_id=None,
+        recent_events=events,
+        now=datetime.now(UTC),
+    )
     focus_state = resolve_focus_state(
         db,
         user_id=user_id,
-        cameras=cameras,
+        channels=channels,
         result_statuses=result_statuses,
         recent_events=events,
         now=datetime.now(UTC),
