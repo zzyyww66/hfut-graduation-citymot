@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { resetApiRuntimeConfigForTests } from "../lib/api";
@@ -213,6 +213,21 @@ function setViewportWidth(width: number) {
 
 function countRequests(fetchMock: ReturnType<typeof vi.fn>, suffix: string) {
   return fetchMock.mock.calls.filter(([input]) => input.toString().endsWith(suffix)).length;
+}
+
+async function flushDashboardWork() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+async function advanceDashboardTime(milliseconds: number) {
+  await act(async () => {
+    vi.advanceTimersByTime(milliseconds);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
 }
 
 function installFetchStub({
@@ -592,18 +607,88 @@ test("refreshes the dashboard before media tickets expire even without media.sta
 
   render(<RealtimePage accessToken="operator-token" />);
 
-  await vi.advanceTimersByTimeAsync(0);
+  await flushDashboardWork();
 
   expect(
     screen.getByRole("heading", { level: 2, name: "Control Tower Dashboard" }),
   ).toBeInTheDocument();
   expect(socketMock.connect).toHaveBeenCalledTimes(1);
 
-  await vi.advanceTimersByTimeAsync(4_000);
+  await advanceDashboardTime(4_000);
   expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
 
-  await vi.advanceTimersByTimeAsync(1_000);
-  await vi.advanceTimersByTimeAsync(0);
+  await advanceDashboardTime(1_000);
+
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(2);
+  expect(socketMock.connect).toHaveBeenCalledTimes(2);
+});
+
+test("still refreshes before media ticket expiry when websocket deltas mutate dashboard state first", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-03-31T02:00:10Z"));
+
+  const { fetchMock } = installFetchStub({
+    dashboardResponder: ({ currentFocus, requestCount }) => {
+      const snapshot = createDashboard(
+        currentFocus.camera_id ?? 101,
+        currentFocus,
+      );
+
+      return jsonResponse({
+        ...snapshot,
+        media: snapshot.media.map((descriptor) => ({
+          ...descriptor,
+          expires_at:
+            requestCount === 1
+              ? "2026-03-31T02:00:20Z"
+              : "2026-03-31T02:05:00Z",
+        })),
+        server_time:
+          requestCount === 1
+            ? "2026-03-31T02:00:10Z"
+            : "2026-03-31T02:00:16Z",
+        ws_ticket: `phase6-ticket-${requestCount}`,
+      });
+    },
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await flushDashboardWork();
+
+  expect(
+    screen.getByRole("heading", { level: 2, name: "Control Tower Dashboard" }),
+  ).toBeInTheDocument();
+  expect(socketMock.connect).toHaveBeenCalledTimes(1);
+
+  const onMessage = socketMock.handlers?.onMessage as
+    | ((message: {
+        event: ReturnType<typeof createDashboard>["events"][number];
+        type: "event.created";
+      }) => void)
+    | undefined;
+
+  await advanceDashboardTime(4_000);
+  onMessage?.({
+    type: "event.created",
+    event: {
+      event_id: "evt-busy-refresh",
+      camera_id: 109,
+      detail: "Busy dashboard delta before expiry refresh.",
+      event_type: "queue_warning",
+      focus_reason: null,
+      focus_recommended: false,
+      occurred_at: "2026-03-31T02:00:14Z",
+      severity: "warning",
+      source_kind: "platform",
+      title: "Queue warning",
+    },
+  });
+  await flushDashboardWork();
+
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
+
+  await advanceDashboardTime(1_000);
 
   expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(2);
   expect(socketMock.connect).toHaveBeenCalledTimes(2);
@@ -634,18 +719,74 @@ test("refreshes the dashboard on a low-frequency cadence so websocket tickets ro
 
   render(<RealtimePage accessToken="operator-token" />);
 
-  await vi.advanceTimersByTimeAsync(0);
+  await flushDashboardWork();
 
   expect(
     screen.getByRole("heading", { level: 2, name: "Control Tower Dashboard" }),
   ).toBeInTheDocument();
   expect(socketMock.connect).toHaveBeenCalledTimes(1);
 
-  await vi.advanceTimersByTimeAsync(29_000);
+  await advanceDashboardTime(29_000);
   expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
 
-  await vi.advanceTimersByTimeAsync(1_000);
-  await vi.advanceTimersByTimeAsync(0);
+  await advanceDashboardTime(1_000);
+
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(2);
+  expect(socketMock.connect).toHaveBeenCalledTimes(2);
+});
+
+test("still refreshes on the low-frequency cadence when websocket deltas update dashboard state first", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-03-31T02:00:10Z"));
+
+  const { fetchMock } = installFetchStub({
+    dashboardResponder: ({ currentFocus, requestCount }) => {
+      const snapshot = createDashboard(
+        currentFocus.camera_id ?? 101,
+        currentFocus,
+      );
+
+      return jsonResponse({
+        ...snapshot,
+        media: snapshot.media.map((descriptor) => ({
+          ...descriptor,
+          expires_at: "2026-03-31T02:10:00Z",
+        })),
+        server_time: "2026-03-31T02:00:10Z",
+        ws_ticket: `phase6-ticket-${requestCount}`,
+      });
+    },
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await flushDashboardWork();
+
+  expect(
+    screen.getByRole("heading", { level: 2, name: "Control Tower Dashboard" }),
+  ).toBeInTheDocument();
+  expect(socketMock.connect).toHaveBeenCalledTimes(1);
+
+  const onMessage = socketMock.handlers?.onMessage as
+    | ((message: {
+        channel: ReturnType<typeof createDashboard>["channels"][number];
+        type: "channel.updated";
+      }) => void)
+    | undefined;
+
+  await advanceDashboardTime(29_000);
+  onMessage?.({
+    type: "channel.updated",
+    channel: {
+      ...createDashboard(101).channels[0],
+      alert_count: 9,
+    },
+  });
+  await flushDashboardWork();
+
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
+
+  await advanceDashboardTime(1_000);
 
   expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(2);
   expect(socketMock.connect).toHaveBeenCalledTimes(2);

@@ -346,6 +346,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const [socketError, setSocketError] = useState<string | null>(null);
   const [mediaFailures, setMediaFailures] = useState<Record<string, true>>({});
   const [dashboardRefreshKey, setDashboardRefreshKey] = useState(0);
+  const [dashboardRefreshDueAtMs, setDashboardRefreshDueAtMs] = useState<number | null>(
+    null,
+  );
   const [overlayRefreshKey, setOverlayRefreshKey] = useState(0);
   const activeCameraIdRef = useRef<number | null>(null);
   const dashboardRef = useRef<RealtimeDashboardSnapshot | null>(null);
@@ -390,18 +393,19 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   }, [isCompactViewport]);
 
   useEffect(() => {
-    if (dashboard === null) {
+    if (dashboardRefreshDueAtMs === null) {
       return;
     }
 
     const refreshTimer = window.setTimeout(() => {
       setDashboardRefreshKey((currentKey) => currentKey + 1);
-    }, getNextDashboardRefreshDelayMs(dashboard));
+      setDashboardRefreshDueAtMs(Date.now() + DASHBOARD_REFRESH_INTERVAL_MS);
+    }, Math.max(0, dashboardRefreshDueAtMs - Date.now()));
 
     return () => {
       window.clearTimeout(refreshTimer);
     };
-  }, [dashboard]);
+  }, [dashboardRefreshDueAtMs]);
 
   useEffect(() => {
     let isCurrent = true;
@@ -429,6 +433,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
           parseTimestampMs(nextDashboard.server_time),
           overlayWindowEndMsRef.current,
         );
+        setDashboardRefreshDueAtMs(
+          Date.now() + getNextDashboardRefreshDelayMs(nextDashboard),
+        );
         setDashboard(nextDashboard);
         setActiveCameraId(resolveFocusCameraId(nextDashboard.focus, nextDashboard.channels));
 
@@ -450,6 +457,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         if (dashboardRef.current === null) {
           setDashboard(null);
           setActiveCameraId(null);
+          setDashboardRefreshDueAtMs(null);
           overlayWindowEndMsRef.current = null;
         }
       } finally {
