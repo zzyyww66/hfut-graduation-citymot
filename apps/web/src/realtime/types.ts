@@ -1,3 +1,157 @@
+export type RealtimeFocusMode =
+  | "manual_locked"
+  | "manual_with_auto_follow"
+  | "auto_follow";
+
+export type RealtimeEventSourceKind = "result" | "platform";
+export type RealtimeEventSeverity = "info" | "warning" | "critical";
+export type RealtimeMediaProfile = "tile" | "primary";
+export type RealtimeSocketEventType =
+  | "dashboard.snapshot.refreshed"
+  | "channel.updated"
+  | "focus.updated"
+  | "event.created"
+  | "overlay.updated"
+  | "media.status.changed";
+
+export type RealtimeChannelSummary = {
+  camera_id: number;
+  camera_slug: string;
+  display_name: string;
+  active_stream_session_id: number | null;
+  stream_status: string;
+  recording_health: string;
+  result_freshness: string;
+  alert_count: number;
+  latest_error: string | null;
+  history_handoff_url: string;
+  focused: boolean;
+};
+
+export type RealtimeFocusState = {
+  mode: RealtimeFocusMode;
+  camera_id: number | null;
+  locked_camera_id: number | null;
+  return_camera_id: number | null;
+  auto_follow_enabled: boolean;
+  last_switch_reason: string | null;
+  cooldown_active: boolean;
+};
+
+export type RealtimeFocusUpdate = {
+  mode: RealtimeFocusMode;
+  camera_id?: number | null;
+  auto_follow_enabled: boolean;
+};
+
+export type RealtimeEvent = {
+  event_id: string;
+  camera_id: number | null;
+  event_type: string;
+  source_kind: RealtimeEventSourceKind;
+  severity: RealtimeEventSeverity;
+  occurred_at: string;
+  title: string;
+  detail: string | null;
+  focus_recommended: boolean;
+  focus_reason: string | null;
+};
+
+export type RealtimeMediaDescriptor = {
+  camera_id: number;
+  profile: RealtimeMediaProfile;
+  playlist_url: string;
+  expires_at: string;
+  latency_class: string;
+  status: string;
+};
+
+export type RealtimeDashboardSnapshot = {
+  channels: RealtimeChannelSummary[];
+  focus: RealtimeFocusState;
+  events: RealtimeEvent[];
+  media: RealtimeMediaDescriptor[];
+  server_time: string;
+  ws_ticket: string;
+};
+
+export type RealtimeDashboardSnapshotRefreshedMessage = {
+  type: "dashboard.snapshot.refreshed";
+  snapshot: RealtimeDashboardSnapshot;
+};
+
+export type RealtimeChannelUpdatedMessage = {
+  type: "channel.updated";
+  channel: RealtimeChannelSummary;
+};
+
+export type RealtimeFocusUpdatedMessage = {
+  type: "focus.updated";
+  focus: RealtimeFocusState;
+};
+
+export type RealtimeEventCreatedMessage = {
+  type: "event.created";
+  event: RealtimeEvent;
+};
+
+export type RealtimeOverlayUpdatedMessage = {
+  type: "overlay.updated";
+  camera_id: number;
+  result_version_id: number | null;
+  result_version_slug: string | null;
+};
+
+export type RealtimeMediaStatusChangedMessage = {
+  type: "media.status.changed";
+  media: RealtimeMediaDescriptor;
+};
+
+export type RealtimeSocketMessage =
+  | RealtimeDashboardSnapshotRefreshedMessage
+  | RealtimeChannelUpdatedMessage
+  | RealtimeFocusUpdatedMessage
+  | RealtimeEventCreatedMessage
+  | RealtimeOverlayUpdatedMessage
+  | RealtimeMediaStatusChangedMessage;
+
+export type RealtimeOverlayBox = [number, number, number, number];
+
+export type RealtimeOverlayDetection = {
+  bbox: RealtimeOverlayBox;
+  score: number;
+  class_id: number;
+};
+
+export type RealtimeOverlayTrack = {
+  track_id: number;
+  bbox: RealtimeOverlayBox;
+  score: number;
+  class_id: number;
+};
+
+export type RealtimeOverlayFrame = {
+  id: number;
+  absolute_timestamp: string;
+  alignment_status: ResultAlignmentStatus;
+  detections: RealtimeOverlayDetection[];
+  tracks: RealtimeOverlayTrack[];
+};
+
+export type RealtimeOverlay = {
+  camera_id: number;
+  result_version_id: number | null;
+  result_version_slug: string | null;
+  dataset_slug: string | null;
+  alignment_warning_count_total: number;
+  frames: RealtimeOverlayFrame[];
+};
+
+export type RealtimeOverlayWindow = {
+  start: string;
+  end: string;
+};
+
 export type ResultReplayState = "idle" | "running" | "degraded" | "completed";
 export type ResultAlignmentStatus = "aligned" | "unaligned";
 
@@ -17,38 +171,6 @@ export type ResultIngestStatus = {
   latest_error: string | null;
 };
 
-export type OverlayBox = [number, number, number, number];
-
-export type OverlayDetection = {
-  bbox: OverlayBox;
-  score: number;
-  class_id: number;
-};
-
-export type OverlayTrack = {
-  track_id: number;
-  bbox: OverlayBox;
-  score: number;
-  class_id: number;
-};
-
-export type OverlayFrame = {
-  id: number;
-  absolute_timestamp: string;
-  alignment_status: ResultAlignmentStatus;
-  detections: OverlayDetection[];
-  tracks: OverlayTrack[];
-};
-
-export type CameraResultOverlay = {
-  camera_id: number;
-  result_version_id: number | null;
-  result_version_slug: string | null;
-  dataset_slug: string | null;
-  alignment_warning_count_total: number;
-  frames: OverlayFrame[];
-};
-
 export type CameraResultCoverage = {
   camera_id: number;
   result_version_id: number | null;
@@ -62,3 +184,9 @@ export type CameraResultCoverage = {
   aligned_frame_count: number;
   unaligned_frame_count: number;
 };
+
+export type OverlayBox = RealtimeOverlayBox;
+export type OverlayDetection = RealtimeOverlayDetection;
+export type OverlayTrack = RealtimeOverlayTrack;
+export type OverlayFrame = RealtimeOverlayFrame;
+export type CameraResultOverlay = RealtimeOverlay;

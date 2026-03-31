@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { apiRequest, resetApiRuntimeConfigForTests } from "./api";
+import {
+  apiRequest,
+  buildApiWebSocketUrl,
+  resetApiRuntimeConfigForTests,
+} from "./api";
 
 function jsonResponse(body: unknown, init: ResponseInit = {}) {
   return new Response(JSON.stringify(body), {
@@ -45,5 +49,26 @@ describe("API runtime config", () => {
 
     expect(payload).toEqual({ status: "ok" });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  test("derives websocket URLs from the runtime-configured API base URL", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      expect(input.toString()).toBe("/citymot-runtime.json");
+
+      return Promise.resolve(
+        jsonResponse({
+          app_name: "Configured City MOT",
+          api_prefix: "/api/internal",
+          api_base_url: "https://realtime.citymot.test/api/internal",
+        }),
+      );
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      buildApiWebSocketUrl("/realtime/ws?ticket=phase6-ticket"),
+    ).resolves.toBe("wss://realtime.citymot.test/api/internal/realtime/ws?ticket=phase6-ticket");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

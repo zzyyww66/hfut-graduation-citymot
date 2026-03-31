@@ -86,13 +86,38 @@ async function getRuntimeConfig(): Promise<RuntimeConfig> {
   return runtimeConfigPromise;
 }
 
-async function buildApiUrl(path: string): Promise<string> {
+function joinApiBaseUrl(baseUrl: string, path: string): string {
+  const normalizedBaseUrl = baseUrl.endsWith("/")
+    ? baseUrl.slice(0, -1)
+    : baseUrl;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+
+  return `${normalizedBaseUrl}${normalizedPath}`;
+}
+
+export async function buildApiUrl(path: string): Promise<string> {
   if (path.startsWith("http://") || path.startsWith("https://")) {
     return path;
   }
 
   const runtimeConfig = await getRuntimeConfig();
-  return `${runtimeConfig.api_base_url}${path.startsWith("/") ? path : `/${path}`}`;
+  return joinApiBaseUrl(runtimeConfig.api_base_url, path);
+}
+
+export async function buildApiWebSocketUrl(path: string): Promise<string> {
+  if (path.startsWith("ws://") || path.startsWith("wss://")) {
+    return path;
+  }
+
+  const httpUrl =
+    path.startsWith("http://") || path.startsWith("https://")
+      ? path
+      : await buildApiUrl(path);
+  const url = new URL(httpUrl);
+
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+
+  return url.toString();
 }
 
 export function resetApiRuntimeConfigForTests(): void {
