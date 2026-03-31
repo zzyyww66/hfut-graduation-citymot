@@ -416,6 +416,7 @@ class RuntimeSnapshot:
     replay_state: str = "idle"
     publisher_active: bool = False
     last_publish_error: str | None = None
+    alignment_warning_count: int = 0
 
 
 def test_result_status_and_overlay_queries_include_version_last_ingest_and_duplicate_counters(
@@ -469,6 +470,32 @@ def test_result_status_and_overlay_queries_include_version_last_ingest_and_dupli
     assert coverage.unaligned_frame_count == 0
     assert coverage.first_frame_timestamp == datetime(2026, 3, 30, 8, 30, 0, 40000, tzinfo=UTC)
     assert coverage.last_frame_timestamp == datetime(2026, 3, 30, 8, 30, 0, 40000, tzinfo=UTC)
+
+
+def test_result_status_does_not_double_count_runtime_alignment_warning_snapshot(configured_db: str) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+    warning_payload = build_payload(camera_id, stream_session_id).model_copy(
+        update={"dataset_started_at": datetime(2026, 3, 30, 9, 30, tzinfo=UTC)}
+    )
+
+    with SessionLocal() as session:
+        acknowledged = results_service.ingest_result_batch(session, warning_payload)
+        statuses = results_service.list_camera_result_statuses(
+            session,
+            [camera_id],
+            {
+                camera_id: RuntimeSnapshot(
+                    dataset_slug="city-demo-16",
+                    replay_state="running",
+                    publisher_active=True,
+                    alignment_warning_count=acknowledged.alignment_warning_count,
+                )
+            },
+        )
+
+    assert acknowledged.alignment_warning_count == 1
+    assert statuses[0].alignment_warning_count_total == 1
 
 
 def test_conflicting_duplicate_resend_increments_conflict_diagnostics(configured_db: str) -> None:

@@ -1,9 +1,10 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from apps.api.db.models import (
     Camera,
@@ -16,6 +17,7 @@ from apps.api.db.models import (
 )
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
+from apps.api.realtime import service as realtime_service
 from tests.system.test_auth_api import bearer_headers, seed_canonical_role_user
 from tests.system.test_recordings_api import build_admin_client
 from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload, seed_result_targets
@@ -261,6 +263,426 @@ def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_han
     assert sum(1 for item in body["media"] if item["profile"] == "tile") == len(body["channels"]) - 1
     assert {item["camera_id"] for item in body["media"]} == set(camera_ids)
     assert isinstance(body["ws_ticket"], str) and body["ws_ticket"]
+
+
+def test_realtime_dashboard_snapshot_synthesizes_platform_runtime_events_from_current_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    offline_camera_id = camera_ids[1]
+    degraded_camera_id = camera_ids[2]
+    offline_session_id = lookup_active_stream_session_id(offline_camera_id)
+    degraded_session_id = lookup_active_stream_session_id(degraded_camera_id)
+
+    ingest_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=build_camera_ingest_payload(
+            camera_id=camera_id,
+            camera_slug="demo-01",
+            stream_session_id=stream_session_id,
+            frame_timestamp_ms=120000,
+            batch_sequence=1,
+            event_type="intrusion_detected",
+            title="Intrusion detected",
+            detail="Result event should remain visible alongside synthesized runtime conditions.",
+        ),
+    )
+    assert ingest_response.status_code == 202
+
+    with SessionLocal() as session:
+        offline_session = session.get(StreamSession, offline_session_id)
+        offline_camera = session.get(Camera, offline_camera_id)
+        degraded_segment = session.scalar(
+            select(RecordingSegment)
+            .where(
+                RecordingSegment.camera_id == degraded_camera_id,
+                RecordingSegment.stream_session_id == degraded_session_id,
+            )
+            .order_by(RecordingSegment.end_timestamp.desc(), RecordingSegment.id.desc())
+        )
+        assert offline_session is not None
+        assert offline_camera is not None
+        assert degraded_segment is not None
+
+        offline_session.status = "offline"
+        offline_session.health_state = "offline"
+        offline_session.last_error = "Heartbeat lost from edge device"
+        offline_camera.status = "offline"
+        offline_camera.last_error = "Heartbeat lost from edge device"
+
+        degraded_segment.status = "failed"
+        degraded_segment.integrity_flag = "corrupt"
+        degraded_segment.last_error = "Recorder storage is unavailable"
+        session.add_all([offline_session, offline_camera, degraded_segment])
+        session.commit()
+
+    class FakeRuntimeManager:
+        def get_result_snapshot(self, requested_camera_id: int):
+            if requested_camera_id != camera_id:
+                return None
+            return SimpleNamespace(
+                dataset_slug="city-demo-16",
+                replay_state="degraded",
+                publisher_active=False,
+                latest_batch_sequence=1,
+                latest_frame_timestamp=datetime(2026, 3, 30, 8, 32, tzinfo=UTC),
+                last_successful_ingest_at=datetime(2026, 3, 30, 8, 32, tzinfo=UTC),
+                latest_duplicate_delivery_count=0,
+                alignment_warning_count=1,
+                last_publish_error="Replay publisher stalled",
+            )
+
+    monkeypatch.setattr(realtime_service, "get_ingestion_runtime_manager", lambda: FakeRuntimeManager())
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert any(
+        event["source_kind"] == "result" and event["event_type"] == "intrusion_detected"
+        for event in body["events"]
+    )
+
+    platform_events = [event for event in body["events"] if event["source_kind"] == "platform"]
+    platform_event_types = {event["event_type"] for event in platform_events}
+    assert {
+        "device_offline",
+        "recorder_stale",
+        "recorder_degraded",
+        "result_freshness_stale",
+        "result_freshness_missing",
+        "result_ingest_degraded",
+        "alignment_warning",
+    } <= platform_event_types
+    assert any(
+        event["event_type"] == "device_offline" and event["camera_id"] == offline_camera_id
+        for event in platform_events
+    )
+    assert any(
+        event["event_type"] == "recorder_degraded" and event["camera_id"] == degraded_camera_id
+        for event in platform_events
+    )
+
+
+def test_realtime_dashboard_snapshot_dedupes_runtime_platform_event_rows_across_repeated_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    offline_camera_id = camera_ids[1]
+    offline_session_id = lookup_active_stream_session_id(offline_camera_id)
+
+    with SessionLocal() as session:
+        offline_session = session.get(StreamSession, offline_session_id)
+        offline_camera = session.get(Camera, offline_camera_id)
+        assert offline_session is not None
+        assert offline_camera is not None
+
+        offline_session.status = "offline"
+        offline_session.health_state = "offline"
+        offline_session.last_error = "Heartbeat lost from edge device"
+        offline_camera.status = "offline"
+        offline_camera.last_error = "Heartbeat lost from edge device"
+        session.add_all([offline_session, offline_camera])
+        session.commit()
+
+    first_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+    second_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert first_response.status_code == 200
+    assert second_response.status_code == 200
+
+    with SessionLocal() as session:
+        device_offline_count = session.scalar(
+            select(func.count(PlatformRuntimeEvent.id)).where(
+                PlatformRuntimeEvent.camera_id == offline_camera_id,
+                PlatformRuntimeEvent.stream_session_id == offline_session_id,
+                PlatformRuntimeEvent.event_type == "device_offline",
+            )
+        )
+
+    assert int(device_offline_count or 0) == 1
+
+
+def test_merge_realtime_events_keeps_active_platform_event_visible_when_recent_window_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_EVENT_LIMIT", "3")
+    realtime_service.get_settings.cache_clear()
+    try:
+        base = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
+        recent_events = [
+            realtime_service.RealtimeEventRead(
+                event_id=f"recent-{index}",
+                camera_id=1,
+                event_type=f"recent_event_{index}",
+                source_kind="result",
+                severity="warning",
+                occurred_at=base + timedelta(seconds=index),
+                title=f"Recent event {index}",
+                detail=f"recent detail {index}",
+                focus_recommended=False,
+                focus_reason=None,
+            )
+            for index in range(3)
+        ]
+        active_platform_events = [
+            realtime_service.RealtimeEventRead(
+                event_id="platform-active-device-offline",
+                camera_id=2,
+                event_type="device_offline",
+                source_kind="platform",
+                severity="critical",
+                occurred_at=base + timedelta(seconds=10),
+                title="Camera 02 device offline",
+                detail="Current active platform alert must remain visible.",
+                focus_recommended=False,
+                focus_reason=None,
+            )
+        ]
+
+        merged = realtime_service.merge_realtime_events(recent_events, active_platform_events)
+
+        assert len(merged) == 3
+        assert any(event.event_id == "platform-active-device-offline" for event in merged)
+        assert any(event.event_id == "recent-2" for event in merged)
+    finally:
+        realtime_service.get_settings.cache_clear()
+
+
+def test_merge_realtime_events_keeps_multiple_active_platform_events_visible_when_recent_window_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_EVENT_LIMIT", "5")
+    realtime_service.get_settings.cache_clear()
+    try:
+        base = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
+        recent_events = [
+            realtime_service.RealtimeEventRead(
+                event_id=f"recent-{index}",
+                camera_id=1,
+                event_type=f"recent_event_{index}",
+                source_kind="result",
+                severity="warning",
+                occurred_at=base + timedelta(seconds=index),
+                title=f"Recent event {index}",
+                detail=f"recent detail {index}",
+                focus_recommended=False,
+                focus_reason=None,
+            )
+            for index in range(5)
+        ]
+        active_platform_events = [
+            realtime_service.RealtimeEventRead(
+                event_id="platform-active-device-offline",
+                camera_id=2,
+                event_type="device_offline",
+                source_kind="platform",
+                severity="critical",
+                occurred_at=base + timedelta(seconds=10),
+                title="Camera 02 device offline",
+                detail="Current active platform alert must remain visible.",
+                focus_recommended=False,
+                focus_reason=None,
+            ),
+            realtime_service.RealtimeEventRead(
+                event_id="platform-active-recorder-stale",
+                camera_id=3,
+                event_type="recorder_stale",
+                source_kind="platform",
+                severity="warning",
+                occurred_at=base + timedelta(seconds=11),
+                title="Camera 03 recorder stale",
+                detail="A second active platform alert must also remain visible.",
+                focus_recommended=False,
+                focus_reason=None,
+            ),
+        ]
+
+        merged = realtime_service.merge_realtime_events(recent_events, active_platform_events)
+
+        assert len(merged) == 5
+        assert any(event.event_id == "platform-active-device-offline" for event in merged)
+        assert any(event.event_id == "platform-active-recorder-stale" for event in merged)
+        assert any(event.event_id == "recent-4" for event in merged)
+    finally:
+        realtime_service.get_settings.cache_clear()
+
+
+def test_realtime_dashboard_channel_alert_count_counts_active_alerts_not_info_noise(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    target_camera_id = camera_ids[1]
+    target_stream_session_id = lookup_active_stream_session_id(target_camera_id)
+
+    info_payload = build_ingest_payload(
+        target_camera_id,
+        target_stream_session_id,
+        batch_sequence=1,
+    )
+    info_payload["camera_slug"] = "demo-02"
+    info_payload["frames"][0]["frame_timestamp_ms"] = 125000
+    info_payload["frames"][0]["events"] = [
+        {
+            "event_type": "status_ping",
+            "severity": "info",
+            "title": "Status ping",
+            "detail": "Informational status update that should not count as an active alert.",
+            "focus_recommended": False,
+            "focus_reason": None,
+        },
+        {
+            "event_type": "heartbeat_restored",
+            "severity": "info",
+            "title": "Heartbeat restored",
+            "detail": "Informational recovery event that should remain visible but not inflate alert count.",
+            "focus_recommended": False,
+            "focus_reason": None,
+        },
+    ]
+
+    ingest_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=info_payload,
+    )
+    assert ingest_response.status_code == 202
+
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@citymot.io", "password": "super-secret-pass"},
+    )
+    assert admin_login.status_code == 200
+    admin_headers = bearer_headers(str(admin_login.json()["access_token"]))
+
+    stop_response = client.post(
+        f"/api/v1/devices/cameras/{target_camera_id}/stop",
+        headers=admin_headers,
+    )
+    assert stop_response.status_code == 200
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    target_channel = next(channel for channel in body["channels"] if channel["camera_id"] == target_camera_id)
+    assert any(
+        event["camera_id"] == target_camera_id and event["severity"] == "info"
+        for event in body["events"]
+    )
+    assert any(
+        event["camera_id"] == target_camera_id and event["event_type"] == "device_offline"
+        for event in body["events"]
+    )
+    assert target_channel["alert_count"] == 1
+
+
+def test_realtime_dashboard_snapshot_does_not_treat_historical_alignment_warnings_as_active_alerts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    target_camera_id = camera_ids[1]
+    target_stream_session_id = lookup_active_stream_session_id(target_camera_id)
+
+    with SessionLocal() as session:
+        session.add(
+            RecordingSegment(
+                camera_id=target_camera_id,
+                stream_session_id=target_stream_session_id,
+                segment_index=1,
+                start_timestamp=datetime(2026, 3, 30, 8, 31, 0, tzinfo=UTC),
+                end_timestamp=datetime(2026, 3, 30, 8, 31, 30, tzinfo=UTC),
+                local_path="runtime/recordings/demo-02/segment-000001",
+                container="jpeg_sequence",
+                codec="jpeg",
+                fps=25.0,
+                frame_count=750,
+                duration_seconds=30.0,
+                status="finalized",
+                integrity_flag="ok",
+            )
+        )
+        session.commit()
+
+    warning_payload = build_empty_camera_ingest_payload(
+        camera_id=target_camera_id,
+        camera_slug="demo-02",
+        stream_session_id=target_stream_session_id,
+        frame_timestamp_ms=40000,
+        batch_sequence=1,
+    )
+    warning_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=warning_payload,
+    )
+    assert warning_response.status_code == 202
+
+    clean_payload = build_empty_camera_ingest_payload(
+        camera_id=target_camera_id,
+        camera_slug="demo-02",
+        stream_session_id=target_stream_session_id,
+        frame_timestamp_ms=70000,
+        batch_sequence=2,
+    )
+    clean_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=clean_payload,
+    )
+    assert clean_response.status_code == 202
+
+    monkeypatch.setattr(realtime_service, "_result_freshness", lambda result_status, now: "fresh")
+    monkeypatch.setattr(
+        realtime_service,
+        "get_camera_recording_status",
+        lambda db, camera_id: {
+            "camera_id": camera_id,
+            "health_state": "recording",
+            "writer_active": True,
+            "active_segment_id": None,
+            "latest_segment_id": 1,
+            "latest_segment_status": "finalized",
+            "latest_integrity_flag": "ok",
+            "latest_error": None,
+            "last_finalized_at": datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
+            "retention_days": 7,
+            "next_expiry_at": None,
+        },
+    )
+    monkeypatch.setattr(
+        realtime_service,
+        "build_media_descriptors",
+        lambda *, db, user_id, channels, focus_camera_id, now: [
+            realtime_service.RealtimeMediaDescriptorRead(
+                camera_id=channel.camera_id,
+                profile="primary" if channel.camera_id == focus_camera_id else "tile",
+                playlist_url=f"/api/v1/realtime/media/cameras/{channel.camera_id}/tile/index.m3u8?ticket=test",
+                expires_at=now + timedelta(seconds=30),
+                latency_class="live-window",
+                status="ready",
+            )
+            for channel in channels
+        ],
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    target_channel = next(channel for channel in body["channels"] if channel["camera_id"] == target_camera_id)
+    assert target_channel["alert_count"] == 0
+    assert not any(
+        event["camera_id"] == target_camera_id
+        and event["source_kind"] == "platform"
+        and event["event_type"] == "alignment_warning"
+        for event in body["events"]
+    )
 
 
 def test_realtime_dashboard_snapshot_keeps_sparse_recent_result_event_after_many_newer_empty_frames(

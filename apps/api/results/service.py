@@ -20,14 +20,8 @@ from apps.api.db.models.results import (
     TrackPoint,
 )
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
-from apps.api.realtime.event_hub import (
-    get_realtime_event_hub,
-    publish_channel_updated,
-    publish_dashboard_snapshot_refreshed,
-    publish_media_status_changed,
-    publish_overlay_updated,
-    publish_result_events,
-)
+from apps.api.realtime.event_hub import publish_overlay_updated, publish_result_events
+from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.realtime.schemas import RealtimeEventRead
 from apps.api.results.schemas import (
     CameraResultStatusRead,
@@ -735,7 +729,7 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                 accepted_response.batch_sequence,
             )
         try:
-            _publish_realtime_dashboard_refreshes(accepted_response.camera_id)
+            publish_realtime_dashboard_refreshes(accepted_response.camera_id)
         except Exception:
             LOGGER.exception(
                 "Failed to publish realtime dashboard refresh for camera %s batch %s",
@@ -797,6 +791,11 @@ def list_camera_result_statuses(
         )
         runtime_snapshot = runtime_snapshots.get(camera_id)
         runtime_dataset_slug = getattr(runtime_snapshot, "dataset_slug", None)
+        latest_alignment_warning_count = getattr(runtime_snapshot, "alignment_warning_count", None)
+        if latest_alignment_warning_count is None:
+            latest_alignment_warning_count = (
+                latest_successful_batch.alignment_warning_count if latest_successful_batch is not None else 0
+            )
 
         statuses.append(
             CameraResultStatusRead(
@@ -817,6 +816,7 @@ def list_camera_result_statuses(
                     _ensure_utc_timestamp(latest_frame.absolute_timestamp) if latest_frame is not None else None
                 ),
                 duplicate_delivery_count_total=int(duplicate_delivery_count_total or 0),
+                latest_alignment_warning_count=int(latest_alignment_warning_count or 0),
                 alignment_warning_count_total=int(alignment_warning_count_total or 0),
                 latest_error=getattr(runtime_snapshot, "last_publish_error", None),
             )
@@ -867,41 +867,6 @@ def list_camera_latest_frame_summaries(
         }
 
     return summaries
-
-
-def _publish_realtime_dashboard_refreshes(camera_id: int) -> None:
-    user_ids = get_realtime_event_hub().subscribed_user_ids()
-    if not user_ids:
-        return
-
-    from apps.api.realtime.service import build_dashboard_snapshot
-
-    for user_id in user_ids:
-        try:
-            with SessionLocal() as session:
-                snapshot = build_dashboard_snapshot(session, user_id)
-                publish_dashboard_snapshot_refreshed(user_id=user_id, snapshot=snapshot)
-
-                channel = next(
-                    (item for item in snapshot.channels if item.camera_id == camera_id),
-                    None,
-                )
-                if channel is not None:
-                    publish_channel_updated(user_id=user_id, channel=channel)
-
-                media = next(
-                    (item for item in snapshot.media if item.camera_id == camera_id),
-                    None,
-                )
-                if media is not None:
-                    publish_media_status_changed(user_id=user_id, media=media)
-        except Exception:
-            LOGGER.exception(
-                "Failed to publish realtime dashboard refresh for camera %s user %s",
-                camera_id,
-                user_id,
-            )
-
 
 def query_camera_result_overlay(
     db: Session,

@@ -122,6 +122,9 @@ function createDashboard(
       recording_health: cameraId % 4 === 0 ? "warning" : "healthy",
       result_freshness: cameraId % 3 === 0 ? "stale-2s" : "fresh-400ms",
       alert_count: cameraId % 4,
+      latest_detection_count: cameraId % 5,
+      latest_track_count: cameraId % 4,
+      focus_recommended: false,
       latest_error:
         cameraId === 108 ? "RTSP jitter exceeded threshold" : null,
       history_handoff_url: `/history?camera_id=${cameraId}`,
@@ -260,7 +263,7 @@ function installFetchStub({
     camera_id?: number | null;
     mode: string;
   }> = [];
-  const overlayRequestWindows: string[] = [];
+  const overlayRequestWindows: Array<{ cameraId: number; end: string }> = [];
 
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input.toString();
@@ -354,7 +357,10 @@ function installFetchStub({
 
     const overlayMatch = url.match(/\/realtime\/cameras\/(\d+)\/overlay\?/);
     if (overlayMatch) {
-      overlayRequestWindows.push(new URL(url).searchParams.get("end") ?? "");
+      overlayRequestWindows.push({
+        cameraId: Number(overlayMatch[1]),
+        end: new URL(url).searchParams.get("end") ?? "",
+      });
       return jsonResponse(createOverlay(Number(overlayMatch[1])));
     }
 
@@ -574,12 +580,16 @@ test("advances the overlay refresh window when successive overlay.updated messag
   const nowSpy = vi.spyOn(Date, "now");
   nowSpy.mockReturnValue(new Date("2026-03-31T02:00:20Z").valueOf());
   const { overlayRequestWindows } = installFetchStub();
+  const getActiveOverlayWindows = () =>
+    overlayRequestWindows
+      .filter((request) => request.cameraId === 101)
+      .map((request) => request.end);
 
   render(<RealtimePage accessToken="operator-token" />);
 
   await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
   await waitFor(() => {
-    expect(overlayRequestWindows).toHaveLength(1);
+    expect(getActiveOverlayWindows()).toHaveLength(1);
   });
 
   const onMessage = socketMock.handlers?.onMessage as
@@ -595,11 +605,11 @@ test("advances the overlay refresh window when successive overlay.updated messag
   });
 
   await waitFor(() => {
-    expect(overlayRequestWindows).toHaveLength(2);
+    expect(getActiveOverlayWindows()).toHaveLength(2);
   });
 
-  expect(Date.parse(overlayRequestWindows[1])).toBeGreaterThan(
-    Date.parse(overlayRequestWindows[0]),
+  expect(Date.parse(getActiveOverlayWindows()[1])).toBeGreaterThan(
+    Date.parse(getActiveOverlayWindows()[0]),
   );
 });
 
@@ -1111,6 +1121,10 @@ test.each(["reconnected", "server-requested"] as const)(
         "105",
       );
     });
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-profile",
+      "primary",
+    );
 
     expect(screen.getByText("Manual lock active")).toBeInTheDocument();
     expect(
@@ -1120,6 +1134,73 @@ test.each(["reconnected", "server-requested"] as const)(
     ).toBeInTheDocument();
   },
 );
+
+test("applies a websocket snapshot payload without forcing a dashboard refetch or rotating the live socket ticket", async () => {
+  const { fetchMock } = installFetchStub({
+    dashboardResponder: ({ currentFocus, requestCount }) =>
+      jsonResponse({
+        ...createDashboard(currentFocus.camera_id ?? 101, currentFocus),
+        ws_ticket: `phase6-ticket-${requestCount}`,
+      }),
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
+  expect(socketMock.connect).toHaveBeenCalledTimes(1);
+  expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+    "data-camera-id",
+    "101",
+  );
+
+  const refreshedSnapshot = {
+    ...createDashboard(
+      106,
+      createFocusState(106, {
+        auto_follow_enabled: true,
+        camera_id: 106,
+        last_switch_reason: "result:intrusion_detected",
+        locked_camera_id: null,
+        mode: "auto_follow",
+      }),
+    ),
+    server_time: "2026-03-31T02:00:22Z",
+    ws_ticket: "phase6-ticket-2",
+  };
+  const onSnapshotRefreshRequired = socketMock.handlers?.onSnapshotRefreshRequired as
+    | ((payload: {
+        message?: {
+          snapshot: typeof refreshedSnapshot;
+          type: "dashboard.snapshot.refreshed";
+        };
+        reason: "reconnected" | "server-requested";
+      }) => void)
+    | undefined;
+
+  onSnapshotRefreshRequired?.({
+    reason: "server-requested",
+    message: {
+      type: "dashboard.snapshot.refreshed",
+      snapshot: refreshedSnapshot,
+    },
+  });
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "106",
+    );
+  });
+
+  expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+    "data-profile",
+    "primary",
+  );
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
+  expect(socketMock.connect).toHaveBeenCalledTimes(1);
+});
 
 test("keeps the last good snapshot visible and marked stale until the reconnect refresh completes", async () => {
   const refreshedDashboard = createDashboard(
@@ -1357,7 +1438,7 @@ test("surfaces a history handoff link and a return-to-manual affordance from the
   });
 });
 
-test("renders the newest overlay counts and lightweight secondary overlay summaries", async () => {
+test("renders the newest overlay counts and actual secondary overlay layers", async () => {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = input.toString();
 
@@ -1432,10 +1513,19 @@ test("renders the newest overlay counts and lightweight secondary overlay summar
   const secondarySummaryTile = screen.getByRole("button", {
     name: "Promote Channel 06 to primary analysis",
   });
+  const secondaryOverlayLayer = within(secondarySummaryTile).getByLabelText(
+    "Secondary overlay layer Channel 06",
+  );
 
   expect(within(secondarySummaryTile).getByText("4 tracks")).toBeInTheDocument();
   expect(within(secondarySummaryTile).getByText("5 detections")).toBeInTheDocument();
   expect(within(secondarySummaryTile).getByText("Focus recommended")).toBeInTheDocument();
+  expect(
+    secondaryOverlayLayer.querySelectorAll('[data-overlay-kind="track-box"]'),
+  ).toHaveLength(3);
+  expect(
+    secondaryOverlayLayer.querySelectorAll('[data-overlay-kind="detection-box"]'),
+  ).toHaveLength(2);
 });
 
 test("isolates local media degradation to the affected channel tile", async () => {

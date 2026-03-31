@@ -1,8 +1,22 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum, ForeignKey, ForeignKeyConstraint, Integer, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from apps.api.db.base import Base
@@ -35,6 +49,40 @@ realtime_event_severity_enum = Enum(
 )
 
 
+def _platform_runtime_event_signature_key(
+    *,
+    camera_id: int | None,
+    stream_session_id: int | None,
+    event_type: str,
+    title: str,
+    detail: str | None,
+) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "camera_id": camera_id,
+                "stream_session_id": stream_session_id,
+                "event_type": event_type,
+                "title": title,
+                "detail": detail,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _platform_runtime_event_signature_key_default(context) -> str:
+    parameters = context.get_current_parameters()
+    return _platform_runtime_event_signature_key(
+        camera_id=parameters.get("camera_id"),
+        stream_session_id=parameters.get("stream_session_id"),
+        event_type=parameters["event_type"],
+        title=parameters["title"],
+        detail=parameters.get("detail"),
+    )
+
+
 class RealtimeOperatorPreference(Base):
     __tablename__ = "realtime_operator_preferences"
 
@@ -59,6 +107,7 @@ class RealtimeOperatorPreference(Base):
 class PlatformRuntimeEvent(Base):
     __tablename__ = "platform_runtime_events"
     __table_args__ = (
+        UniqueConstraint("signature_key"),
         CheckConstraint(
             "stream_session_id IS NULL OR camera_id IS NOT NULL",
             name="platform_runtime_events_stream_session_requires_camera",
@@ -79,6 +128,11 @@ class PlatformRuntimeEvent(Base):
     severity: Mapped[str] = mapped_column(realtime_event_severity_enum, nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    signature_key: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default=_platform_runtime_event_signature_key_default,
+    )
     focus_recommended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
     focus_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)

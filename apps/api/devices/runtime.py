@@ -12,6 +12,7 @@ from apps.api.db.models.devices import Camera, StreamSession
 from apps.api.db.session import build_engine
 from apps.api.devices.adapters import NormalizedSource, SourceAdapter, SourceProbe
 from apps.api.recordings.recorder import RecorderDescriptor, SegmentRecorder
+from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.results.publisher import ResultIngestPublisher, build_result_ingest_publisher
 from apps.api.results.runtime import (
     ResultRuntimeSnapshot,
@@ -165,6 +166,15 @@ class _SessionWorker:
             if stream_session is None or camera is None:
                 return
 
+            should_publish_dashboard_refresh = (
+                stream_session.status != status
+                or stream_session.health_state != health_state
+                or stream_session.last_error != last_error
+                or stream_session.stopped_at != stopped_at
+                or camera.status != status
+                or camera.last_error != last_error
+            )
+
             stream_session.status = status
             stream_session.health_state = health_state
             stream_session.reconnect_attempts = self._reconnect_attempts
@@ -177,6 +187,15 @@ class _SessionWorker:
             camera.last_error = last_error
             session.add_all([stream_session, camera])
             session.commit()
+        if should_publish_dashboard_refresh:
+            try:
+                publish_realtime_dashboard_refreshes(self.descriptor.camera_id)
+            except Exception:
+                LOGGER.exception(
+                    "Failed to publish realtime dashboard refresh for camera %s stream session %s",
+                    self.descriptor.camera_id,
+                    self.descriptor.stream_session_id,
+                )
         if status == "running" and health_state == "healthy" and last_error is None:
             self._last_running_heartbeat_at = last_heartbeat_at
         else:

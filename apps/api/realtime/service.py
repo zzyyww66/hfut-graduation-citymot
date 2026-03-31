@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 
 from sqlalchemy import and_, desc, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import Camera, FrameResult, PlatformRuntimeEvent, RealtimeOperatorPreference, StreamSession
@@ -19,7 +23,7 @@ from apps.api.results.service import (
     query_camera_result_overlay,
 )
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
-from apps.api.realtime.event_hub import publish_focus_updated
+from apps.api.realtime.event_hub import publish_dashboard_snapshot_refreshed, publish_focus_updated
 from apps.api.realtime.focus import FocusCandidate, FocusPolicy, resolve_focus_transition
 from apps.api.realtime.media import RecordingSegmentHlsProvider
 from apps.api.realtime.schemas import (
@@ -34,6 +38,18 @@ from apps.api.realtime.tickets import issue_media_ticket, issue_ws_ticket
 from apps.api.settings import get_settings
 
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _PlatformRuntimeEventCandidate:
+    camera_id: int | None
+    stream_session_id: int | None
+    event_type: str
+    severity: str
+    title: str
+    detail: str | None
+    focus_recommended: bool = False
+    focus_reason: str | None = None
 
 
 def _normalize_utc(value: datetime) -> datetime:
@@ -258,14 +274,24 @@ def _mark_focused_channels(
 
 def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnapshotRead:
     now = datetime.now(UTC)
-    cameras, result_statuses, active_sessions_by_camera, events = _load_dashboard_context(db)
+    (
+        cameras,
+        result_statuses,
+        active_sessions_by_camera,
+        recording_statuses,
+        result_events,
+        platform_events,
+    ) = _load_dashboard_context(db)
+    recent_events = combine_realtime_events_by_recency(result_events, platform_events)
     channels = build_channel_summaries(
         db,
         cameras=cameras,
         result_statuses=result_statuses,
+        recording_statuses=recording_statuses,
         active_sessions_by_camera=active_sessions_by_camera,
         focus_camera_id=None,
-        recent_events=events,
+        recent_events=recent_events,
+        active_alert_counts={},
         now=now,
     )
     focus = resolve_focus_state(
@@ -273,7 +299,7 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
         user_id=user_id,
         channels=channels,
         result_statuses=result_statuses,
-        recent_events=events,
+        recent_events=recent_events,
         now=now,
     )
     channels = _mark_focused_channels(channels, focus_camera_id=focus.camera_id)
@@ -284,15 +310,31 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
         focus_camera_id=focus.camera_id,
         now=now,
     )
-    events = merge_realtime_events(
-        events,
-        build_media_runtime_events(
-            db=db,
-            channels=channels,
-            media=media,
+    active_platform_events = build_platform_runtime_events(
+        db=db,
+        cameras=cameras,
+        channels=channels,
+        result_statuses=result_statuses,
+        recording_statuses=recording_statuses,
+        active_sessions_by_camera=active_sessions_by_camera,
+        media=media,
+        now=now,
+    )
+    events = merge_realtime_events(recent_events, active_platform_events)
+    active_alert_counts = _count_active_alerts_by_camera(active_platform_events)
+    channels = _mark_focused_channels(
+        build_channel_summaries(
+            db,
+            cameras=cameras,
+            result_statuses=result_statuses,
+            recording_statuses=recording_statuses,
+            active_sessions_by_camera=active_sessions_by_camera,
+            focus_camera_id=focus.camera_id,
+            recent_events=events,
+            active_alert_counts=active_alert_counts,
             now=now,
-            existing_events=events,
         ),
+        focus_camera_id=focus.camera_id,
     )
     return RealtimeDashboardSnapshotRead(
         channels=channels,
@@ -306,7 +348,14 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
 
 def _load_dashboard_context(
     db: Session,
-) -> tuple[list[Camera], dict[int, CameraResultStatusRead], dict[int, StreamSession], list[RealtimeEventRead]]:
+) -> tuple[
+    list[Camera],
+    dict[int, CameraResultStatusRead],
+    dict[int, StreamSession],
+    dict[int, dict[str, object]],
+    list[RealtimeEventRead],
+    list[RealtimeEventRead],
+]:
     cameras = list_cameras(db)
     camera_ids = [camera.id for camera in cameras]
     runtime_manager = get_ingestion_runtime_manager()
@@ -323,8 +372,14 @@ def _load_dashboard_context(
         for stream_session in list_stream_sessions(db)
         if stream_session.stopped_at is None
     }
-    events = list_recent_realtime_events(db, camera_ids=camera_ids)
-    return cameras, result_statuses, active_sessions_by_camera, events
+    recording_statuses = {
+        camera_id: get_camera_recording_status(db, camera_id)
+        for camera_id in camera_ids
+    }
+    event_limit = get_settings().realtime_event_limit
+    result_events = _list_recent_result_events(db, camera_ids=camera_ids, limit=event_limit)
+    platform_events = _list_recent_platform_events(db, camera_ids=camera_ids, limit=event_limit)
+    return cameras, result_statuses, active_sessions_by_camera, recording_statuses, result_events, platform_events
 
 
 def resolve_focus_state(
@@ -408,17 +463,13 @@ def build_channel_summaries(
     *,
     cameras: list[Camera],
     result_statuses: dict[int, CameraResultStatusRead],
+    recording_statuses: dict[int, dict[str, object]],
     active_sessions_by_camera: dict[int, StreamSession],
     focus_camera_id: int | None,
     recent_events: list[RealtimeEventRead],
+    active_alert_counts: dict[int, int] | None = None,
     now: datetime,
 ) -> list[RealtimeChannelSummaryRead]:
-    event_counts: dict[int, int] = {}
-    for event in recent_events:
-        if event.camera_id is None:
-            continue
-        event_counts[event.camera_id] = event_counts.get(event.camera_id, 0) + 1
-
     latest_frame_summaries = list_camera_latest_frame_summaries(
         db,
         [camera.id for camera in cameras],
@@ -432,7 +483,7 @@ def build_channel_summaries(
     for camera in cameras:
         active_session = active_sessions_by_camera.get(camera.id)
         result_status = result_statuses.get(camera.id)
-        recording_status = get_camera_recording_status(db, camera.id)
+        recording_status = recording_statuses[camera.id]
         latest_frame_summary = latest_frame_summaries.get(
             camera.id,
             {
@@ -459,7 +510,7 @@ def build_channel_summaries(
                 stream_status="idle" if active_session is None else active_session.status,
                 recording_health=str(recording_status["health_state"]),
                 result_freshness=_result_freshness(result_status, now=now),
-                alert_count=event_counts.get(camera.id, 0),
+                alert_count=0 if active_alert_counts is None else active_alert_counts.get(camera.id, 0),
                 latest_detection_count=int(latest_frame_summary["latest_detection_count"]),
                 latest_track_count=int(latest_frame_summary["latest_track_count"]),
                 focus_recommended=camera.id in focus_recommended_cameras,
@@ -518,28 +569,252 @@ def build_media_descriptors(
     return descriptors
 
 
-def build_media_runtime_events(
+def _platform_event_signature(
     *,
-    db: Session,
+    camera_id: int | None,
+    stream_session_id: int | None,
+    event_type: str,
+    title: str,
+    detail: str | None,
+) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "camera_id": camera_id,
+                "stream_session_id": stream_session_id,
+                "event_type": event_type,
+                "title": title,
+                "detail": detail,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _platform_candidate_signature(
+    candidate: _PlatformRuntimeEventCandidate,
+) -> str:
+    return _platform_event_signature(
+        camera_id=candidate.camera_id,
+        stream_session_id=candidate.stream_session_id,
+        event_type=candidate.event_type,
+        title=candidate.title,
+        detail=candidate.detail,
+    )
+
+
+def _platform_row_signature(
+    row: PlatformRuntimeEvent,
+) -> str:
+    return row.signature_key
+
+
+def _platform_row_to_realtime_event(row: PlatformRuntimeEvent) -> RealtimeEventRead:
+    return RealtimeEventRead(
+        event_id=f"platform-{row.id}",
+        camera_id=row.camera_id,
+        event_type=row.event_type,
+        source_kind="platform",
+        severity=row.severity,
+        occurred_at=_normalize_utc(row.occurred_at),
+        title=row.title,
+        detail=row.detail,
+        focus_recommended=row.focus_recommended,
+        focus_reason=row.focus_reason,
+    )
+
+
+def _append_error_detail(detail: str, error: str | None) -> str:
+    resolved_error = _coalesce_error(error)
+    if resolved_error is None:
+        return detail
+    return f"{detail} Last error: {resolved_error}."
+
+
+def _build_device_runtime_event_candidate(
+    *,
+    camera: Camera,
+    channel: RealtimeChannelSummaryRead,
+    active_session: StreamSession | None,
+) -> _PlatformRuntimeEventCandidate | None:
+    stream_status = channel.stream_status.lower()
+    camera_status = camera.status.lower()
+    health_state = None if active_session is None else active_session.health_state.lower()
+    last_error = _coalesce_error(
+        None if active_session is None else active_session.last_error,
+        camera.last_error,
+    )
+
+    if (
+        stream_status in {"offline", "failed", "stopped"}
+        or camera_status in {"offline", "failed", "stopped"}
+        or health_state in {"offline", "failed"}
+    ):
+        return _PlatformRuntimeEventCandidate(
+            camera_id=camera.id,
+            stream_session_id=None if active_session is None else active_session.id,
+            event_type="device_offline",
+            severity="critical",
+            title=f"{channel.display_name} device offline",
+            detail=_append_error_detail(
+                f"{channel.display_name} stream is offline (status: {channel.stream_status}).",
+                last_error,
+            ),
+        )
+
+    if active_session is None:
+        return None
+
+    if stream_status not in {"running", "healthy"} or health_state not in {None, "healthy", "running"}:
+        return _PlatformRuntimeEventCandidate(
+            camera_id=camera.id,
+            stream_session_id=active_session.id,
+            event_type="device_unhealthy",
+            severity="warning",
+            title=f"{channel.display_name} device unhealthy",
+            detail=_append_error_detail(
+                f"{channel.display_name} stream health is degraded (status: {channel.stream_status}; health: {active_session.health_state}).",
+                last_error,
+            ),
+        )
+
+    return None
+
+
+def _build_recorder_runtime_event_candidate(
+    *,
+    channel: RealtimeChannelSummaryRead,
+    recording_status: dict[str, object],
+) -> _PlatformRuntimeEventCandidate | None:
+    if channel.active_stream_session_id is None:
+        return None
+
+    recording_health = str(recording_status["health_state"]).lower()
+    latest_error = None if recording_status.get("latest_error") is None else str(recording_status["latest_error"])
+    if recording_health == "stale":
+        last_finalized_at = recording_status.get("last_finalized_at")
+        detail = f"No recent finalized recording is available for {channel.display_name}."
+        if isinstance(last_finalized_at, datetime):
+            detail = (
+                f"No recent finalized recording is available for {channel.display_name} "
+                f"(last finalized at {_isoformat_z(last_finalized_at)})."
+            )
+        return _PlatformRuntimeEventCandidate(
+            camera_id=channel.camera_id,
+            stream_session_id=channel.active_stream_session_id,
+            event_type="recorder_stale",
+            severity="warning",
+            title=f"{channel.display_name} recorder stale",
+            detail=_append_error_detail(detail, latest_error),
+        )
+
+    if recording_health not in {"degraded", "failed"}:
+        return None
+
+    latest_segment_status = recording_status.get("latest_segment_status")
+    latest_integrity_flag = recording_status.get("latest_integrity_flag")
+    severity = "critical" if latest_segment_status == "failed" or latest_integrity_flag in {
+        "corrupt",
+        "missing_file",
+    } else "warning"
+    detail = (
+        f"Recorder output is degraded for {channel.display_name} "
+        f"(segment status: {latest_segment_status}; integrity: {latest_integrity_flag})."
+    )
+    return _PlatformRuntimeEventCandidate(
+        camera_id=channel.camera_id,
+        stream_session_id=channel.active_stream_session_id,
+        event_type="recorder_degraded",
+        severity=severity,
+        title=f"{channel.display_name} recorder degraded",
+        detail=_append_error_detail(detail, latest_error),
+    )
+
+
+def _build_result_runtime_event_candidates(
+    *,
+    channel: RealtimeChannelSummaryRead,
+    result_status: CameraResultStatusRead | None,
+) -> list[_PlatformRuntimeEventCandidate]:
+    if channel.active_stream_session_id is None or result_status is None:
+        return []
+
+    candidates: list[_PlatformRuntimeEventCandidate] = []
+    latest_error = _coalesce_error(result_status.latest_error)
+    if result_status.replay_state.lower() == "degraded" or latest_error is not None:
+        detail = f"Realtime result ingest is degraded for {channel.display_name}."
+        if result_status.replay_state:
+            detail = (
+                f"Realtime result ingest is degraded for {channel.display_name} "
+                f"(state: {result_status.replay_state})."
+            )
+        candidates.append(
+            _PlatformRuntimeEventCandidate(
+                camera_id=channel.camera_id,
+                stream_session_id=channel.active_stream_session_id,
+                event_type="result_ingest_degraded",
+                severity="warning",
+                title=f"{channel.display_name} result ingest degraded",
+                detail=_append_error_detail(detail, latest_error),
+            )
+        )
+
+    freshness = channel.result_freshness.lower()
+    if freshness == "missing":
+        candidates.append(
+            _PlatformRuntimeEventCandidate(
+                camera_id=channel.camera_id,
+                stream_session_id=channel.active_stream_session_id,
+                event_type="result_freshness_missing",
+                severity="warning",
+                title=f"{channel.display_name} result freshness missing",
+                detail=f"No realtime result frames are available for {channel.display_name}.",
+            )
+        )
+    elif freshness == "stale":
+        detail = f"Realtime result frames for {channel.display_name} are stale."
+        if result_status.latest_frame_timestamp is not None:
+            detail = (
+                f"Realtime result frames for {channel.display_name} are stale "
+                f"(last frame at {_isoformat_z(result_status.latest_frame_timestamp)})."
+            )
+        candidates.append(
+            _PlatformRuntimeEventCandidate(
+                camera_id=channel.camera_id,
+                stream_session_id=channel.active_stream_session_id,
+                event_type="result_freshness_stale",
+                severity="warning",
+                title=f"{channel.display_name} result freshness stale",
+                detail=detail,
+            )
+        )
+
+    if result_status.latest_alignment_warning_count > 0:
+        candidates.append(
+            _PlatformRuntimeEventCandidate(
+                camera_id=channel.camera_id,
+                stream_session_id=channel.active_stream_session_id,
+                event_type="alignment_warning",
+                severity="warning",
+                title=f"{channel.display_name} alignment warnings present",
+                detail=(
+                    f"{result_status.latest_alignment_warning_count} alignment warnings are recorded for "
+                    f"{channel.display_name}."
+                ),
+            )
+        )
+
+    return candidates
+
+
+def _build_media_runtime_event_candidates(
+    *,
     channels: list[RealtimeChannelSummaryRead],
     media: list[RealtimeMediaDescriptorRead],
-    now: datetime,
-    existing_events: list[RealtimeEventRead],
-) -> list[RealtimeEventRead]:
+) -> list[_PlatformRuntimeEventCandidate]:
     channels_by_camera = {channel.camera_id: channel for channel in channels}
-    existing_signatures = {
-        (
-            event.camera_id,
-            event.event_type,
-            event.title,
-            event.detail,
-        )
-        for event in existing_events
-        if event.source_kind == "platform"
-        and event.event_type == "realtime_media_unavailable"
-    }
-    events: list[RealtimeEventRead] = []
-    persisted_rows: list[PlatformRuntimeEvent] = []
+    candidates: list[_PlatformRuntimeEventCandidate] = []
     for descriptor in media:
         if descriptor.status == "ready":
             continue
@@ -549,67 +824,247 @@ def build_media_runtime_events(
             continue
 
         severity = "critical" if descriptor.status == "degraded" else "warning"
-        event = RealtimeEventRead(
-            event_id=f"runtime-media-{descriptor.camera_id}-{descriptor.profile}",
-            camera_id=descriptor.camera_id,
-            event_type="realtime_media_unavailable",
-            source_kind="platform",
-            severity=severity,
-            occurred_at=now,
-            title=f"{channel.display_name} realtime media {descriptor.status}",
-            detail=(
-                f"{descriptor.profile} media is {descriptor.status} for "
-                f"{channel.display_name} (stream status: {channel.stream_status})."
-            ),
-            focus_recommended=False,
-            focus_reason=None,
-        )
-        signature = (
-            event.camera_id,
-            event.event_type,
-            event.title,
-            event.detail,
-        )
-        if signature in existing_signatures:
-            continue
-
-        events.append(event)
-        persisted_rows.append(
-            PlatformRuntimeEvent(
+        candidates.append(
+            _PlatformRuntimeEventCandidate(
                 camera_id=descriptor.camera_id,
                 stream_session_id=channel.active_stream_session_id,
-                event_type=event.event_type,
-                source_kind="platform",
-                severity=event.severity,
-                title=event.title,
-                detail=event.detail,
-                focus_recommended=event.focus_recommended,
-                focus_reason=event.focus_reason,
-                occurred_at=now,
+                event_type="realtime_media_unavailable",
+                severity=severity,
+                title=f"{channel.display_name} realtime media {descriptor.status}",
+                detail=(
+                    f"{descriptor.profile} media is {descriptor.status} for "
+                    f"{channel.display_name} (stream status: {channel.stream_status})."
+                ),
             )
         )
 
-    if persisted_rows:
-        db.add_all(persisted_rows)
+    return candidates
+
+
+def _load_matching_platform_runtime_rows(
+    db: Session,
+    *,
+    candidates: list[_PlatformRuntimeEventCandidate],
+) -> dict[str, PlatformRuntimeEvent]:
+    if not candidates:
+        return {}
+
+    signature_keys = sorted({_platform_candidate_signature(candidate) for candidate in candidates})
+    rows = db.scalars(
+        select(PlatformRuntimeEvent)
+        .where(PlatformRuntimeEvent.signature_key.in_(signature_keys))
+        .order_by(desc(PlatformRuntimeEvent.occurred_at), desc(PlatformRuntimeEvent.id))
+    ).all()
+
+    rows_by_signature: dict[str, PlatformRuntimeEvent] = {}
+    for row in rows:
+        signature = _platform_row_signature(row)
+        if signature not in rows_by_signature:
+            rows_by_signature[signature] = row
+    return rows_by_signature
+
+
+def _load_platform_runtime_row_by_signature(
+    db: Session,
+    *,
+    signature_key: str,
+) -> PlatformRuntimeEvent | None:
+    return db.scalar(
+        select(PlatformRuntimeEvent).where(PlatformRuntimeEvent.signature_key == signature_key)
+    )
+
+
+def _persist_platform_runtime_event_candidate(
+    db: Session,
+    *,
+    candidate: _PlatformRuntimeEventCandidate,
+    occurred_at: datetime,
+) -> tuple[PlatformRuntimeEvent, bool]:
+    signature_key = _platform_candidate_signature(candidate)
+    row = PlatformRuntimeEvent(
+        camera_id=candidate.camera_id,
+        stream_session_id=candidate.stream_session_id,
+        event_type=candidate.event_type,
+        source_kind="platform",
+        severity=candidate.severity,
+        title=candidate.title,
+        detail=candidate.detail,
+        signature_key=signature_key,
+        focus_recommended=candidate.focus_recommended,
+        focus_reason=candidate.focus_reason,
+        occurred_at=occurred_at,
+    )
+    try:
+        with db.begin_nested():
+            db.add(row)
+            db.flush()
+    except IntegrityError:
+        existing_row = _load_platform_runtime_row_by_signature(db, signature_key=signature_key)
+        if existing_row is None:
+            raise
+        return existing_row, False
+
+    return row, True
+
+
+def build_platform_runtime_events(
+    *,
+    db: Session,
+    cameras: list[Camera],
+    channels: list[RealtimeChannelSummaryRead],
+    result_statuses: dict[int, CameraResultStatusRead],
+    recording_statuses: dict[int, dict[str, object]],
+    active_sessions_by_camera: dict[int, StreamSession],
+    media: list[RealtimeMediaDescriptorRead],
+    now: datetime,
+) -> list[RealtimeEventRead]:
+    channels_by_camera = {channel.camera_id: channel for channel in channels}
+    candidates: list[_PlatformRuntimeEventCandidate] = []
+    for camera in cameras:
+        channel = channels_by_camera.get(camera.id)
+        if channel is None:
+            continue
+
+        active_session = active_sessions_by_camera.get(camera.id)
+        device_candidate = _build_device_runtime_event_candidate(
+            camera=camera,
+            channel=channel,
+            active_session=active_session,
+        )
+        if device_candidate is not None:
+            candidates.append(device_candidate)
+
+        recorder_candidate = _build_recorder_runtime_event_candidate(
+            channel=channel,
+            recording_status=recording_statuses[camera.id],
+        )
+        if recorder_candidate is not None:
+            candidates.append(recorder_candidate)
+
+        candidates.extend(
+            _build_result_runtime_event_candidates(
+                channel=channel,
+                result_status=result_statuses.get(camera.id),
+            )
+        )
+
+    candidates.extend(
+        _build_media_runtime_event_candidates(
+            channels=channels,
+            media=media,
+        )
+    )
+
+    deduped_candidates: list[_PlatformRuntimeEventCandidate] = []
+    seen_signatures: set[str] = set()
+    for candidate in candidates:
+        signature = _platform_candidate_signature(candidate)
+        if signature in seen_signatures:
+            continue
+        seen_signatures.add(signature)
+        deduped_candidates.append(candidate)
+
+    rows_by_signature = _load_matching_platform_runtime_rows(db, candidates=deduped_candidates)
+    new_rows_added = False
+    for candidate in deduped_candidates:
+        signature = _platform_candidate_signature(candidate)
+        if signature in rows_by_signature:
+            continue
+
+        row, was_added = _persist_platform_runtime_event_candidate(
+            db,
+            candidate=candidate,
+            occurred_at=now,
+        )
+        rows_by_signature[signature] = row
+        new_rows_added = new_rows_added or was_added
+
+    if new_rows_added:
         db.commit()
 
-    return events
+    return [
+        _platform_row_to_realtime_event(rows_by_signature[_platform_candidate_signature(candidate)])
+        for candidate in deduped_candidates
+    ]
 
 
 def merge_realtime_events(*event_groups: list[RealtimeEventRead]) -> list[RealtimeEventRead]:
     event_limit = get_settings().realtime_event_limit
-    merged: list[RealtimeEventRead] = []
-    for group in event_groups:
-        if len(merged) >= event_limit:
-            break
-        ordered_group = sorted(
+    if event_limit <= 0:
+        return []
+
+    ordered_groups = [
+        sorted(
             group,
-            key=lambda item: (item.occurred_at, item.event_id),
+            key=lambda event: (event.occurred_at, event.event_id),
             reverse=True,
         )
-        remaining = event_limit - len(merged)
-        merged.extend(ordered_group[:remaining])
+        for group in event_groups
+    ]
+    merged: list[RealtimeEventRead] = []
+    seen_event_ids: set[str] = set()
+    group_offsets = [0] * len(ordered_groups)
+
+    # Seed one event per group first so current active platform conditions and
+    # recent result/history items both remain visible under a capped window.
+    for index, group in enumerate(ordered_groups):
+        if len(merged) >= event_limit:
+            break
+        if not group:
+            continue
+
+        while group_offsets[index] < len(group):
+            item = group[group_offsets[index]]
+            group_offsets[index] += 1
+            if item.event_id in seen_event_ids:
+                continue
+            seen_event_ids.add(item.event_id)
+            merged.append(item)
+            break
+
+    while len(merged) < event_limit:
+        added_in_round = False
+        for index, group in enumerate(ordered_groups):
+            if len(merged) >= event_limit:
+                break
+            if group_offsets[index] >= len(group):
+                continue
+            while group_offsets[index] < len(group):
+                item = group[group_offsets[index]]
+                group_offsets[index] += 1
+                if item.event_id in seen_event_ids:
+                    continue
+                seen_event_ids.add(item.event_id)
+                merged.append(item)
+                added_in_round = True
+                break
+        if not added_in_round:
+            break
     return merged
+
+
+def _count_active_alerts_by_camera(events: Iterable[RealtimeEventRead]) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for event in events:
+        if event.camera_id is None or event.source_kind != "platform" or event.severity == "info":
+            continue
+        counts[event.camera_id] = counts.get(event.camera_id, 0) + 1
+    return counts
+
+
+def combine_realtime_events_by_recency(*event_groups: list[RealtimeEventRead]) -> list[RealtimeEventRead]:
+    event_limit = get_settings().realtime_event_limit
+    combined: list[RealtimeEventRead] = []
+    seen_event_ids: set[str] = set()
+    for group in event_groups:
+        for item in group:
+            if item.event_id in seen_event_ids:
+                continue
+            seen_event_ids.add(item.event_id)
+            combined.append(item)
+
+    combined.sort(key=lambda event: (event.occurred_at, event.event_id), reverse=True)
+    return combined[:event_limit]
 
 
 def _normalize_result_event_severity(event: dict[str, object]) -> str:
@@ -689,12 +1144,15 @@ def _list_recent_result_events(
     return events[:limit]
 
 
-def list_recent_realtime_events(
+def _list_recent_platform_events(
     db: Session,
     *,
     camera_ids: list[int],
+    limit: int,
 ) -> list[RealtimeEventRead]:
-    event_limit = get_settings().realtime_event_limit
+    if limit <= 0:
+        return []
+
     if camera_ids:
         platform_filter = or_(
             PlatformRuntimeEvent.camera_id.in_(camera_ids),
@@ -707,30 +1165,24 @@ def list_recent_realtime_events(
         select(PlatformRuntimeEvent)
         .where(platform_filter)
         .order_by(desc(PlatformRuntimeEvent.occurred_at), desc(PlatformRuntimeEvent.id))
-        .limit(event_limit)
+        .limit(limit)
     ).all()
-    platform_events = [
-        RealtimeEventRead(
-            event_id=f"platform-{row.id}",
-            camera_id=row.camera_id,
-            event_type=row.event_type,
-            source_kind="platform",
-            severity=row.severity,
-            occurred_at=_normalize_utc(row.occurred_at),
-            title=row.title,
-            detail=row.detail,
-            focus_recommended=row.focus_recommended,
-            focus_reason=row.focus_reason,
-        )
-        for row in platform_rows
-    ]
+    return [_platform_row_to_realtime_event(row) for row in platform_rows]
+
+
+def list_recent_realtime_events(
+    db: Session,
+    *,
+    camera_ids: list[int],
+) -> list[RealtimeEventRead]:
+    event_limit = get_settings().realtime_event_limit
     result_events = _list_recent_result_events(db, camera_ids=camera_ids, limit=event_limit)
-    combined = sorted(
-        platform_events + result_events,
-        key=lambda item: (item.occurred_at, item.event_id),
-        reverse=True,
+    platform_events = _list_recent_platform_events(
+        db,
+        camera_ids=camera_ids,
+        limit=event_limit,
     )
-    return combined[:event_limit]
+    return combine_realtime_events_by_recency(result_events, platform_events)
 
 
 def update_focus_preference(
@@ -757,28 +1209,16 @@ def update_focus_preference(
     db.add(preference)
     db.commit()
 
-    cameras, result_statuses, active_sessions_by_camera, events = _load_dashboard_context(db)
-    channels = build_channel_summaries(
-        db,
-        cameras=cameras,
-        result_statuses=result_statuses,
-        active_sessions_by_camera=active_sessions_by_camera,
-        focus_camera_id=None,
-        recent_events=events,
-        now=datetime.now(UTC),
-    )
-    focus_state = resolve_focus_state(
-        db,
-        user_id=user_id,
-        channels=channels,
-        result_statuses=result_statuses,
-        recent_events=events,
-        now=datetime.now(UTC),
-    )
+    snapshot = build_dashboard_snapshot(db, user_id)
+    focus_state = snapshot.focus
     try:
         publish_focus_updated(user_id=user_id, focus=focus_state)
     except Exception:
         LOGGER.exception("Failed to publish realtime focus update for user %s", user_id)
+    try:
+        publish_dashboard_snapshot_refreshed(user_id=user_id, snapshot=snapshot)
+    except Exception:
+        LOGGER.exception("Failed to publish realtime dashboard refresh for user %s", user_id)
     return focus_state
 
 

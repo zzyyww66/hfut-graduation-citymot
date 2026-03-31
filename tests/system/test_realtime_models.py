@@ -5,7 +5,7 @@ import jwt
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import ForeignKeyConstraint, create_engine, inspect, text
+from sqlalchemy import ForeignKeyConstraint, UniqueConstraint, create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from apps.api.db.base import Base
@@ -123,6 +123,16 @@ def test_phase_six_tables_are_registered() -> None:
     ) in event_foreign_keys
 
 
+def test_phase_six_platform_runtime_events_define_a_unique_signature_key() -> None:
+    assert "signature_key" in PlatformRuntimeEvent.__table__.c.keys()
+    unique_constraints = {
+        tuple(constraint.columns.keys())
+        for constraint in PlatformRuntimeEvent.__table__.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert ("signature_key",) in unique_constraints
+
+
 def test_phase_six_ws_ticket_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_phase_six_env(monkeypatch)
     monkeypatch.setenv("CITYMOT_AUTH_SECRET_KEY", "phase6-secret-key-with-32-bytes!!")
@@ -219,6 +229,10 @@ def test_phase_six_migration_creates_realtime_tables(
             )
             for foreign_key in inspector.get_foreign_keys("platform_runtime_events")
         }
+        event_unique_constraints = {
+            tuple(constraint["column_names"])
+            for constraint in inspector.get_unique_constraints("platform_runtime_events")
+        }
 
         assert {
             "user_id",
@@ -239,6 +253,7 @@ def test_phase_six_migration_creates_realtime_tables(
             "severity",
             "title",
             "detail",
+            "signature_key",
             "focus_recommended",
             "focus_reason",
             "occurred_at",
@@ -249,8 +264,92 @@ def test_phase_six_migration_creates_realtime_tables(
             ("camera_id", "id"),
             "stream_sessions",
         ) in event_foreign_keys
+        assert ("signature_key",) in event_unique_constraints
     finally:
         engine.dispose()
+
+
+def test_phase_six_migration_backfills_signature_keys_and_dedupes_existing_platform_events(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clear_phase_six_env(monkeypatch)
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase6_realtime_backfill.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    command.upgrade(build_alembic_config(), "20260330_0008")
+
+    engine = build_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO platform_runtime_events (
+                        id,
+                        camera_id,
+                        stream_session_id,
+                        event_type,
+                        source_kind,
+                        severity,
+                        title,
+                        detail,
+                        focus_recommended,
+                        focus_reason,
+                        occurred_at
+                    )
+                    VALUES
+                        (
+                            1,
+                            NULL,
+                            NULL,
+                            'recorder_stale',
+                            'platform',
+                            'warning',
+                            'Recorder stale',
+                            'shared duplicate detail',
+                            0,
+                            NULL,
+                            '2026-03-30 08:30:05+00:00'
+                        ),
+                        (
+                            2,
+                            NULL,
+                            NULL,
+                            'recorder_stale',
+                            'platform',
+                            'warning',
+                            'Recorder stale',
+                            'shared duplicate detail',
+                            0,
+                            NULL,
+                            '2026-03-30 08:30:06+00:00'
+                        )
+                    """
+                )
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(build_alembic_config(), "head")
+
+    engine = build_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text(
+                    """
+                    SELECT id, signature_key
+                    FROM platform_runtime_events
+                    ORDER BY occurred_at ASC, id ASC
+                    """
+                )
+            ).mappings().all()
+    finally:
+        engine.dispose()
+
+    assert len(rows) == 1
+    assert rows[0]["id"] == 2
+    assert rows[0]["signature_key"]
 
 
 def test_phase_six_migration_rejects_non_platform_event_source(
@@ -277,6 +376,7 @@ def test_phase_six_migration_rejects_non_platform_event_source(
                         severity,
                         title,
                         detail,
+                        signature_key,
                         focus_recommended,
                         focus_reason,
                         occurred_at
@@ -290,6 +390,7 @@ def test_phase_six_migration_rejects_non_platform_event_source(
                         'warning',
                         'Recorder stale',
                         'unexpected result source',
+                        '0000000000000000000000000000000000000000000000000000000000000001',
                         0,
                         NULL,
                         '2026-03-30 08:30:05+00:00'
@@ -365,6 +466,7 @@ def test_phase_six_migration_rejects_mismatched_camera_and_stream_session(
                             severity,
                             title,
                             detail,
+                            signature_key,
                             focus_recommended,
                             focus_reason,
                             occurred_at
@@ -378,6 +480,7 @@ def test_phase_six_migration_rejects_mismatched_camera_and_stream_session(
                             'warning',
                             'Recorder stale',
                             'camera/session mismatch',
+                            '0000000000000000000000000000000000000000000000000000000000000002',
                             0,
                             NULL,
                             '2026-03-30 08:30:05+00:00'

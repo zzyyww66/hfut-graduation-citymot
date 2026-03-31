@@ -13,6 +13,7 @@ from apps.api.realtime import service as realtime_service
 from apps.api.results import service as results_service
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
+from tests.system.test_auth_api import bearer_headers
 from tests.system.test_realtime_api import build_operator_client
 from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload
 
@@ -46,7 +47,12 @@ def _get_ws_ticket(client, headers: dict[str, str]) -> str:
     return ticket
 
 
-def _receive_json_with_timeout(websocket, *, timeout: float = 2.0) -> dict[str, object]:
+def _receive_json_with_timeout(
+    websocket,
+    *,
+    timeout: float = 2.0,
+    fail_on_timeout: bool = True,
+) -> dict[str, object] | None:
     executor = ThreadPoolExecutor(max_workers=1)
     future = executor.submit(websocket.receive_json)
     try:
@@ -54,7 +60,9 @@ def _receive_json_with_timeout(websocket, *, timeout: float = 2.0) -> dict[str, 
     except FutureTimeoutError:
         future.cancel()
         executor.shutdown(wait=False, cancel_futures=True)
-        pytest.fail(f"Timed out waiting for websocket message after {timeout} seconds")
+        if fail_on_timeout:
+            pytest.fail(f"Timed out waiting for websocket message after {timeout} seconds")
+        return None
     executor.shutdown(wait=False, cancel_futures=True)
     assert isinstance(message, dict)
     return message
@@ -80,12 +88,38 @@ def test_realtime_focus_patch_emits_focus_updated_websocket_message(
         )
 
         assert response.status_code == 200
-        message = _receive_json_with_timeout(websocket)
+        messages = [_receive_json_with_timeout(websocket) for _ in range(2)]
 
-    assert message["type"] == "focus.updated"
-    assert message["focus"]["mode"] == "manual_locked"
-    assert message["focus"]["camera_id"] == target_camera_id
-    assert message["focus"]["auto_follow_enabled"] is False
+    focus_message = next(message for message in messages if message["type"] == "focus.updated")
+    assert focus_message["focus"]["mode"] == "manual_locked"
+    assert focus_message["focus"]["camera_id"] == target_camera_id
+    assert focus_message["focus"]["auto_follow_enabled"] is False
+
+
+def test_realtime_focus_patch_requests_dashboard_snapshot_refresh_for_connected_client(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    ticket = _get_ws_ticket(client, headers)
+    target_camera_id = camera_ids[-1]
+
+    with client.websocket_connect(f"/api/v1/realtime/ws?ticket={ticket}") as websocket:
+        response = client.patch(
+            "/api/v1/realtime/focus",
+            headers=headers,
+            json={
+                "mode": "manual_locked",
+                "camera_id": target_camera_id,
+                "auto_follow_enabled": False,
+            },
+        )
+
+        assert response.status_code == 200
+        observed_types = {_receive_json_with_timeout(websocket)["type"] for _ in range(2)}
+
+    assert "focus.updated" in observed_types
+    assert "dashboard.snapshot.refreshed" in observed_types
 
 
 def test_result_ingest_emits_event_created_and_overlay_updated_websocket_messages(
@@ -114,15 +148,15 @@ def test_result_ingest_emits_event_created_and_overlay_updated_websocket_message
         )
 
         assert response.status_code == 202
-        first_message = _receive_json_with_timeout(websocket)
-        second_message = _receive_json_with_timeout(websocket)
+        messages = [_receive_json_with_timeout(websocket) for _ in range(5)]
 
-    assert first_message["type"] == "event.created"
+    first_message = next(message for message in messages if message["type"] == "event.created")
+    second_message = next(message for message in messages if message["type"] == "overlay.updated")
+
     assert first_message["event"]["camera_id"] == camera_id
     assert first_message["event"]["event_type"] == "intrusion_detected"
     assert first_message["event"]["severity"] == "critical"
 
-    assert second_message["type"] == "overlay.updated"
     assert second_message["camera_id"] == camera_id
     assert second_message["result_version_slug"] == "realtime"
 
@@ -154,12 +188,60 @@ def test_result_ingest_requests_dashboard_snapshot_refresh_for_connected_realtim
 
         assert response.status_code == 202
         observed_types: set[str] = set()
-        for _ in range(3):
+        expected_types = {
+            "dashboard.snapshot.refreshed",
+            "event.created",
+            "overlay.updated",
+        }
+        for _ in range(5):
             observed_types.add(_receive_json_with_timeout(websocket)["type"])
+            if expected_types <= observed_types:
+                break
 
     assert "dashboard.snapshot.refreshed" in observed_types
     assert "event.created" in observed_types
     assert "overlay.updated" in observed_types
+
+
+def test_runtime_only_device_stop_emits_dashboard_refresh_and_channel_update_websocket_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    ticket = _get_ws_ticket(client, headers)
+    target_camera_id = camera_ids[-1]
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@citymot.io", "password": "super-secret-pass"},
+    )
+    assert admin_login.status_code == 200
+    admin_headers = bearer_headers(str(admin_login.json()["access_token"]))
+
+    with client.websocket_connect(f"/api/v1/realtime/ws?ticket={ticket}") as websocket:
+        response = client.post(
+            f"/api/v1/devices/cameras/{target_camera_id}/stop",
+            headers=admin_headers,
+        )
+
+        assert response.status_code == 200
+        observed_types: set[str] = set()
+        updated_camera_ids: set[int] = set()
+        expected_types = {
+            "dashboard.snapshot.refreshed",
+            "channel.updated",
+        }
+        for _ in range(5):
+            message = _receive_json_with_timeout(websocket, timeout=1.0, fail_on_timeout=False)
+            if message is None:
+                break
+            observed_types.add(str(message["type"]))
+            if message["type"] == "channel.updated":
+                updated_camera_ids.add(int(message["channel"]["camera_id"]))
+            if expected_types <= observed_types and target_camera_id in updated_camera_ids:
+                break
+
+    assert expected_types <= observed_types
+    assert target_camera_id in updated_camera_ids
 
 
 def test_realtime_websocket_rejects_invalid_ticket(

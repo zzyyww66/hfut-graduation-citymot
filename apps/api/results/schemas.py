@@ -77,6 +77,7 @@ class CameraResultStatusRead(BaseModel):
     last_successful_ingest_at: datetime | None
     latest_frame_timestamp: datetime | None
     duplicate_delivery_count_total: int
+    latest_alignment_warning_count: int
     alignment_warning_count_total: int
     latest_error: str | None
 

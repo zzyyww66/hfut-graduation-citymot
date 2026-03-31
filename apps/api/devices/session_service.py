@@ -8,6 +8,7 @@ from apps.api.db.models.devices import Camera, StreamSession
 from apps.api.devices import SESSION_STATUSES
 from apps.api.devices.adapters import NormalizedSource, get_source_adapter, normalize_camera_source
 from apps.api.devices.runtime import RuntimeSessionDescriptor, get_ingestion_runtime_manager
+from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.results.package import ReplayDatasetManifestError, load_replay_dataset_manifest
 from apps.api.settings import get_settings
 
@@ -200,6 +201,7 @@ def stop_stream_session(db: Session, camera_id: int) -> StreamSession:
     if stream_session is None:
         raise ValueError(f"Camera {camera_id} has no active stream session")
 
+    had_active_runtime = runtime_manager.has_active_session(camera.id)
     runtime_manager.stop_session(camera.id)
     _collapse_active_stream_sessions(db, camera, keep_active=False)
     db.commit()
@@ -209,4 +211,9 @@ def stop_stream_session(db: Session, camera_id: int) -> StreamSession:
     db.add(camera)
     db.commit()
     db.refresh(stream_session)
+    if not had_active_runtime:
+        try:
+            publish_realtime_dashboard_refreshes(camera.id)
+        except Exception:
+            LOGGER.exception("Failed to publish realtime dashboard refresh for stopped camera %s", camera.id)
     return stream_session
