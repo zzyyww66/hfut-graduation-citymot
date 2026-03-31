@@ -1,12 +1,24 @@
 import { buildApiWebSocketUrl } from "../lib/api";
 
-import type { RealtimeSocketMessage } from "./types";
+import type {
+  RealtimeDashboardSnapshotRefreshedMessage,
+  RealtimeSocketMessage,
+} from "./types";
 
 type RealtimeSocketEventHandlers = {
   onClose?: (event: CloseEvent) => void;
   onError?: (event: Event) => void;
+  onMalformedMessage?: (payload: {
+    error: Error;
+    rawData: string;
+  }) => void;
   onMessage?: (message: RealtimeSocketMessage) => void;
   onOpen?: (event: Event) => void;
+  onSnapshotRefreshRequired?: (payload: {
+    message?: RealtimeDashboardSnapshotRefreshedMessage;
+    reason: "reconnected" | "server-requested";
+  }) => void;
+  onStaleStateChange?: (isStale: boolean) => void;
 };
 
 type WebSocketFactory = new (url: string) => WebSocketLike;
@@ -30,44 +42,128 @@ export type RealtimeSocketConnection = {
 };
 
 type ConnectRealtimeSocketOptions = RealtimeSocketEventHandlers & {
+  reconnectDelayMs?: number;
   ticket: string;
   webSocketFactory?: WebSocketFactory;
 };
 
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 export async function connectRealtimeSocket({
   onClose,
   onError,
+  onMalformedMessage,
   onMessage,
   onOpen,
+  onSnapshotRefreshRequired,
+  onStaleStateChange,
+  reconnectDelayMs = 1_000,
   ticket,
   webSocketFactory = WebSocket as unknown as WebSocketFactory,
 }: ConnectRealtimeSocketOptions): Promise<RealtimeSocketConnection> {
   const url = await buildApiWebSocketUrl(
     `/realtime/ws?ticket=${encodeURIComponent(ticket)}`,
   );
-  const socket = new webSocketFactory(url);
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let refreshOnNextOpen = false;
+  let socket = new webSocketFactory(url);
+  let isStale = false;
+  let isManuallyClosed = false;
 
-  if (onOpen !== undefined) {
-    socket.addEventListener("open", onOpen);
-  }
+  const updateStaleState = (nextIsStale: boolean) => {
+    if (isStale === nextIsStale) {
+      return;
+    }
 
-  if (onClose !== undefined) {
-    socket.addEventListener("close", onClose as (event: Event) => void);
-  }
+    isStale = nextIsStale;
+    onStaleStateChange?.(nextIsStale);
+  };
 
-  if (onError !== undefined) {
-    socket.addEventListener("error", onError);
-  }
+  const scheduleReconnect = () => {
+    if (isManuallyClosed || reconnectTimer !== null) {
+      return;
+    }
 
-  if (onMessage !== undefined) {
-    socket.addEventListener("message", (event: Event) => {
-      const messageEvent = event as MessageEvent<string>;
-      onMessage(JSON.parse(messageEvent.data) as RealtimeSocketMessage);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      socket = openSocket();
+    }, reconnectDelayMs);
+  };
+
+  const handleMessage = (event: Event) => {
+    const messageEvent = event as MessageEvent<string>;
+    const rawData = String(messageEvent.data ?? "");
+    let parsedMessage: RealtimeSocketMessage;
+
+    try {
+      parsedMessage = JSON.parse(rawData) as RealtimeSocketMessage;
+    } catch (error) {
+      onMalformedMessage?.({
+        error: asError(error),
+        rawData,
+      });
+      return;
+    }
+
+    if (parsedMessage.type === "dashboard.snapshot.refreshed") {
+      onSnapshotRefreshRequired?.({
+        message: parsedMessage,
+        reason: "server-requested",
+      });
+    }
+
+    onMessage?.(parsedMessage);
+  };
+
+  const attachSocketListeners = (nextSocket: WebSocketLike) => {
+    nextSocket.addEventListener("open", (event: Event) => {
+      updateStaleState(false);
+      onOpen?.(event);
+
+      if (refreshOnNextOpen) {
+        refreshOnNextOpen = false;
+        onSnapshotRefreshRequired?.({
+          reason: "reconnected",
+        });
+      }
     });
-  }
+
+    nextSocket.addEventListener("close", (event: Event) => {
+      onClose?.(event as CloseEvent);
+
+      if (isManuallyClosed) {
+        return;
+      }
+
+      refreshOnNextOpen = true;
+      updateStaleState(true);
+      scheduleReconnect();
+    });
+
+    if (onError !== undefined) {
+      nextSocket.addEventListener("error", onError);
+    }
+
+    nextSocket.addEventListener("message", handleMessage);
+  };
+
+  const openSocket = () => {
+    const nextSocket = new webSocketFactory(url);
+    attachSocketListeners(nextSocket);
+    return nextSocket;
+  };
+
+  attachSocketListeners(socket);
 
   return {
     close: (code?: number, reason?: string) => {
+      isManuallyClosed = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       socket.close(code, reason);
     },
     socket,

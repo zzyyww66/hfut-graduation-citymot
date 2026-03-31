@@ -96,4 +96,22 @@ describe("HlsVideo", () => {
     expect(screen.getByTestId("player")).not.toHaveAttribute("src");
     expect(hlsSpies.loadSource).not.toHaveBeenCalled();
   });
+
+  test("does not recreate hls.js for an equivalent media descriptor rerender", () => {
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
+    hlsSpies.isSupported.mockReturnValue(true);
+
+    const view = render(<HlsVideo data-testid="player" media={readyPrimaryMedia} />);
+
+    view.rerender(
+      <HlsVideo
+        data-testid="player"
+        media={{ ...readyPrimaryMedia }}
+      />,
+    );
+
+    expect(hlsSpies.loadSource).toHaveBeenCalledTimes(1);
+    expect(hlsSpies.attachMedia).toHaveBeenCalledTimes(1);
+    expect(hlsSpies.destroy).not.toHaveBeenCalled();
+  });
 });
