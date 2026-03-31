@@ -58,15 +58,45 @@ function formatTimestamp(timestamp: string | null | undefined) {
   }).format(parsed);
 }
 
-function buildOverlayWindow(serverTime: string): RealtimeOverlayWindow {
-  const end = Date.parse(serverTime);
-  const endDate = Number.isNaN(end) ? new Date() : new Date(end);
+function parseTimestampMs(timestamp: string | null | undefined) {
+  if (timestamp === null || timestamp === undefined) {
+    return null;
+  }
+
+  const parsed = Date.parse(timestamp);
+
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function buildOverlayWindow(windowEndMs: number | null): RealtimeOverlayWindow {
+  const endDate = windowEndMs === null ? new Date() : new Date(windowEndMs);
   const startDate = new Date(endDate.getTime() - OVERLAY_WINDOW_MS);
 
   return {
     start: startDate.toISOString(),
     end: endDate.toISOString(),
   };
+}
+
+function getFreshClockMs(...candidateValues: Array<number | null | undefined>) {
+  const candidates = candidateValues.filter(
+    (value): value is number => value !== null && value !== undefined && !Number.isNaN(value),
+  );
+
+  return candidates.length === 0 ? Date.now() : Math.max(...candidates);
+}
+
+function advanceOverlayWindowEndMs(
+  currentWindowEndMs: number | null,
+  ...candidateValues: Array<number | null | undefined>
+) {
+  const freshClockMs = getFreshClockMs(...candidateValues);
+
+  if (currentWindowEndMs === null) {
+    return freshClockMs;
+  }
+
+  return Math.max(freshClockMs, currentWindowEndMs + 1);
 }
 
 function isManualLockActive(focus: RealtimeFocusState | null | undefined) {
@@ -204,6 +234,10 @@ function getLatestOverlayFrame(overlay: RealtimeOverlay | null) {
   return overlay?.frames[0] ?? null;
 }
 
+function getLatestOverlayFrameTimestampMs(overlay: RealtimeOverlay | null) {
+  return parseTimestampMs(getLatestOverlayFrame(overlay)?.absolute_timestamp);
+}
+
 function getFocusReasonText(focus: RealtimeFocusState | null | undefined) {
   if (focus?.last_switch_reason === null || focus?.last_switch_reason === undefined) {
     return "Operator focus stable";
@@ -248,11 +282,14 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const [dashboardError, setDashboardError] = useState<string | null>(null);
   const [overlayError, setOverlayError] = useState<string | null>(null);
   const [focusError, setFocusError] = useState<string | null>(null);
+  const [socketError, setSocketError] = useState<string | null>(null);
   const [dashboardRefreshKey, setDashboardRefreshKey] = useState(0);
   const [overlayRefreshKey, setOverlayRefreshKey] = useState(0);
   const activeCameraIdRef = useRef<number | null>(null);
   const dashboardRef = useRef<RealtimeDashboardSnapshot | null>(null);
   const focusRef = useRef<RealtimeFocusState | null>(null);
+  const overlayRef = useRef<RealtimeOverlay | null>(null);
+  const overlayWindowEndMsRef = useRef<number | null>(null);
 
   useEffect(() => {
     activeCameraIdRef.current = activeCameraId;
@@ -262,6 +299,10 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     dashboardRef.current = dashboard;
     focusRef.current = dashboard?.focus ?? null;
   }, [dashboard]);
+
+  useEffect(() => {
+    overlayRef.current = overlay;
+  }, [overlay]);
 
   useEffect(() => {
     let isCurrent = true;
@@ -282,6 +323,10 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
         dashboardRef.current = nextDashboard;
         focusRef.current = nextDashboard.focus;
+        overlayWindowEndMsRef.current = getFreshClockMs(
+          parseTimestampMs(nextDashboard.server_time),
+          overlayWindowEndMsRef.current,
+        );
         setDashboard(nextDashboard);
         setActiveCameraId(resolveFocusCameraId(nextDashboard.focus, nextDashboard.channels));
       } catch (error) {
@@ -292,6 +337,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         setDashboardError(formatErrorMessage(error));
         setDashboard(null);
         setActiveCameraId(null);
+        overlayWindowEndMsRef.current = null;
       } finally {
         if (isCurrent) {
           setIsDashboardLoading(false);
@@ -310,12 +356,13 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   useEffect(() => {
     if (dashboard === null || activeCameraId === null) {
       setOverlay(null);
+      overlayRef.current = null;
       setOverlayError(null);
       setIsOverlayLoading(false);
       return;
     }
 
-    const overlayWindow = buildOverlayWindow(dashboard.server_time);
+    const overlayWindow = buildOverlayWindow(overlayWindowEndMsRef.current);
     let isCurrent = true;
     const abortController = new AbortController();
 
@@ -331,6 +378,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         }
 
         setOverlay(nextOverlay);
+        overlayWindowEndMsRef.current = advanceOverlayWindowEndMs(
+          overlayWindowEndMsRef.current,
+          getLatestOverlayFrameTimestampMs(nextOverlay),
+          Date.now(),
+        );
       })
       .catch((error: unknown) => {
         if (!isCurrent) {
@@ -338,6 +390,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         }
 
         setOverlay(null);
+        overlayRef.current = null;
         setOverlayError(formatErrorMessage(error));
       })
       .finally(() => {
@@ -359,6 +412,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
     let isCurrent = true;
     let closeConnection = () => {};
+    setSocketError(null);
 
     void connectRealtimeSocket({
       onMalformedMessage: () => {
@@ -393,6 +447,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
         if (message.type === "overlay.updated") {
           if (message.camera_id === activeCameraIdRef.current) {
+            overlayWindowEndMsRef.current = advanceOverlayWindowEndMs(
+              overlayWindowEndMsRef.current,
+              getLatestOverlayFrameTimestampMs(overlayRef.current),
+              Date.now(),
+            );
             setOverlayRefreshKey((currentKey) => currentKey + 1);
           }
           return;
@@ -427,6 +486,13 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       closeConnection = () => {
         connection.close(1000, "page unmounted");
       };
+    }).catch((error: unknown) => {
+      if (!isCurrent) {
+        return;
+      }
+
+      setSocketError(formatErrorMessage(error));
+      setIsSocketStale(true);
     });
 
     return () => {
@@ -512,7 +578,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
   const channels = dashboard?.channels ?? [];
   const activeChannel = findChannel(channels, activeCameraId);
-  const primaryMedia = findMedia(dashboard?.media ?? [], activeCameraId, "primary");
+  const primaryMedia =
+    findMedia(dashboard?.media ?? [], activeCameraId, "primary") ??
+    (dashboard?.media.find((descriptor) => descriptor.profile === "primary") ?? null);
   const secondaryChannels = channels.filter(
     (channel) => channel.camera_id !== activeCameraId,
   );
@@ -545,6 +613,10 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
       {focusError === null ? null : (
         <p role="alert">Failed to update focus controls: {focusError}</p>
+      )}
+
+      {socketError === null ? null : (
+        <p role="alert">Realtime socket offline: {socketError}</p>
       )}
 
       {isDashboardLoading && dashboard === null ? (
@@ -704,7 +776,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     <p className="primary-stage__hud-value">
                       {dashboard === null
                         ? "Synchronizing"
-                        : formatTimestamp(buildOverlayWindow(dashboard.server_time).end)}
+                        : formatTimestamp(buildOverlayWindow(overlayWindowEndMsRef.current).end)}
                     </p>
                   </div>
                   <div>

@@ -49,6 +49,25 @@ vi.mock("../realtime/realtimeSocket", () => ({
   connectRealtimeSocket: socketMock.connect,
 }));
 
+function createDeferredPromise<T>() {
+  let resolvePromise: ((value: T | PromiseLike<T>) => void) | undefined;
+  let rejectPromise: ((reason?: unknown) => void) | undefined;
+  const promise = new Promise<T>((resolve, reject) => {
+    resolvePromise = resolve;
+    rejectPromise = reject;
+  });
+
+  return {
+    promise,
+    reject: (reason?: unknown) => {
+      rejectPromise?.(reason);
+    },
+    resolve: (value: T) => {
+      resolvePromise?.(value);
+    },
+  };
+}
+
 function jsonResponse(body: unknown, init: ResponseInit = {}) {
   return new Response(JSON.stringify(body), {
     status: 200,
@@ -174,6 +193,7 @@ function installFetchStub(initialFocusCameraId = 101) {
     camera_id?: number | null;
     mode: string;
   }> = [];
+  const overlayRequestWindows: string[] = [];
 
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input.toString();
@@ -233,6 +253,7 @@ function installFetchStub(initialFocusCameraId = 101) {
 
     const overlayMatch = url.match(/\/realtime\/cameras\/(\d+)\/overlay\?/);
     if (overlayMatch) {
+      overlayRequestWindows.push(new URL(url).searchParams.get("end") ?? "");
       return jsonResponse(createOverlay(Number(overlayMatch[1])));
     }
 
@@ -243,6 +264,7 @@ function installFetchStub(initialFocusCameraId = 101) {
 
   return {
     fetchMock,
+    overlayRequestWindows,
     patchPayloads,
   };
 }
@@ -254,6 +276,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   resetApiRuntimeConfigForTests();
 });
@@ -376,4 +400,123 @@ test("keeps the operator selection when a websocket focus suggestion arrives aft
       "Channel 05",
     ),
   ).toBeInTheDocument();
+});
+
+test("advances the overlay refresh window when successive overlay.updated messages arrive", async () => {
+  const nowSpy = vi.spyOn(Date, "now");
+  nowSpy.mockReturnValue(new Date("2026-03-31T02:00:20Z").valueOf());
+  const { overlayRequestWindows } = installFetchStub();
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+  await waitFor(() => {
+    expect(overlayRequestWindows).toHaveLength(1);
+  });
+
+  const onMessage = socketMock.handlers?.onMessage as
+    | ((message: { camera_id: number; result_version_id: number | null; result_version_slug: string | null; type: "overlay.updated" }) => void)
+    | undefined;
+
+  nowSpy.mockReturnValue(new Date("2026-03-31T02:00:31Z").valueOf());
+  onMessage?.({
+    type: "overlay.updated",
+    camera_id: 101,
+    result_version_id: 9,
+    result_version_slug: "realtime",
+  });
+
+  await waitFor(() => {
+    expect(overlayRequestWindows).toHaveLength(2);
+  });
+
+  expect(Date.parse(overlayRequestWindows[1])).toBeGreaterThan(
+    Date.parse(overlayRequestWindows[0]),
+  );
+});
+
+test("surfaces a controlled stale-state message when realtime socket bootstrap fails", async () => {
+  installFetchStub();
+  socketMock.connect.mockRejectedValueOnce(new Error("socket ticket rejected"));
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  expect(
+    await screen.findByText("Realtime socket offline: socket ticket rejected"),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Socket stale")).toBeInTheDocument();
+});
+
+test("preserves the previous primary video while a channel promotion request is pending", async () => {
+  const patchRequest = createDeferredPromise<Response>();
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (url.endsWith("/realtime/dashboard")) {
+      return jsonResponse(createDashboard(101));
+    }
+
+    if (url.endsWith("/realtime/focus")) {
+      return patchRequest.promise;
+    }
+
+    const overlayMatch = url.match(/\/realtime\/cameras\/(\d+)\/overlay\?/);
+    if (overlayMatch) {
+      return jsonResponse(createOverlay(Number(overlayMatch[1])));
+    }
+
+    throw new Error(`Unhandled request: ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+  expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+    "data-camera-id",
+    "101",
+  );
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Promote Channel 06 to primary analysis",
+    }),
+  );
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/realtime/focus"),
+      expect.anything(),
+    );
+  });
+
+  expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+    "data-camera-id",
+    "101",
+  );
+
+  patchRequest.resolve(
+    jsonResponse(
+      createFocusState(106, {
+        auto_follow_enabled: true,
+        camera_id: 106,
+        last_switch_reason: "manual",
+        locked_camera_id: null,
+        mode: "manual_with_auto_follow",
+      }),
+    ),
+  );
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "101",
+    );
+  });
 });
