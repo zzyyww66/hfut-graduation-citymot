@@ -166,7 +166,9 @@ export async function connectRealtimeSocket({
       }
       socket.close(code, reason);
     },
-    socket,
+    get socket() {
+      return socket;
+    },
     url,
   };
 }

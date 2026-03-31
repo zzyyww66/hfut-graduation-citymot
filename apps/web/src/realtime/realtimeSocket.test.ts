@@ -259,4 +259,36 @@ describe("connectRealtimeSocket", () => {
 
     expect(snapshotRefreshReasons).toEqual(["server-requested"]);
   });
+
+  test("exposes the live active socket after reconnect and closes that active socket", async () => {
+    vi.useFakeTimers();
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      expect(input.toString()).toBe("/citymot-runtime.json");
+      return Promise.resolve(jsonResponse(runtimeConfig));
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const connection = await connectRealtimeSocket({
+      reconnectDelayMs: 250,
+      ticket: "phase6-ticket",
+      webSocketFactory: FakeWebSocket as never,
+    });
+
+    const firstSocket = FakeWebSocket.instances[0];
+    expect(connection.socket).toBe(firstSocket);
+
+    firstSocket.emit("close", { code: 1006 } as CloseEvent);
+    await vi.advanceTimersByTimeAsync(250);
+
+    const secondSocket = FakeWebSocket.instances[1];
+
+    expect(connection.socket).toBe(secondSocket);
+
+    connection.close(1000, "done");
+
+    expect(firstSocket.close).not.toHaveBeenCalled();
+    expect(secondSocket.close).toHaveBeenCalledWith(1000, "done");
+  });
 });
