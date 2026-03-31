@@ -44,6 +44,7 @@ def _write_segment_frames(
     *,
     camera_id: int,
     stream_session_id: int,
+    segment_index: int = 0,
     start_timestamp: datetime,
     end_timestamp: datetime,
     status: str = "finalized",
@@ -60,7 +61,7 @@ def _write_segment_frames(
     metadata = {
         "camera_id": camera_id,
         "stream_session_id": stream_session_id,
-        "segment_index": 0,
+        "segment_index": segment_index,
         "start_timestamp": start_timestamp.isoformat(),
         "end_timestamp": end_timestamp.isoformat(),
         "frame_count": frame_count,
@@ -76,9 +77,12 @@ def _seed_realtime_media_camera(
     *,
     status: str = "finalized",
     integrity_flag: str = "ok",
+    frame_count: int = 4,
+    fps: float = 2.0,
+    duration_seconds: float = 2.0,
 ) -> tuple[int, int, str]:
     start_timestamp = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
-    end_timestamp = start_timestamp + timedelta(seconds=2)
+    end_timestamp = start_timestamp + timedelta(seconds=duration_seconds)
 
     with SessionLocal() as session:
         camera = Camera(
@@ -113,10 +117,13 @@ def _seed_realtime_media_camera(
             segment_dir,
             camera_id=camera.id,
             stream_session_id=stream_session.id,
+            segment_index=0,
             start_timestamp=start_timestamp,
             end_timestamp=end_timestamp,
             status=status,
             integrity_flag=integrity_flag,
+            frame_count=frame_count,
+            fps=fps,
         )
         session.add(
             RecordingSegment(
@@ -128,9 +135,9 @@ def _seed_realtime_media_camera(
                 local_path=str(segment_dir),
                 container="jpeg_sequence",
                 codec="jpeg",
-                fps=2.0,
-                frame_count=4,
-                duration_seconds=2.0,
+                fps=fps,
+                frame_count=frame_count,
+                duration_seconds=duration_seconds,
                 status=status,
                 integrity_flag=integrity_flag,
             )
@@ -167,6 +174,49 @@ def test_recording_segment_hls_provider_materializes_tile_and_primary_playlists(
     assert (stream_root / "tile" / "index.m3u8").exists()
     assert (stream_root / "primary" / "index.m3u8").exists()
     assert "#EXTM3U" in (stream_root / "primary" / "index.m3u8").read_text(encoding="utf-8")
+
+
+def test_recording_segment_hls_provider_writes_live_refreshable_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_SEGMENT_SECONDS", "1")
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH", "3")
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(
+        tmp_path,
+        frame_count=8,
+        fps=2.0,
+        duration_seconds=4.0,
+    )
+
+    from apps.api.realtime.media import RecordingSegmentHlsProvider
+
+    provider = RecordingSegmentHlsProvider()
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        media_state = provider.materialize(
+            session,
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session_id,
+        )
+
+    playlist_path = tmp_path / "hls" / camera_slug / str(stream_session_id) / "primary" / "index.m3u8"
+    playlist_lines = [
+        line.strip()
+        for line in playlist_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    asset_lines = [line for line in playlist_lines if not line.startswith("#")]
+
+    assert media_state.profiles["primary"].status == "ready"
+    assert "#EXT-X-TARGETDURATION:1" in playlist_lines
+    assert "#EXT-X-MEDIA-SEQUENCE:1" in playlist_lines
+    assert "#EXT-X-ENDLIST" not in playlist_lines
+    assert len(asset_lines) == 3
 
 
 def test_recording_segment_hls_provider_rejects_failed_or_corrupt_segments(
@@ -233,6 +283,56 @@ def test_realtime_media_routes_serve_ticket_scoped_playlist_and_assets(
     assert asset_response.status_code == 200
     assert asset_response.headers["content-type"].startswith("video/mp2t")
     assert asset_response.content
+
+
+def test_realtime_media_routes_reuse_materialized_state_for_unchanged_source_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers = build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, _camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    from apps.api.realtime.media import RecordingSegmentHlsProvider
+
+    materialize_source_calls = 0
+    original_list_source_segments = RecordingSegmentHlsProvider._list_source_segments
+
+    def spy_list_source_segments(
+        self: RecordingSegmentHlsProvider,
+        rows: list[object],
+    ) -> list[object]:
+        nonlocal materialize_source_calls
+        materialize_source_calls += 1
+        return original_list_source_segments(self, rows)
+
+    monkeypatch.setattr(RecordingSegmentHlsProvider, "_list_source_segments", spy_list_source_segments)
+
+    ticket = issue_media_ticket(
+        user_id=1,
+        camera_id=camera_id,
+        profile="primary",
+        stream_session_id=stream_session_id,
+    )
+    first_playlist_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": ticket},
+    )
+    assert first_playlist_response.status_code == 200
+    asset_reference = next(
+        line for line in first_playlist_response.text.splitlines() if line and not line.startswith("#")
+    )
+
+    first_asset_response = client.get(urljoin(str(first_playlist_response.request.url), asset_reference))
+    assert first_asset_response.status_code == 200
+
+    second_playlist_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": ticket},
+    )
+
+    assert second_playlist_response.status_code == 200
+    assert materialize_source_calls == 1
 
 
 def test_realtime_media_routes_reject_ticket_scope_mismatches(

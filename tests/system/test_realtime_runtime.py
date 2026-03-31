@@ -14,7 +14,11 @@ from apps.api.db.models import RecordingSegment
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from apps.api.settings import get_settings
-from tests.system.test_realtime_api import build_operator_client
+from tests.system.test_realtime_api import (
+    build_operator_client,
+    insert_platform_runtime_event,
+    lookup_active_stream_session_id,
+)
 from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload
 
 
@@ -200,3 +204,62 @@ def test_realtime_dashboard_snapshot_marks_unusable_primary_media_unavailable_an
     )
     assert media_event["severity"] == "warning"
     assert "primary media is unavailable" in media_event["detail"].lower()
+
+
+def test_realtime_dashboard_snapshot_keeps_real_events_visible_when_media_failures_fill_event_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_EVENT_LIMIT", "3")
+    client, headers, camera_id, stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    payload = build_ingest_payload(camera_id, stream_session_id)
+    payload["frames"][0]["events"] = [
+        {
+            "event_type": "intrusion_detected",
+            "severity": "critical",
+            "title": "Intrusion detected",
+            "detail": "Result event that must remain visible despite synthetic media failures",
+            "focus_recommended": True,
+            "focus_reason": "result:intrusion_detected",
+        }
+    ]
+    ingest_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=payload,
+    )
+    assert ingest_response.status_code == 202
+
+    insert_platform_runtime_event(
+        camera_id=camera_ids[1],
+        stream_session_id=lookup_active_stream_session_id(camera_ids[1]),
+        event_type="system_warning",
+        severity="warning",
+        title="Shared platform warning",
+        detail="Platform event that must remain visible despite synthetic media failures",
+        focus_recommended=False,
+        focus_reason=None,
+        occurred_at=datetime(2026, 3, 30, 8, 30, 6, tzinfo=UTC),
+    )
+
+    snapshot_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert snapshot_response.status_code == 200
+    body = snapshot_response.json()
+    assert len(body["events"]) == 3
+    assert any(
+        event["source_kind"] == "result"
+        and event["detail"] == "Result event that must remain visible despite synthetic media failures"
+        for event in body["events"]
+    )
+    assert any(
+        event["source_kind"] == "platform"
+        and event["event_type"] == "system_warning"
+        and event["detail"] == "Platform event that must remain visible despite synthetic media failures"
+        for event in body["events"]
+    )
+    assert any(
+        event["source_kind"] == "platform" and event["event_type"] == "realtime_media_unavailable"
+        for event in body["events"]
+    )

@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -59,6 +59,15 @@ class _SourceSegment:
         return parsed if parsed > 0 else max(float(self.row.fps), 1.0)
 
     @property
+    def frame_count(self) -> int:
+        raw_value = self.metadata.get("frame_count", self.row.frame_count)
+        try:
+            parsed = int(raw_value)
+        except (TypeError, ValueError):
+            parsed = int(self.row.frame_count)
+        return parsed if parsed > 0 else max(int(self.row.frame_count), 0)
+
+    @property
     def duration_seconds(self) -> float:
         start_value = self.metadata.get("start_timestamp")
         end_value = self.metadata.get("end_timestamp")
@@ -87,7 +96,26 @@ class _SourceSegment:
         return str(raw_value)
 
 
+@dataclass(frozen=True)
+class _OutputSegment:
+    source_segment: _SourceSegment
+    output_name: str
+    sequence_number: int
+    start_frame: int
+    frame_count: int
+    duration_seconds: float
+
+
+@dataclass(frozen=True)
+class _CachedMaterialization:
+    signature: tuple[object, ...]
+    cached_at: datetime
+    state: RealtimeHlsSessionState
+
+
 class RecordingSegmentHlsProvider:
+    _state_cache: ClassVar[dict[tuple[object, ...], _CachedMaterialization]] = {}
+
     def __init__(
         self,
         *,
@@ -97,6 +125,8 @@ class RecordingSegmentHlsProvider:
         settings = get_settings()
         self._hls_root = (hls_root or settings.realtime_hls_root).resolve()
         self._playlist_length = playlist_length or settings.realtime_hls_playlist_length
+        self._segment_seconds = settings.realtime_hls_segment_seconds
+        self._cache_ttl_seconds = max(float(self._segment_seconds), 1.0)
         self._profile_dimensions = {
             "tile": (settings.realtime_hls_tile_width, settings.realtime_hls_tile_height),
             "primary": (settings.realtime_hls_primary_width, settings.realtime_hls_primary_height),
@@ -119,19 +149,42 @@ class RecordingSegmentHlsProvider:
                 error="No active stream session is available for realtime media",
             )
 
-        source_segments = self._list_source_segments(
+        cache_key = self._cache_key(
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+        )
+        source_rows = self._list_source_segment_rows(
             db,
             camera_id=camera_id,
             stream_session_id=stream_session_id,
         )
+        source_signature = self._build_source_signature(source_rows)
+        cached = self._state_cache.get(cache_key)
+        now = datetime.now(UTC)
+        if (
+            cached is not None
+            and cached.signature == source_signature
+            and (now - cached.cached_at).total_seconds() < self._cache_ttl_seconds
+            and self._cached_state_usable(cached.state)
+        ):
+            return cached.state
+
+        source_segments = self._list_source_segments(source_rows)
         if not source_segments:
-            return self._empty_state(
+            state = self._empty_state(
                 camera_id=camera_id,
                 camera_slug=camera_slug,
                 stream_session_id=stream_session_id,
                 status="unavailable",
                 error="No recording segments are available for realtime media",
             )
+            self._state_cache[cache_key] = _CachedMaterialization(
+                signature=source_signature,
+                cached_at=now,
+                state=state,
+            )
+            return state
 
         stream_root = self._hls_root / camera_slug / str(stream_session_id)
         stream_root.mkdir(parents=True, exist_ok=True)
@@ -167,7 +220,7 @@ class RecordingSegmentHlsProvider:
             (self._normalize_utc(segment.row.end_timestamp) for segment in source_segments),
             default=None,
         )
-        return RealtimeHlsSessionState(
+        state = RealtimeHlsSessionState(
             camera_id=camera_id,
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
@@ -176,6 +229,12 @@ class RecordingSegmentHlsProvider:
             latest_segment_end=latest_segment_end,
             error="; ".join(errors) if errors else None,
         )
+        self._state_cache[cache_key] = _CachedMaterialization(
+            signature=source_signature,
+            cached_at=now,
+            state=state,
+        )
+        return state
 
     def resolve_asset_path(
         self,
@@ -218,20 +277,8 @@ class RecordingSegmentHlsProvider:
     ) -> RealtimeHlsProfileState:
         profile_root.mkdir(parents=True, exist_ok=True)
         width, height = self._profile_dimensions[profile]
-        playlist_entries: list[tuple[str, float]] = []
-
-        for source_segment in source_segments:
-            output_name = f"segment-{source_segment.segment_index:06d}.ts"
-            output_path = profile_root / output_name
-            self._ensure_transport_segment(
-                source_segment=source_segment,
-                output_path=output_path,
-                width=width,
-                height=height,
-            )
-            playlist_entries.append((output_name, source_segment.duration_seconds))
-
-        if not playlist_entries:
+        output_segments = self._build_output_segments(source_segments)
+        if not output_segments:
             return RealtimeHlsProfileState(
                 profile=profile,
                 status="unavailable",
@@ -240,23 +287,44 @@ class RecordingSegmentHlsProvider:
                 error="No finalized recording segments were usable for realtime media",
             )
 
+        for output_segment in output_segments:
+            output_path = profile_root / output_segment.output_name
+            self._ensure_transport_segment(
+                output_segment=output_segment,
+                output_path=output_path,
+                width=width,
+                height=height,
+            )
+
+        live_window_segments = output_segments[-self._playlist_length :]
+        playlist_entries = [
+            (output_segment.output_name, output_segment.duration_seconds)
+            for output_segment in live_window_segments
+        ]
+        media_sequence = live_window_segments[0].sequence_number
+
         playlist_path = profile_root / "index.m3u8"
-        self._write_playlist(playlist_path, playlist_entries)
+        self._write_playlist(
+            playlist_path,
+            playlist_entries=playlist_entries,
+            media_sequence=media_sequence,
+        )
         return RealtimeHlsProfileState(
             profile=profile,
             status="ready",
             playlist_path=playlist_path,
-            asset_names=tuple(asset_name for asset_name, _duration in playlist_entries),
+            asset_names=tuple(output_segment.output_name for output_segment in live_window_segments),
         )
 
     def _ensure_transport_segment(
         self,
         *,
-        source_segment: _SourceSegment,
+        output_segment: _OutputSegment,
         output_path: Path,
         width: int,
         height: int,
     ) -> None:
+        source_segment = output_segment.source_segment
         if output_path.exists() and output_path.stat().st_mtime >= self._source_mtime(source_segment):
             return
 
@@ -273,8 +341,12 @@ class RecordingSegmentHlsProvider:
             "-y",
             "-framerate",
             f"{source_segment.fps:.6f}",
+            "-start_number",
+            str(output_segment.start_frame),
             "-i",
             str(frame_pattern),
+            "-frames:v",
+            str(output_segment.frame_count),
             "-vf",
             (
                 f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
@@ -302,28 +374,58 @@ class RecordingSegmentHlsProvider:
                 f"ffmpeg failed for {source_segment.directory}: {completed.stderr.strip() or completed.stdout.strip()}"
             )
 
-    def _write_playlist(self, playlist_path: Path, entries: list[tuple[str, float]]) -> None:
-        target_duration = max(math.ceil(max(duration for _name, duration in entries)), 1)
+    def _write_playlist(
+        self,
+        playlist_path: Path,
+        *,
+        playlist_entries: list[tuple[str, float]],
+        media_sequence: int,
+    ) -> None:
+        target_duration = max(math.ceil(max(duration for _name, duration in playlist_entries)), 1)
         lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:3",
             f"#EXT-X-TARGETDURATION:{target_duration}",
-            "#EXT-X-MEDIA-SEQUENCE:0",
+            f"#EXT-X-MEDIA-SEQUENCE:{media_sequence}",
         ]
-        for asset_name, duration in entries:
+        for asset_name, duration in playlist_entries:
             lines.append(f"#EXTINF:{duration:.3f},")
             lines.append(asset_name)
-        lines.append("#EXT-X-ENDLIST")
         playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def _list_source_segments(
+    def _build_output_segments(self, source_segments: list[_SourceSegment]) -> list[_OutputSegment]:
+        output_segments: list[_OutputSegment] = []
+        sequence_number = 0
+        for source_segment in source_segments:
+            frames_per_segment = max(int(round(source_segment.fps * self._segment_seconds)), 1)
+            total_frames = max(source_segment.frame_count, 1)
+            chunk_index = 0
+            for start_frame in range(0, total_frames, frames_per_segment):
+                frame_count = min(frames_per_segment, total_frames - start_frame)
+                output_segments.append(
+                    _OutputSegment(
+                        source_segment=source_segment,
+                        output_name=(
+                            f"segment-{source_segment.segment_index:06d}-part-{chunk_index:06d}.ts"
+                        ),
+                        sequence_number=sequence_number,
+                        start_frame=start_frame,
+                        frame_count=frame_count,
+                        duration_seconds=max(frame_count / source_segment.fps, 0.001),
+                    )
+                )
+                sequence_number += 1
+                chunk_index += 1
+        return output_segments
+
+    def _list_source_segment_rows(
         self,
         db: Session,
         *,
         camera_id: int,
         stream_session_id: int,
-    ) -> list[_SourceSegment]:
-        rows = db.scalars(
+    ) -> list[RecordingSegment]:
+        return db.scalars(
             select(RecordingSegment)
             .where(
                 RecordingSegment.camera_id == camera_id,
@@ -336,6 +438,7 @@ class RecordingSegmentHlsProvider:
             .limit(self._playlist_length)
         ).all()
 
+    def _list_source_segments(self, rows: list[RecordingSegment]) -> list[_SourceSegment]:
         segments: list[_SourceSegment] = []
         for row in reversed(rows):
             directory = Path(row.local_path)
@@ -350,6 +453,24 @@ class RecordingSegmentHlsProvider:
                 continue
             segments.append(source_segment)
         return segments
+
+    def _build_source_signature(self, rows: list[RecordingSegment]) -> tuple[object, ...]:
+        signature_items: list[object] = []
+        for row in rows:
+            signature_items.append(
+                (
+                    int(row.id),
+                    int(row.segment_index),
+                    str(row.local_path),
+                    int(row.frame_count),
+                    float(row.duration_seconds),
+                    self._normalize_utc(row.start_timestamp).isoformat(),
+                    self._normalize_utc(row.end_timestamp).isoformat(),
+                    str(row.status),
+                    str(row.integrity_flag),
+                )
+            )
+        return tuple(signature_items)
 
     def _read_metadata(self, directory: Path) -> dict[str, Any]:
         metadata_path = directory / "metadata.json"
@@ -370,6 +491,36 @@ class RecordingSegmentHlsProvider:
         for frame_path in source_segment.directory.glob("frame-*.jpg"):
             timestamps.append(frame_path.stat().st_mtime)
         return max(timestamps)
+
+    def _cache_key(
+        self,
+        *,
+        camera_id: int,
+        camera_slug: str,
+        stream_session_id: int,
+    ) -> tuple[object, ...]:
+        return (
+            str(self._hls_root),
+            camera_id,
+            camera_slug,
+            stream_session_id,
+            self._playlist_length,
+            self._segment_seconds,
+            self._profile_dimensions["tile"],
+            self._profile_dimensions["primary"],
+        )
+
+    def _cached_state_usable(self, state: RealtimeHlsSessionState) -> bool:
+        for profile_state in state.profiles.values():
+            if profile_state.status != "ready":
+                continue
+            if not profile_state.playlist_path.exists() or not profile_state.playlist_path.is_file():
+                return False
+            for asset_name in profile_state.asset_names:
+                asset_path = profile_state.playlist_path.parent / asset_name
+                if not asset_path.exists() or not asset_path.is_file():
+                    return False
+        return True
 
     def _empty_state(
         self,

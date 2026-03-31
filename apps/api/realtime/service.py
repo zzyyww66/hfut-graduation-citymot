@@ -442,9 +442,19 @@ def build_media_runtime_events(
 
 
 def merge_realtime_events(*event_groups: list[RealtimeEventRead]) -> list[RealtimeEventRead]:
-    combined = [event for group in event_groups for event in group]
-    combined.sort(key=lambda item: (item.occurred_at, item.event_id), reverse=True)
-    return combined[: get_settings().realtime_event_limit]
+    event_limit = get_settings().realtime_event_limit
+    merged: list[RealtimeEventRead] = []
+    for group in event_groups:
+        if len(merged) >= event_limit:
+            break
+        ordered_group = sorted(
+            group,
+            key=lambda item: (item.occurred_at, item.event_id),
+            reverse=True,
+        )
+        remaining = event_limit - len(merged)
+        merged.extend(ordered_group[:remaining])
+    return merged
 
 
 def _normalize_result_event_severity(event: dict[str, object]) -> str:
