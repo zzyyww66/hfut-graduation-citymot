@@ -331,9 +331,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const activeCameraIdRef = useRef<number | null>(null);
   const dashboardRef = useRef<RealtimeDashboardSnapshot | null>(null);
   const focusRef = useRef<RealtimeFocusState | null>(null);
+  const isSocketStaleRef = useRef(false);
+  const focusUpdateInFlightRef = useRef(false);
   const overlayRef = useRef<RealtimeOverlay | null>(null);
   const overlayWindowEndMsRef = useRef<number | null>(null);
-  const reconnectRefreshPendingRef = useRef(false);
+  const reconnectSnapshotEpochRef = useRef<number | null>(null);
+  const socketStaleEpochRef = useRef(0);
 
   useEffect(() => {
     activeCameraIdRef.current = activeCameraId;
@@ -396,8 +399,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         setDashboard(nextDashboard);
         setActiveCameraId(resolveFocusCameraId(nextDashboard.focus, nextDashboard.channels));
 
-        if (reconnectRefreshPendingRef.current) {
-          reconnectRefreshPendingRef.current = false;
+        if (
+          reconnectSnapshotEpochRef.current !== null &&
+          reconnectSnapshotEpochRef.current === socketStaleEpochRef.current &&
+          !isSocketStaleRef.current
+        ) {
+          reconnectSnapshotEpochRef.current = null;
           setIsStaleSurfaceVisible(false);
         }
       } catch (error) {
@@ -547,14 +554,16 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       },
       onSnapshotRefreshRequired: ({ reason }) => {
         if (reason === "reconnected") {
-          reconnectRefreshPendingRef.current = true;
+          reconnectSnapshotEpochRef.current = socketStaleEpochRef.current;
           setIsStaleSurfaceVisible(true);
         }
         setDashboardRefreshKey((currentKey) => currentKey + 1);
       },
       onStaleStateChange: (nextIsStale) => {
+        isSocketStaleRef.current = nextIsStale;
         setIsSocketStale(nextIsStale);
         if (nextIsStale) {
+          socketStaleEpochRef.current += 1;
           setIsStaleSurfaceVisible(true);
         }
       },
@@ -574,7 +583,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       }
 
       setSocketError(formatErrorMessage(error));
+      isSocketStaleRef.current = true;
       setIsSocketStale(true);
+      socketStaleEpochRef.current += 1;
       setIsStaleSurfaceVisible(true);
     });
 
@@ -588,6 +599,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     payload: RealtimeFocusUpdate,
     optimisticCameraId: number | null,
   ) {
+    if (focusUpdateInFlightRef.current) {
+      return;
+    }
+
+    focusUpdateInFlightRef.current = true;
     const previousCameraId = activeCameraIdRef.current;
 
     setIsFocusUpdating(true);
@@ -615,6 +631,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       setFocusError(formatErrorMessage(error));
       setActiveCameraId(previousCameraId);
     } finally {
+      focusUpdateInFlightRef.current = false;
       setIsFocusUpdating(false);
     }
   }
@@ -702,6 +719,10 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       return;
     }
 
+    if (focusUpdateInFlightRef.current) {
+      return;
+    }
+
     if (isManualLockActive(focusRef.current)) {
       setFocusNotice(
         "Manual lock is active. Resume auto-follow before focusing from the event stream.",
@@ -772,9 +793,14 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     !isManualLockActive(dashboard?.focus);
   const showPersistentDetailStack = !isCompactViewport;
 
-  function renderDetailStack(sectionId: string, className?: string) {
+  function renderDetailStack(
+    sectionId: string,
+    className?: string,
+    containerId?: string,
+  ) {
     return (
       <section
+        id={containerId}
         aria-labelledby={sectionId}
         className={className ?? "realtime-dashboard__detail"}
       >
@@ -819,6 +845,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     ) : (
                       <button
                         className="event-feed__button"
+                        disabled={isFocusUpdating}
                         onClick={() => {
                           handleEventFocus(event);
                         }}
@@ -919,6 +946,8 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         <div className="realtime-page__lead-actions">
           {isCompactViewport ? (
             <button
+              aria-controls="realtime-detail-drawer"
+              aria-expanded={isEventDrawerOpen}
               className="session-button session-button--secondary"
               onClick={() => {
                 setIsEventDrawerOpen((currentValue) => !currentValue);
@@ -1239,6 +1268,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         ? renderDetailStack(
             "realtime-detail-stack-heading",
             "realtime-dashboard__detail realtime-dashboard__detail--drawer",
+            "realtime-detail-drawer",
           )
         : null}
     </section>

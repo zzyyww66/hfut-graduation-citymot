@@ -214,6 +214,7 @@ function setViewportWidth(width: number) {
 function installFetchStub({
   dashboardResponder,
   events,
+  focusResponder,
   initialFocusCameraId = 101,
   initialFocusOverrides = {},
 }: {
@@ -222,6 +223,14 @@ function installFetchStub({
     requestCount: number;
   }) => Promise<Response> | Response;
   events?: ReturnType<typeof createDashboard>["events"];
+  focusResponder?: (payload: {
+    currentFocus: RealtimeFocusState;
+    payload: {
+      auto_follow_enabled: boolean;
+      camera_id?: number | null;
+      mode: string;
+    };
+  }) => Promise<Response> | Response;
   initialFocusCameraId?: number;
   initialFocusOverrides?: Partial<RealtimeFocusState>;
 } = {}) {
@@ -267,6 +276,13 @@ function installFetchStub({
         mode: string;
       };
       patchPayloads.push(payload);
+
+      if (focusResponder !== undefined) {
+        return focusResponder({
+          currentFocus,
+          payload,
+        });
+      }
 
       if (
         payload.mode === "manual_with_auto_follow" &&
@@ -656,6 +672,47 @@ test("does not override a manual lock when the operator clicks an event and surf
   ).toBeInTheDocument();
 });
 
+test("does not queue overlapping focus mutations from repeated event clicks", async () => {
+  const focusRequest = createDeferredPromise<Response>();
+  const { patchPayloads } = installFetchStub({
+    focusResponder: () => focusRequest.promise,
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  const eventButton = screen.getByRole("button", {
+    name: /recorder backlog increasing/i,
+  });
+
+  fireEvent.click(eventButton);
+  fireEvent.click(eventButton);
+
+  await waitFor(() => {
+    expect(patchPayloads).toHaveLength(1);
+  });
+
+  focusRequest.resolve(
+    jsonResponse(
+      createFocusState(108, {
+        auto_follow_enabled: true,
+        camera_id: 108,
+        last_switch_reason: "manual",
+        locked_camera_id: null,
+        mode: "manual_with_auto_follow",
+      }),
+    ),
+  );
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "108",
+    );
+  });
+});
+
 test.each(["reconnected", "server-requested"] as const)(
   "does not override an active manual lock during a %s snapshot refresh",
   async (reason) => {
@@ -796,6 +853,49 @@ test("keeps the last good snapshot visible and marked stale until the reconnect 
   });
 });
 
+test("keeps the stale banner visible if the socket drops again before a reconnect refresh finishes", async () => {
+  const deferredRefresh = createDeferredPromise<Response>();
+
+  installFetchStub({
+    dashboardResponder: ({ requestCount }) =>
+      requestCount === 1
+        ? jsonResponse(createDashboard(101))
+        : deferredRefresh.promise,
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  const onSnapshotRefreshRequired = socketMock.handlers?.onSnapshotRefreshRequired as
+    | ((payload: { reason: "reconnected" | "server-requested" }) => void)
+    | undefined;
+  const onStaleStateChange = socketMock.handlers?.onStaleStateChange as
+    | ((isStale: boolean) => void)
+    | undefined;
+
+  onStaleStateChange?.(true);
+  onStaleStateChange?.(false);
+  onSnapshotRefreshRequired?.({ reason: "reconnected" });
+  onStaleStateChange?.(true);
+
+  deferredRefresh.resolve(jsonResponse(createDashboard(106)));
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "106",
+    );
+  });
+
+  expect(
+    screen.getByText(
+      "Showing the last synchronized snapshot while the realtime feed reconnects.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Socket stale")).toBeInTheDocument();
+});
+
 test("preserves the last good snapshot when a reconnect refresh fails", async () => {
   installFetchStub({
     dashboardResponder: ({ requestCount }) => {
@@ -851,21 +951,23 @@ test("uses an explicit event drawer toggle on narrow widths and restores the per
 
   await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
 
-  expect(
-    screen.getByRole("button", { name: "Open event stream" }),
-  ).toBeInTheDocument();
+  const drawerToggle = screen.getByRole("button", { name: "Open event stream" });
+
+  expect(drawerToggle).toHaveAttribute("aria-controls", "realtime-detail-drawer");
+  expect(drawerToggle).toHaveAttribute("aria-expanded", "false");
   expect(
     screen.queryByRole("region", { name: "Realtime event and detail stack" }),
   ).not.toBeInTheDocument();
 
-  fireEvent.click(screen.getByRole("button", { name: "Open event stream" }));
+  fireEvent.click(drawerToggle);
 
   expect(
     screen.getByRole("region", { name: "Realtime event and detail stack" }),
   ).toBeInTheDocument();
-  expect(
-    screen.getByRole("button", { name: "Close event stream" }),
-  ).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Close event stream" })).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
 
   setViewportWidth(1_280);
 
