@@ -147,6 +147,33 @@ Use the inline time-range query to inspect indexed segments and explicit gaps.
 curl -H "Authorization: Bearer <access-token>" "http://localhost:8000/api/v1/results/statuses?camera_ids=1"
 ```
 
+## Phase 6 Realtime Dashboard Workflow
+
+Phase 6 turns `/realtime` into the operator control-tower surface for live focus handoffs, incident review, and ticket-scoped HLS playback.
+The API materializes ticket-scoped HLS playlists and transport stream assets under `runtime/hls`.
+
+Keep the Phase 6 runtime defaults aligned in `.env`:
+
+```bash
+CITYMOT_REALTIME_HLS_ROOT=runtime/hls
+CITYMOT_REALTIME_WS_TICKET_TTL_SECONDS=30
+CITYMOT_REALTIME_MEDIA_TICKET_TTL_SECONDS=120
+CITYMOT_REALTIME_EVENT_LIMIT=25
+CITYMOT_REALTIME_HLS_SEGMENT_SECONDS=2
+CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH=6
+CITYMOT_REALTIME_HLS_TILE_WIDTH=480
+CITYMOT_REALTIME_HLS_TILE_HEIGHT=270
+CITYMOT_REALTIME_HLS_PRIMARY_WIDTH=1280
+CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT=720
+```
+
+1. Run `./scripts/dev/start_system.sh` so the runtime roots for recordings, result replay, and HLS materialization exist before the API starts.
+2. Start the API and web shells, then sign in as an operator with `realtime:view`.
+3. Start one or more camera sessions from `/devices` so recording segments and replay updates are available to the control tower.
+4. Open `/realtime` to monitor the control-tower rail, the primary focus stream, and the unified incident stack.
+5. Use the focus controls to switch between auto-follow, manual lock, and return modes while incidents are active.
+6. Treat the snapshot-hold banner as a degraded realtime transport signal: the dashboard is showing the last synchronized state while the websocket reconnects.
+
 ## Phase 1 Frozen Defaults
 
 - Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_dual_tuned.yaml`.

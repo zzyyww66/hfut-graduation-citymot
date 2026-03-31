@@ -11,6 +11,7 @@ fi
 
 mkdir -p runtime/recordings
 mkdir -p runtime/demo/results
+mkdir -p runtime/hls
 
 echo "Starting PostgreSQL and Redis and waiting for readiness..."
 docker compose -f compose.system.yml up -d --wait postgres redis

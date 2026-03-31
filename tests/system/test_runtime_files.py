@@ -50,6 +50,16 @@ def test_env_template_declares_exact_system_defaults() -> None:
         "CITYMOT_RESULT_REPLAY_TICK_SECONDS=0.25",
         "CITYMOT_EDGE_INGEST_API_BASE_URL=http://127.0.0.1:8000/api/v1",
         "CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token",
+        "CITYMOT_REALTIME_HLS_ROOT=runtime/hls",
+        "CITYMOT_REALTIME_WS_TICKET_TTL_SECONDS=30",
+        "CITYMOT_REALTIME_MEDIA_TICKET_TTL_SECONDS=120",
+        "CITYMOT_REALTIME_EVENT_LIMIT=25",
+        "CITYMOT_REALTIME_HLS_SEGMENT_SECONDS=2",
+        "CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH=6",
+        "CITYMOT_REALTIME_HLS_TILE_WIDTH=480",
+        "CITYMOT_REALTIME_HLS_TILE_HEIGHT=270",
+        "CITYMOT_REALTIME_HLS_PRIMARY_WIDTH=1280",
+        "CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT=720",
         "CITYMOT_UI_ORIGIN=http://localhost:5173",
         "CITYMOT_TIMEZONE=UTC",
     } <= lines
@@ -62,6 +72,7 @@ def test_start_system_script_uses_preflight_wait_and_env_driven_flow() -> None:
     assert 'docker compose -f compose.system.yml up -d --wait postgres redis' in script
     assert 'mkdir -p runtime/recordings' in script
     assert 'mkdir -p runtime/demo/results' in script
+    assert 'mkdir -p runtime/hls' in script
     assert 'echo "  cp .env.system.example .env"' in script
     assert 'echo "  uv sync --all-extras --all-groups"' in script
     assert 'echo "  uv run alembic upgrade head"' in script
@@ -124,6 +135,26 @@ def test_readme_documents_phase_five_result_replay_workflow() -> None:
         'curl -H "Authorization: Bearer <access-token>" '
         '"http://localhost:8000/api/v1/results/statuses?camera_ids=1"'
     ) in readme
+
+
+def test_readme_documents_phase_six_realtime_dashboard_workflow() -> None:
+    readme = Path("README.md").read_text(encoding="utf-8")
+
+    assert "## Phase 6 Realtime Dashboard Workflow" in readme
+    assert "CITYMOT_REALTIME_HLS_ROOT=runtime/hls" in readme
+    assert "CITYMOT_REALTIME_WS_TICKET_TTL_SECONDS=30" in readme
+    assert "CITYMOT_REALTIME_MEDIA_TICKET_TTL_SECONDS=120" in readme
+    assert "CITYMOT_REALTIME_EVENT_LIMIT=25" in readme
+    assert "CITYMOT_REALTIME_HLS_SEGMENT_SECONDS=2" in readme
+    assert "CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH=6" in readme
+    assert "CITYMOT_REALTIME_HLS_TILE_WIDTH=480" in readme
+    assert "CITYMOT_REALTIME_HLS_TILE_HEIGHT=270" in readme
+    assert "CITYMOT_REALTIME_HLS_PRIMARY_WIDTH=1280" in readme
+    assert "CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT=720" in readme
+    assert "The API materializes ticket-scoped HLS playlists and transport stream assets under `runtime/hls`." in readme
+    assert "Open `/realtime` to monitor the control-tower rail, the primary focus stream, and the unified incident stack." in readme
+    assert "Use the focus controls to switch between auto-follow, manual lock, and return modes while incidents are active." in readme
+    assert "Treat the snapshot-hold banner as a degraded realtime transport signal: the dashboard is showing the last synchronized state while the websocket reconnects." in readme
 
 
 def test_spec_freezes_phase_one_tracking_baseline_to_dual_tuned() -> None:
