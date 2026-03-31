@@ -449,7 +449,7 @@ test("surfaces a controlled stale-state message when realtime socket bootstrap f
   expect(screen.getByText("Socket stale")).toBeInTheDocument();
 });
 
-test("preserves the previous primary video while a channel promotion request is pending", async () => {
+test("uses the selected camera media during optimistic promotion so the primary stage stays camera-consistent", async () => {
   const patchRequest = createDeferredPromise<Response>();
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input.toString();
@@ -496,9 +496,18 @@ test("preserves the previous primary video while a channel promotion request is 
     );
   });
 
+  expect(
+    within(screen.getByRole("region", { name: "Main analysis workspace" })).getByText(
+      "Channel 06",
+    ),
+  ).toBeInTheDocument();
   expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
     "data-camera-id",
-    "101",
+    "106",
+  );
+  expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+    "data-profile",
+    "tile",
   );
 
   patchRequest.resolve(
@@ -516,7 +525,7 @@ test("preserves the previous primary video while a channel promotion request is 
   await waitFor(() => {
     expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
       "data-camera-id",
-      "101",
+      "106",
     );
   });
 });

@@ -580,7 +580,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const activeChannel = findChannel(channels, activeCameraId);
   const primaryMedia =
     findMedia(dashboard?.media ?? [], activeCameraId, "primary") ??
-    (dashboard?.media.find((descriptor) => descriptor.profile === "primary") ?? null);
+    findMedia(dashboard?.media ?? [], activeCameraId, "tile");
   const secondaryChannels = channels.filter(
     (channel) => channel.camera_id !== activeCameraId,
   );
