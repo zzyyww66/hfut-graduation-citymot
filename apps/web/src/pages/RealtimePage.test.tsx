@@ -95,6 +95,20 @@ function createFocusState(
 function createDashboard(
   focusCameraId: number,
   focusOverrides: Partial<RealtimeFocusState> = {},
+  options: {
+    events?: Array<{
+      camera_id: number | null;
+      detail: string | null;
+      event_id: string;
+      event_type: string;
+      focus_reason: string | null;
+      focus_recommended: boolean;
+      occurred_at: string;
+      severity: "info" | "warning" | "critical";
+      source_kind: "result" | "platform";
+      title: string;
+    }>;
+  } = {},
 ) {
   const channels = Array.from({ length: 16 }, (_, index) => {
     const cameraId = 101 + index;
@@ -117,32 +131,34 @@ function createDashboard(
 
   return {
     channels,
-    events: [
-      {
-        event_id: "evt-1",
-        camera_id: focusCameraId,
-        event_type: "intrusion_detected",
-        source_kind: "result",
-        severity: "critical",
-        occurred_at: "2026-03-31T02:00:05Z",
-        title: "Fence breach detected",
-        detail: "Tracker confidence rose above 0.94 near the east loading gate.",
-        focus_recommended: true,
-        focus_reason: "result:intrusion_detected",
-      },
-      {
-        event_id: "evt-2",
-        camera_id: 108,
-        event_type: "recorder_warning",
-        source_kind: "platform",
-        severity: "warning",
-        occurred_at: "2026-03-31T01:59:58Z",
-        title: "Recorder backlog increasing",
-        detail: "Segment writer is 3 seconds behind target.",
-        focus_recommended: false,
-        focus_reason: null,
-      },
-    ],
+    events:
+      options.events ??
+      [
+        {
+          event_id: "evt-1",
+          camera_id: focusCameraId,
+          event_type: "intrusion_detected",
+          source_kind: "result",
+          severity: "critical",
+          occurred_at: "2026-03-31T02:00:05Z",
+          title: "Fence breach detected",
+          detail: "Tracker confidence rose above 0.94 near the east loading gate.",
+          focus_recommended: true,
+          focus_reason: "result:intrusion_detected",
+        },
+        {
+          event_id: "evt-2",
+          camera_id: 108,
+          event_type: "recorder_warning",
+          source_kind: "platform",
+          severity: "warning",
+          occurred_at: "2026-03-31T01:59:58Z",
+          title: "Recorder backlog increasing",
+          detail: "Segment writer is 3 seconds behind target.",
+          focus_recommended: false,
+          focus_reason: null,
+        },
+      ],
     focus: createFocusState(focusCameraId, focusOverrides),
     media: [
       ...channels.map((channel) => ({
@@ -186,8 +202,31 @@ function createOverlay(cameraId: number) {
   };
 }
 
-function installFetchStub(initialFocusCameraId = 101) {
-  let currentFocus = createFocusState(initialFocusCameraId);
+function setViewportWidth(width: number) {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    value: width,
+    writable: true,
+  });
+  window.dispatchEvent(new Event("resize"));
+}
+
+function installFetchStub({
+  dashboardResponder,
+  events,
+  initialFocusCameraId = 101,
+  initialFocusOverrides = {},
+}: {
+  dashboardResponder?: (payload: {
+    currentFocus: RealtimeFocusState;
+    requestCount: number;
+  }) => Promise<Response> | Response;
+  events?: ReturnType<typeof createDashboard>["events"];
+  initialFocusCameraId?: number;
+  initialFocusOverrides?: Partial<RealtimeFocusState>;
+} = {}) {
+  let currentFocus = createFocusState(initialFocusCameraId, initialFocusOverrides);
+  let dashboardRequestCount = 0;
   const patchPayloads: Array<{
     auto_follow_enabled: boolean;
     camera_id?: number | null;
@@ -203,8 +242,21 @@ function installFetchStub(initialFocusCameraId = 101) {
     }
 
     if (url.endsWith("/realtime/dashboard")) {
+      dashboardRequestCount += 1;
+
+      if (dashboardResponder !== undefined) {
+        return dashboardResponder({
+          currentFocus,
+          requestCount: dashboardRequestCount,
+        });
+      }
+
       return jsonResponse(
-        createDashboard(currentFocus.camera_id ?? initialFocusCameraId, currentFocus),
+        createDashboard(
+          currentFocus.camera_id ?? initialFocusCameraId,
+          currentFocus,
+          { events },
+        ),
       );
     }
 
@@ -270,6 +322,7 @@ function installFetchStub(initialFocusCameraId = 101) {
 }
 
 beforeEach(() => {
+  setViewportWidth(1_280);
   socketMock.close.mockClear();
   socketMock.connect.mockClear();
   socketMock.handlers = null;
@@ -528,4 +581,246 @@ test("uses the selected camera media during optimistic promotion so the primary 
       "106",
     );
   });
+});
+
+test("focuses an event channel when the operator clicks an event while follow behavior stays enabled", async () => {
+  const { patchPayloads } = installFetchStub();
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /recorder backlog increasing/i,
+    }),
+  );
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "108",
+    );
+  });
+
+  expect(patchPayloads).toContainEqual({
+    auto_follow_enabled: true,
+    camera_id: 108,
+    mode: "manual_with_auto_follow",
+  });
+});
+
+test("does not override a manual lock when the operator clicks an event and surfaces an explicit notice", async () => {
+  const { patchPayloads } = installFetchStub();
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Promote Channel 05 to primary analysis",
+    }),
+  );
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "105",
+    );
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Lock main channel" }));
+
+  await waitFor(() => {
+    expect(screen.getByText("Manual lock active")).toBeInTheDocument();
+  });
+
+  const patchCountBeforeEventClick = patchPayloads.length;
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /recorder backlog increasing/i,
+    }),
+  );
+
+  expect(patchPayloads).toHaveLength(patchCountBeforeEventClick);
+  expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+    "data-camera-id",
+    "105",
+  );
+  expect(
+    screen.getByText(
+      "Manual lock is active. Resume auto-follow before focusing from the event stream.",
+    ),
+  ).toBeInTheDocument();
+});
+
+test("keeps the last good snapshot visible and marked stale until the reconnect refresh completes", async () => {
+  const refreshedDashboard = createDashboard(
+    106,
+    createFocusState(106, {
+      auto_follow_enabled: true,
+      camera_id: 106,
+      last_switch_reason: "manual",
+      locked_camera_id: null,
+      mode: "manual_with_auto_follow",
+    }),
+  );
+  const deferredRefresh = createDeferredPromise<Response>();
+
+  installFetchStub({
+    dashboardResponder: ({ requestCount }) =>
+      requestCount === 1
+        ? jsonResponse(createDashboard(101))
+        : deferredRefresh.promise,
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  const onSnapshotRefreshRequired = socketMock.handlers?.onSnapshotRefreshRequired as
+    | ((payload: { reason: "reconnected" | "server-requested" }) => void)
+    | undefined;
+  const onStaleStateChange = socketMock.handlers?.onStaleStateChange as
+    | ((isStale: boolean) => void)
+    | undefined;
+
+  onStaleStateChange?.(true);
+
+  expect(
+    await screen.findByText(
+      "Showing the last synchronized snapshot while the realtime feed reconnects.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+    "data-camera-id",
+    "101",
+  );
+
+  onStaleStateChange?.(false);
+  onSnapshotRefreshRequired?.({ reason: "reconnected" });
+
+  expect(
+    screen.getByText(
+      "Showing the last synchronized snapshot while the realtime feed reconnects.",
+    ),
+  ).toBeInTheDocument();
+
+  deferredRefresh.resolve(jsonResponse(refreshedDashboard));
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "106",
+    );
+  });
+
+  await waitFor(() => {
+    expect(
+      screen.queryByText(
+        "Showing the last synchronized snapshot while the realtime feed reconnects.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+});
+
+test("uses an explicit event drawer toggle on narrow widths and restores the persistent detail stack on wider widths", async () => {
+  setViewportWidth(780);
+  installFetchStub();
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  expect(
+    screen.getByRole("button", { name: "Open event stream" }),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("region", { name: "Realtime event and detail stack" }),
+  ).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Open event stream" }));
+
+  expect(
+    screen.getByRole("region", { name: "Realtime event and detail stack" }),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Close event stream" }),
+  ).toBeInTheDocument();
+
+  setViewportWidth(1_280);
+
+  await waitFor(() => {
+    expect(
+      screen.queryByRole("button", { name: "Open event stream" }),
+    ).not.toBeInTheDocument();
+  });
+
+  expect(
+    screen.getByRole("region", { name: "Realtime event and detail stack" }),
+  ).toBeInTheDocument();
+});
+
+test("surfaces a history handoff link and a return-to-manual affordance from the active channel context", async () => {
+  const { patchPayloads } = installFetchStub({
+    initialFocusOverrides: {
+      last_switch_reason: "result:queue_build_up",
+      mode: "auto_follow",
+      return_camera_id: 104,
+    },
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  expect(screen.getByRole("link", { name: "Open history handoff" })).toHaveAttribute(
+    "href",
+    "/history?camera_id=101",
+  );
+  expect(
+    screen.getByRole("button", { name: "Return to Channel 04" }),
+  ).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Return to Channel 04" }));
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "104",
+    );
+  });
+
+  expect(patchPayloads).toContainEqual({
+    auto_follow_enabled: true,
+    camera_id: 104,
+    mode: "manual_with_auto_follow",
+  });
+});
+
+test("isolates local media degradation to the affected channel tile", async () => {
+  installFetchStub();
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  const degradedTileVideo = screen.getByLabelText("Secondary channel video Channel 06");
+
+  fireEvent.error(degradedTileVideo);
+
+  expect(
+    within(
+      screen.getByRole("button", {
+        name: "Promote Channel 06 to primary analysis",
+      }),
+    ).getByText("Playback degraded"),
+  ).toBeInTheDocument();
+  expect(
+    within(screen.getByRole("region", { name: "Main analysis workspace" })).getByText(
+      "Channel 01",
+    ),
+  ).toBeInTheDocument();
 });

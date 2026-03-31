@@ -25,6 +25,7 @@ type RealtimePageProps = {
 
 const OVERLAY_WINDOW_MS = 15_000;
 const MAX_EVENTS = 18;
+const DETAIL_DRAWER_BREAKPOINT_PX = 900;
 
 function formatErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : "Request failed.";
@@ -76,6 +77,14 @@ function buildOverlayWindow(windowEndMs: number | null): RealtimeOverlayWindow {
     start: startDate.toISOString(),
     end: endDate.toISOString(),
   };
+}
+
+function isCompactDetailViewport() {
+  if (typeof window === "undefined") {
+    return false;
+  }
+
+  return window.innerWidth <= DETAIL_DRAWER_BREAKPOINT_PX;
 }
 
 function getFreshClockMs(...candidateValues: Array<number | null | undefined>) {
@@ -158,6 +167,17 @@ function findMedia(
         descriptor.camera_id === cameraId && descriptor.profile === profile,
     ) ?? null
   );
+}
+
+function getMediaFailureKey(
+  cameraId: number | null | undefined,
+  profile: "primary" | "tile",
+) {
+  if (cameraId === null || cameraId === undefined) {
+    return null;
+  }
+
+  return `${cameraId}:${profile}`;
 }
 
 function upsertChannel(
@@ -279,10 +299,17 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const [isOverlayLoading, setIsOverlayLoading] = useState(false);
   const [isFocusUpdating, setIsFocusUpdating] = useState(false);
   const [isSocketStale, setIsSocketStale] = useState(false);
+  const [isStaleSurfaceVisible, setIsStaleSurfaceVisible] = useState(false);
+  const [isCompactViewport, setIsCompactViewport] = useState(
+    isCompactDetailViewport(),
+  );
+  const [isEventDrawerOpen, setIsEventDrawerOpen] = useState(false);
   const [dashboardError, setDashboardError] = useState<string | null>(null);
   const [overlayError, setOverlayError] = useState<string | null>(null);
   const [focusError, setFocusError] = useState<string | null>(null);
+  const [focusNotice, setFocusNotice] = useState<string | null>(null);
   const [socketError, setSocketError] = useState<string | null>(null);
+  const [mediaFailures, setMediaFailures] = useState<Record<string, true>>({});
   const [dashboardRefreshKey, setDashboardRefreshKey] = useState(0);
   const [overlayRefreshKey, setOverlayRefreshKey] = useState(0);
   const activeCameraIdRef = useRef<number | null>(null);
@@ -290,6 +317,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const focusRef = useRef<RealtimeFocusState | null>(null);
   const overlayRef = useRef<RealtimeOverlay | null>(null);
   const overlayWindowEndMsRef = useRef<number | null>(null);
+  const reconnectRefreshPendingRef = useRef(false);
 
   useEffect(() => {
     activeCameraIdRef.current = activeCameraId;
@@ -303,6 +331,25 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   useEffect(() => {
     overlayRef.current = overlay;
   }, [overlay]);
+
+  useEffect(() => {
+    const handleResize = () => {
+      setIsCompactViewport(isCompactDetailViewport());
+    };
+
+    handleResize();
+    window.addEventListener("resize", handleResize);
+
+    return () => {
+      window.removeEventListener("resize", handleResize);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isCompactViewport) {
+      setIsEventDrawerOpen(false);
+    }
+  }, [isCompactViewport]);
 
   useEffect(() => {
     let isCurrent = true;
@@ -329,6 +376,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         );
         setDashboard(nextDashboard);
         setActiveCameraId(resolveFocusCameraId(nextDashboard.focus, nextDashboard.channels));
+
+        if (reconnectRefreshPendingRef.current) {
+          reconnectRefreshPendingRef.current = false;
+          setIsStaleSurfaceVisible(false);
+        }
       } catch (error) {
         if (!isCurrent) {
           return;
@@ -440,6 +492,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
           dashboardRef.current = nextSnapshot;
           focusRef.current = nextSnapshot.focus;
+          setFocusNotice(null);
           setDashboard(nextSnapshot);
           setActiveCameraId(resolveFocusCameraId(nextSnapshot.focus, nextSnapshot.channels));
           return;
@@ -470,11 +523,18 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
           setDashboard(nextSnapshot);
         }
       },
-      onSnapshotRefreshRequired: () => {
+      onSnapshotRefreshRequired: ({ reason }) => {
+        if (reason === "reconnected") {
+          reconnectRefreshPendingRef.current = true;
+          setIsStaleSurfaceVisible(true);
+        }
         setDashboardRefreshKey((currentKey) => currentKey + 1);
       },
       onStaleStateChange: (nextIsStale) => {
         setIsSocketStale(nextIsStale);
+        if (nextIsStale) {
+          setIsStaleSurfaceVisible(true);
+        }
       },
       ticket: dashboard.ws_ticket,
     }).then((connection) => {
@@ -493,6 +553,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
       setSocketError(formatErrorMessage(error));
       setIsSocketStale(true);
+      setIsStaleSurfaceVisible(true);
     });
 
     return () => {
@@ -509,6 +570,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
     setIsFocusUpdating(true);
     setFocusError(null);
+    setFocusNotice(null);
 
     if (optimisticCameraId !== null) {
       setActiveCameraId(optimisticCameraId);
@@ -533,6 +595,43 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     } finally {
       setIsFocusUpdating(false);
     }
+  }
+
+  function markMediaFailure(cameraId: number | null, profile: "primary" | "tile") {
+    const key = getMediaFailureKey(cameraId, profile);
+
+    if (key === null) {
+      return;
+    }
+
+    setMediaFailures((currentFailures) => {
+      if (currentFailures[key] === true) {
+        return currentFailures;
+      }
+
+      return {
+        ...currentFailures,
+        [key]: true,
+      };
+    });
+  }
+
+  function clearMediaFailure(cameraId: number | null, profile: "primary" | "tile") {
+    const key = getMediaFailureKey(cameraId, profile);
+
+    if (key === null) {
+      return;
+    }
+
+    setMediaFailures((currentFailures) => {
+      if (currentFailures[key] !== true) {
+        return currentFailures;
+      }
+
+      const nextFailures = { ...currentFailures };
+      delete nextFailures[key];
+      return nextFailures;
+    });
   }
 
   function handlePromoteCamera(cameraId: number) {
@@ -576,6 +675,49 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     );
   }
 
+  function handleEventFocus(event: RealtimeEvent) {
+    if (event.camera_id === null) {
+      return;
+    }
+
+    if (isManualLockActive(focusRef.current)) {
+      setFocusNotice(
+        "Manual lock is active. Resume auto-follow before focusing from the event stream.",
+      );
+      return;
+    }
+
+    if (isCompactViewport) {
+      setIsEventDrawerOpen(false);
+    }
+
+    void submitFocusUpdate(
+      {
+        auto_follow_enabled: true,
+        camera_id: event.camera_id,
+        mode: "manual_with_auto_follow",
+      },
+      event.camera_id,
+    );
+  }
+
+  function handleReturnToManualCamera() {
+    const returnCameraId = dashboardRef.current?.focus.return_camera_id ?? null;
+
+    if (returnCameraId === null) {
+      return;
+    }
+
+    void submitFocusUpdate(
+      {
+        auto_follow_enabled: true,
+        camera_id: returnCameraId,
+        mode: "manual_with_auto_follow",
+      },
+      returnCameraId,
+    );
+  }
+
   const channels = dashboard?.channels ?? [];
   const activeChannel = findChannel(channels, activeCameraId);
   const primaryMedia =
@@ -591,6 +733,159 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const latestDetectionCount = latestOverlayFrame?.detections.length ?? 0;
   const latestEventForActiveChannel =
     dashboard?.events.find((event) => event.camera_id === activeCameraId) ?? null;
+  const returnChannel = findChannel(
+    channels,
+    dashboard?.focus.return_camera_id ?? null,
+  );
+  const activeHistoryHandoffUrl = activeChannel?.history_handoff_url ?? null;
+  const activeMediaFailureKey = getMediaFailureKey(
+    primaryMedia?.camera_id ?? activeCameraId,
+    primaryMedia?.profile ?? "tile",
+  );
+  const isActiveMediaDegraded =
+    activeMediaFailureKey !== null && mediaFailures[activeMediaFailureKey] === true;
+  const shouldShowReturnToManual =
+    returnChannel !== null &&
+    returnChannel.camera_id !== activeCameraId &&
+    !isManualLockActive(dashboard?.focus);
+  const showPersistentDetailStack = !isCompactViewport;
+
+  function renderDetailStack(sectionId: string, className?: string) {
+    return (
+      <section
+        aria-labelledby={sectionId}
+        className={className ?? "realtime-dashboard__detail"}
+      >
+        <div className="realtime-section-header">
+          <div>
+            <p className="page__eyebrow">Combined incident feed</p>
+            <h3 className="realtime-section-title" id={sectionId}>
+              Realtime event and detail stack
+            </h3>
+          </div>
+        </div>
+
+        <div className="detail-stack">
+          {focusNotice === null ? null : (
+            <p className="detail-stack__notice" role="status">
+              {focusNotice}
+            </p>
+          )}
+
+          <section className="detail-stack__panel">
+            <h4 className="detail-stack__title">Realtime event stream</h4>
+            <ol className="event-feed">
+              {(dashboard?.events ?? []).map((event) => {
+                const eventChannel = findChannel(channels, event.camera_id);
+
+                return (
+                  <li key={event.event_id}>
+                    {event.camera_id === null ? (
+                      <article className="event-feed__item">
+                        <div className="event-feed__heading">
+                          <span className="event-feed__severity">{event.severity}</span>
+                          <span className="event-feed__source">{event.source_kind}</span>
+                        </div>
+                        <p className="event-feed__title">{event.title}</p>
+                        {event.detail === null ? null : (
+                          <p className="event-feed__detail">{event.detail}</p>
+                        )}
+                        <p className="event-feed__meta">
+                          {formatTimestamp(event.occurred_at)}
+                        </p>
+                      </article>
+                    ) : (
+                      <button
+                        className="event-feed__button"
+                        onClick={() => {
+                          handleEventFocus(event);
+                        }}
+                        type="button"
+                      >
+                        <article className="event-feed__item">
+                          <div className="event-feed__heading">
+                            <span className="event-feed__severity">{event.severity}</span>
+                            <span className="event-feed__source">{event.source_kind}</span>
+                            {event.focus_recommended ? (
+                              <span className="event-feed__focus-hint">
+                                Focus recommended
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="event-feed__title">{event.title}</p>
+                          {event.detail === null ? null : (
+                            <p className="event-feed__detail">{event.detail}</p>
+                          )}
+                          <p className="event-feed__meta">
+                            {eventChannel?.display_name ?? "Channel unavailable"} ·{" "}
+                            {formatTimestamp(event.occurred_at)}
+                          </p>
+                        </article>
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ol>
+          </section>
+
+          <section className="detail-stack__panel">
+            <div className="detail-stack__panel-header">
+              <h4 className="detail-stack__title">Selected channel detail</h4>
+              {activeHistoryHandoffUrl === null ? null : (
+                <a
+                  className="session-button session-button--secondary detail-stack__history-link"
+                  href={activeHistoryHandoffUrl}
+                >
+                  Open history handoff
+                </a>
+              )}
+            </div>
+            <dl className="detail-stack__summary">
+              <div>
+                <dt>Channel</dt>
+                <dd>{activeChannel?.display_name ?? "Unavailable"}</dd>
+              </div>
+              <div>
+                <dt>Stream</dt>
+                <dd>{formatStatusValue(activeChannel?.stream_status)}</dd>
+              </div>
+              <div>
+                <dt>Recording</dt>
+                <dd>{formatStatusValue(activeChannel?.recording_health)}</dd>
+              </div>
+              <div>
+                <dt>Freshness</dt>
+                <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
+              </div>
+              <div>
+                <dt>Latest overlay frame</dt>
+                <dd>{formatTimestamp(latestOverlayFrame?.absolute_timestamp)}</dd>
+              </div>
+              <div>
+                <dt>Focus reason</dt>
+                <dd>{focusReasonText}</dd>
+              </div>
+            </dl>
+
+            {latestEventForActiveChannel === null ? null : (
+              <div className="detail-stack__incident">
+                <p className="detail-stack__incident-label">Active incident</p>
+                <p className="detail-stack__incident-title">
+                  {latestEventForActiveChannel.title}
+                </p>
+                {latestEventForActiveChannel.detail === null ? null : (
+                  <p className="detail-stack__incident-copy">
+                    {latestEventForActiveChannel.detail}
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="page page--realtime">
@@ -599,7 +894,20 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
           <p className="page__eyebrow">Phase 6 realtime dashboard</p>
           <h2 className="page__title">Control Tower Dashboard</h2>
         </div>
-        <code className="page__route">/realtime</code>
+        <div className="realtime-page__lead-actions">
+          {isCompactViewport ? (
+            <button
+              className="session-button session-button--secondary"
+              onClick={() => {
+                setIsEventDrawerOpen((currentValue) => !currentValue);
+              }}
+              type="button"
+            >
+              {isEventDrawerOpen ? "Close event stream" : "Open event stream"}
+            </button>
+          ) : null}
+          <code className="page__route">/realtime</code>
+        </div>
       </div>
 
       <p className="page__description">
@@ -713,6 +1021,16 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
               <div className="focus-controls">
                 <span className="focus-pill">{focusLabel}</span>
                 <span className="focus-reason">{focusReasonText}</span>
+                {shouldShowReturnToManual ? (
+                  <button
+                    className="session-button session-button--secondary"
+                    disabled={isFocusUpdating}
+                    onClick={handleReturnToManualCamera}
+                    type="button"
+                  >
+                    Return to {returnChannel.display_name}
+                  </button>
+                ) : null}
                 {isManualLockActive(dashboard?.focus) ? (
                   <button
                     className="session-button"
@@ -734,6 +1052,16 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 )}
               </div>
             </div>
+
+            {isStaleSurfaceVisible && dashboard !== null ? (
+              <div className="realtime-stale-banner" role="status">
+                <p className="realtime-stale-banner__eyebrow">Snapshot hold</p>
+                <p className="realtime-stale-banner__copy">
+                  Showing the last synchronized snapshot while the realtime feed
+                  reconnects.
+                </p>
+              </div>
+            ) : null}
 
             <article className="primary-stage">
               <div className="primary-stage__header">
@@ -767,6 +1095,18 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   className="primary-stage__video"
                   media={primaryMedia}
                   muted
+                  onError={() => {
+                    markMediaFailure(
+                      primaryMedia?.camera_id ?? activeCameraId,
+                      primaryMedia?.profile ?? "tile",
+                    );
+                  }}
+                  onLoadedData={() => {
+                    clearMediaFailure(
+                      primaryMedia?.camera_id ?? activeCameraId,
+                      primaryMedia?.profile ?? "tile",
+                    );
+                  }}
                   playsInline
                 />
 
@@ -802,128 +1142,83 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 </p>
               )}
 
+              {isActiveMediaDegraded ? (
+                <p className="primary-stage__status" role="status">
+                  Playback degraded for the selected channel. Other channels remain
+                  live.
+                </p>
+              ) : null}
+
               {isOverlayLoading ? (
                 <p className="primary-stage__status">Refreshing overlay summary...</p>
               ) : null}
             </article>
 
             <div className="secondary-strip">
-              {secondaryChannels.map((channel) => (
-                <button
-                  key={channel.camera_id}
-                  aria-label={`Promote ${channel.display_name} to primary analysis`}
-                  className="secondary-tile"
-                  disabled={isFocusUpdating}
-                  onClick={() => {
-                    handlePromoteCamera(channel.camera_id);
-                  }}
-                  type="button"
-                >
-                  <div className="secondary-tile__media">
-                    <HlsVideo
-                      aria-label={`Secondary channel video ${channel.display_name}`}
-                      autoPlay
-                      className="secondary-tile__video"
-                      media={findMedia(dashboard?.media ?? [], channel.camera_id, "tile")}
-                      muted
-                      playsInline
-                    />
-                  </div>
-                  <div className="secondary-tile__copy">
-                    <span className="secondary-tile__title">{channel.display_name}</span>
-                    <span className="secondary-tile__meta">
-                      {formatStatusValue(channel.result_freshness)}
-                    </span>
-                  </div>
-                </button>
-              ))}
+              {secondaryChannels.map((channel) => {
+                const tileMediaFailureKey = getMediaFailureKey(channel.camera_id, "tile");
+                const isTileMediaDegraded =
+                  tileMediaFailureKey !== null &&
+                  mediaFailures[tileMediaFailureKey] === true;
+
+                return (
+                  <button
+                    key={channel.camera_id}
+                    aria-label={`Promote ${channel.display_name} to primary analysis`}
+                    className="secondary-tile"
+                    disabled={isFocusUpdating}
+                    onClick={() => {
+                      handlePromoteCamera(channel.camera_id);
+                    }}
+                    type="button"
+                  >
+                    <div className="secondary-tile__media">
+                      <HlsVideo
+                        aria-label={`Secondary channel video ${channel.display_name}`}
+                        autoPlay
+                        className="secondary-tile__video"
+                        media={findMedia(dashboard?.media ?? [], channel.camera_id, "tile")}
+                        muted
+                        onError={() => {
+                          markMediaFailure(channel.camera_id, "tile");
+                        }}
+                        onLoadedData={() => {
+                          clearMediaFailure(channel.camera_id, "tile");
+                        }}
+                        playsInline
+                      />
+                    </div>
+                    <div className="secondary-tile__copy">
+                      <span className="secondary-tile__title">
+                        {channel.display_name}
+                      </span>
+                      <span className="secondary-tile__meta">
+                        {formatStatusValue(channel.result_freshness)}
+                      </span>
+                      {isTileMediaDegraded ? (
+                        <span className="secondary-tile__status">
+                          Playback degraded
+                        </span>
+                      ) : null}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </section>
 
-          <section
-            aria-labelledby="realtime-detail-stack-heading"
-            className="realtime-dashboard__detail"
-          >
-            <div className="realtime-section-header">
-              <div>
-                <p className="page__eyebrow">Combined incident feed</p>
-                <h3 className="realtime-section-title" id="realtime-detail-stack-heading">
-                  Realtime event and detail stack
-                </h3>
-              </div>
-            </div>
-
-            <div className="detail-stack">
-              <section className="detail-stack__panel">
-                <h4 className="detail-stack__title">Realtime event stream</h4>
-                <ol className="event-feed">
-                  {(dashboard?.events ?? []).map((event) => (
-                    <li key={event.event_id}>
-                      <article className="event-feed__item">
-                        <div className="event-feed__heading">
-                          <span className="event-feed__severity">{event.severity}</span>
-                          <span className="event-feed__source">{event.source_kind}</span>
-                        </div>
-                        <p className="event-feed__title">{event.title}</p>
-                        {event.detail === null ? null : (
-                          <p className="event-feed__detail">{event.detail}</p>
-                        )}
-                        <p className="event-feed__meta">
-                          {formatTimestamp(event.occurred_at)}
-                        </p>
-                      </article>
-                    </li>
-                  ))}
-                </ol>
-              </section>
-
-              <section className="detail-stack__panel">
-                <h4 className="detail-stack__title">Selected channel detail</h4>
-                <dl className="detail-stack__summary">
-                  <div>
-                    <dt>Channel</dt>
-                    <dd>{activeChannel?.display_name ?? "Unavailable"}</dd>
-                  </div>
-                  <div>
-                    <dt>Stream</dt>
-                    <dd>{formatStatusValue(activeChannel?.stream_status)}</dd>
-                  </div>
-                  <div>
-                    <dt>Recording</dt>
-                    <dd>{formatStatusValue(activeChannel?.recording_health)}</dd>
-                  </div>
-                  <div>
-                    <dt>Freshness</dt>
-                    <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
-                  </div>
-                  <div>
-                    <dt>Latest overlay frame</dt>
-                    <dd>{formatTimestamp(latestOverlayFrame?.absolute_timestamp)}</dd>
-                  </div>
-                  <div>
-                    <dt>Focus reason</dt>
-                    <dd>{focusReasonText}</dd>
-                  </div>
-                </dl>
-
-                {latestEventForActiveChannel === null ? null : (
-                  <div className="detail-stack__incident">
-                    <p className="detail-stack__incident-label">Active incident</p>
-                    <p className="detail-stack__incident-title">
-                      {latestEventForActiveChannel.title}
-                    </p>
-                    {latestEventForActiveChannel.detail === null ? null : (
-                      <p className="detail-stack__incident-copy">
-                        {latestEventForActiveChannel.detail}
-                      </p>
-                    )}
-                  </div>
-                )}
-              </section>
-            </div>
-          </section>
+          {showPersistentDetailStack
+            ? renderDetailStack("realtime-detail-stack-heading")
+            : null}
         </div>
       ) : null}
+
+      {channels.length > 0 && isCompactViewport && isEventDrawerOpen
+        ? renderDetailStack(
+            "realtime-detail-stack-heading",
+            "realtime-dashboard__detail realtime-dashboard__detail--drawer",
+          )
+        : null}
     </section>
   );
 }
