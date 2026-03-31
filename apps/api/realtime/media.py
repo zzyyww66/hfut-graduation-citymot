@@ -111,6 +111,8 @@ class _CachedMaterialization:
     signature: tuple[object, ...]
     cached_at: datetime
     state: RealtimeHlsSessionState
+    asset_sequences: dict[str, int]
+    next_sequence_number: int
 
 
 class RecordingSegmentHlsProvider:
@@ -162,6 +164,8 @@ class RecordingSegmentHlsProvider:
         source_signature = self._build_source_signature(source_rows)
         cached = self._state_cache.get(cache_key)
         now = datetime.now(UTC)
+        prior_asset_sequences = {} if cached is None else dict(cached.asset_sequences)
+        next_sequence_number = 0 if cached is None else cached.next_sequence_number
         if (
             cached is not None
             and cached.signature == source_signature
@@ -170,7 +174,24 @@ class RecordingSegmentHlsProvider:
         ):
             return cached.state
 
-        source_segments = self._list_source_segments(source_rows)
+        try:
+            source_segments = self._list_source_segments(source_rows)
+        except OSError as error:
+            state = self._empty_state(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                status="degraded",
+                error=str(error),
+            )
+            self._state_cache[cache_key] = _CachedMaterialization(
+                signature=source_signature,
+                cached_at=now,
+                state=state,
+                asset_sequences={},
+                next_sequence_number=next_sequence_number,
+            )
+            return state
         if not source_segments:
             state = self._empty_state(
                 camera_id=camera_id,
@@ -183,11 +204,35 @@ class RecordingSegmentHlsProvider:
                 signature=source_signature,
                 cached_at=now,
                 state=state,
+                asset_sequences={},
+                next_sequence_number=next_sequence_number,
             )
             return state
 
         stream_root = self._hls_root / camera_slug / str(stream_session_id)
-        stream_root.mkdir(parents=True, exist_ok=True)
+        output_segments, asset_sequences, next_sequence_number = self._build_output_segments(
+            source_segments,
+            existing_asset_sequences=prior_asset_sequences,
+            next_sequence_number=next_sequence_number,
+        )
+        try:
+            stream_root.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            state = self._empty_state(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                status="degraded",
+                error=str(error),
+            )
+            self._state_cache[cache_key] = _CachedMaterialization(
+                signature=source_signature,
+                cached_at=now,
+                state=state,
+                asset_sequences={},
+                next_sequence_number=next_sequence_number,
+            )
+            return state
 
         profiles: dict[str, RealtimeHlsProfileState] = {}
         errors: list[str] = []
@@ -197,9 +242,9 @@ class RecordingSegmentHlsProvider:
                 profiles[profile] = self._materialize_profile(
                     profile_root=profile_root,
                     profile=profile,
-                    source_segments=source_segments,
+                    output_segments=output_segments,
                 )
-            except RuntimeError as error:
+            except (OSError, RuntimeError) as error:
                 LOGGER.exception(
                     "Failed to materialize realtime %s HLS for camera %s stream session %s",
                     profile,
@@ -233,6 +278,8 @@ class RecordingSegmentHlsProvider:
             signature=source_signature,
             cached_at=now,
             state=state,
+            asset_sequences=asset_sequences,
+            next_sequence_number=next_sequence_number,
         )
         return state
 
@@ -256,15 +303,25 @@ class RecordingSegmentHlsProvider:
             stream_session_id=stream_session_id,
         )
         profile_state = media_state.profiles.get(profile)
-        if profile_state is None or profile_state.status != "ready":
+        if profile_state is None:
+            raise ValueError(f"Realtime media is not ready for camera {camera_id} profile {profile}")
+        if profile_state.status == "degraded":
+            raise RuntimeError(profile_state.error or f"Realtime media is degraded for camera {camera_id} profile {profile}")
+        if profile_state.status != "ready":
             raise ValueError(f"Realtime media is not ready for camera {camera_id} profile {profile}")
 
         if asset_name == "index.m3u8":
             candidate = profile_state.playlist_path
         else:
+            if asset_name not in profile_state.asset_names:
+                raise ValueError(f"Realtime media asset {asset_name} does not exist")
             candidate = profile_state.playlist_path.parent / asset_name
 
-        if not candidate.exists() or not candidate.is_file():
+        try:
+            exists = candidate.exists() and candidate.is_file()
+        except OSError as error:
+            raise RuntimeError(str(error)) from error
+        if not exists:
             raise ValueError(f"Realtime media asset {asset_name} does not exist")
         return candidate
 
@@ -273,11 +330,10 @@ class RecordingSegmentHlsProvider:
         *,
         profile_root: Path,
         profile: str,
-        source_segments: list[_SourceSegment],
+        output_segments: list[_OutputSegment],
     ) -> RealtimeHlsProfileState:
         profile_root.mkdir(parents=True, exist_ok=True)
         width, height = self._profile_dimensions[profile]
-        output_segments = self._build_output_segments(source_segments)
         if not output_segments:
             return RealtimeHlsProfileState(
                 profile=profile,
@@ -287,7 +343,12 @@ class RecordingSegmentHlsProvider:
                 error="No finalized recording segments were usable for realtime media",
             )
 
-        for output_segment in output_segments:
+        live_window_segments = output_segments[-self._playlist_length :]
+        self._cleanup_profile_assets(
+            profile_root,
+            active_asset_names={output_segment.output_name for output_segment in live_window_segments},
+        )
+        for output_segment in live_window_segments:
             output_path = profile_root / output_segment.output_name
             self._ensure_transport_segment(
                 output_segment=output_segment,
@@ -296,7 +357,6 @@ class RecordingSegmentHlsProvider:
                 height=height,
             )
 
-        live_window_segments = output_segments[-self._playlist_length :]
         playlist_entries = [
             (output_segment.output_name, output_segment.duration_seconds)
             for output_segment in live_window_segments
@@ -393,30 +453,50 @@ class RecordingSegmentHlsProvider:
             lines.append(asset_name)
         playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def _build_output_segments(self, source_segments: list[_SourceSegment]) -> list[_OutputSegment]:
+    def _build_output_segments(
+        self,
+        source_segments: list[_SourceSegment],
+        *,
+        existing_asset_sequences: dict[str, int],
+        next_sequence_number: int,
+    ) -> tuple[list[_OutputSegment], dict[str, int], int]:
         output_segments: list[_OutputSegment] = []
-        sequence_number = 0
+        active_asset_sequences = dict(existing_asset_sequences)
         for source_segment in source_segments:
             frames_per_segment = max(int(round(source_segment.fps * self._segment_seconds)), 1)
             total_frames = max(source_segment.frame_count, 1)
             chunk_index = 0
             for start_frame in range(0, total_frames, frames_per_segment):
                 frame_count = min(frames_per_segment, total_frames - start_frame)
+                output_name = f"segment-{source_segment.segment_index:06d}-part-{chunk_index:06d}.ts"
+                sequence_number = active_asset_sequences.get(output_name)
+                if sequence_number is None:
+                    sequence_number = next_sequence_number
+                    next_sequence_number += 1
+                    active_asset_sequences[output_name] = sequence_number
                 output_segments.append(
                     _OutputSegment(
                         source_segment=source_segment,
-                        output_name=(
-                            f"segment-{source_segment.segment_index:06d}-part-{chunk_index:06d}.ts"
-                        ),
+                        output_name=output_name,
                         sequence_number=sequence_number,
                         start_frame=start_frame,
                         frame_count=frame_count,
                         duration_seconds=max(frame_count / source_segment.fps, 0.001),
                     )
                 )
-                sequence_number += 1
                 chunk_index += 1
-        return output_segments
+        live_window_asset_names = {
+            output_segment.output_name
+            for output_segment in output_segments[-self._playlist_length :]
+        }
+        return (
+            output_segments,
+            {
+                asset_name: active_asset_sequences[asset_name]
+                for asset_name in live_window_asset_names
+            },
+            next_sequence_number,
+        )
 
     def _list_source_segment_rows(
         self,
@@ -514,13 +594,27 @@ class RecordingSegmentHlsProvider:
         for profile_state in state.profiles.values():
             if profile_state.status != "ready":
                 continue
-            if not profile_state.playlist_path.exists() or not profile_state.playlist_path.is_file():
+            try:
+                playlist_exists = profile_state.playlist_path.exists() and profile_state.playlist_path.is_file()
+            except OSError:
+                return False
+            if not playlist_exists:
                 return False
             for asset_name in profile_state.asset_names:
                 asset_path = profile_state.playlist_path.parent / asset_name
-                if not asset_path.exists() or not asset_path.is_file():
+                try:
+                    asset_exists = asset_path.exists() and asset_path.is_file()
+                except OSError:
+                    return False
+                if not asset_exists:
                     return False
         return True
+
+    def _cleanup_profile_assets(self, profile_root: Path, *, active_asset_names: set[str]) -> None:
+        for asset_path in profile_root.glob("segment-*.ts"):
+            if asset_path.name in active_asset_names:
+                continue
+            asset_path.unlink(missing_ok=True)
 
     def _empty_state(
         self,

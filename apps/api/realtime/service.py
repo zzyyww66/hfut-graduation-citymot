@@ -646,11 +646,14 @@ def resolve_realtime_media_asset(
     camera = db.get(Camera, camera_id)
     if camera is None:
         raise ValueError(f"Camera {camera_id} does not exist")
-    return RecordingSegmentHlsProvider().resolve_asset_path(
-        db,
-        camera_id=camera.id,
-        camera_slug=camera.slug,
-        stream_session_id=stream_session_id,
-        profile=profile,
-        asset_name=asset_name,
-    )
+    try:
+        return RecordingSegmentHlsProvider().resolve_asset_path(
+            db,
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session_id,
+            profile=profile,
+            asset_name=asset_name,
+        )
+    except OSError as error:
+        raise RuntimeError(str(error)) from error

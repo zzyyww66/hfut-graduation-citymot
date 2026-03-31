@@ -8,6 +8,7 @@ from urllib.parse import urljoin
 import cv2
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from apps.api.db.models import Camera, RecordingSegment, StreamSession
@@ -146,6 +147,73 @@ def _seed_realtime_media_camera(
         return camera.id, stream_session.id, camera.slug
 
 
+def _add_realtime_media_segment(
+    tmp_path: Path,
+    *,
+    camera_id: int,
+    stream_session_id: int,
+    camera_slug: str,
+    segment_index: int,
+    start_timestamp: datetime,
+    duration_seconds: float = 1.0,
+    frame_count: int = 2,
+    fps: float = 2.0,
+    status: str = "finalized",
+    integrity_flag: str = "ok",
+) -> None:
+    end_timestamp = start_timestamp + timedelta(seconds=duration_seconds)
+    segment_dir = (
+        tmp_path
+        / "recordings"
+        / camera_slug
+        / start_timestamp.strftime("%Y/%m/%d/%H")
+        / str(stream_session_id)
+        / f"segment-{segment_index:06d}"
+    )
+    _write_segment_frames(
+        segment_dir,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        segment_index=segment_index,
+        start_timestamp=start_timestamp,
+        end_timestamp=end_timestamp,
+        status=status,
+        integrity_flag=integrity_flag,
+        frame_count=frame_count,
+        fps=fps,
+    )
+    with SessionLocal() as session:
+        session.add(
+            RecordingSegment(
+                camera_id=camera_id,
+                stream_session_id=stream_session_id,
+                segment_index=segment_index,
+                start_timestamp=start_timestamp,
+                end_timestamp=end_timestamp,
+                local_path=str(segment_dir),
+                container="jpeg_sequence",
+                codec="jpeg",
+                fps=fps,
+                frame_count=frame_count,
+                duration_seconds=duration_seconds,
+                status=status,
+                integrity_flag=integrity_flag,
+            )
+        )
+        session.commit()
+
+
+def _playlist_media_sequence(playlist_path: Path) -> int:
+    for line in playlist_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            return int(line.split(":", 1)[1])
+    raise AssertionError("playlist missing #EXT-X-MEDIA-SEQUENCE")
+
+
+def _playlist_assets_from_response(response_text: str) -> list[str]:
+    return [line for line in response_text.splitlines() if line and not line.startswith("#")]
+
+
 def test_recording_segment_hls_provider_materializes_tile_and_primary_playlists(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -217,6 +285,68 @@ def test_recording_segment_hls_provider_writes_live_refreshable_window(
     assert "#EXT-X-MEDIA-SEQUENCE:1" in playlist_lines
     assert "#EXT-X-ENDLIST" not in playlist_lines
     assert len(asset_lines) == 3
+
+
+def test_recording_segment_hls_provider_advances_media_sequence_when_source_window_slides(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_SEGMENT_SECONDS", "1")
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH", "2")
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(
+        tmp_path,
+        frame_count=2,
+        fps=2.0,
+        duration_seconds=1.0,
+    )
+    _add_realtime_media_segment(
+        tmp_path,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        camera_slug=camera_slug,
+        segment_index=1,
+        start_timestamp=datetime(2026, 3, 30, 8, 30, 1, tzinfo=UTC),
+    )
+
+    from apps.api.realtime.media import RecordingSegmentHlsProvider
+
+    provider = RecordingSegmentHlsProvider()
+    playlist_path = tmp_path / "hls" / camera_slug / str(stream_session_id) / "primary" / "index.m3u8"
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        provider.materialize(
+            session,
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session_id,
+        )
+
+    first_sequence = _playlist_media_sequence(playlist_path)
+
+    _add_realtime_media_segment(
+        tmp_path,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        camera_slug=camera_slug,
+        segment_index=2,
+        start_timestamp=datetime(2026, 3, 30, 8, 30, 2, tzinfo=UTC),
+    )
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        provider.materialize(
+            session,
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session_id,
+        )
+
+    second_sequence = _playlist_media_sequence(playlist_path)
+
+    assert second_sequence > first_sequence
 
 
 def test_recording_segment_hls_provider_rejects_failed_or_corrupt_segments(
@@ -333,6 +463,96 @@ def test_realtime_media_routes_reuse_materialized_state_for_unchanged_source_win
 
     assert second_playlist_response.status_code == 200
     assert materialize_source_calls == 1
+
+
+def test_realtime_media_routes_reject_rolled_off_transport_segments(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_SEGMENT_SECONDS", "1")
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH", "2")
+    client, _headers = build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(
+        tmp_path,
+        frame_count=2,
+        fps=2.0,
+        duration_seconds=1.0,
+    )
+    _add_realtime_media_segment(
+        tmp_path,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        camera_slug=camera_slug,
+        segment_index=1,
+        start_timestamp=datetime(2026, 3, 30, 8, 30, 1, tzinfo=UTC),
+    )
+
+    ticket = issue_media_ticket(
+        user_id=1,
+        camera_id=camera_id,
+        profile="primary",
+        stream_session_id=stream_session_id,
+    )
+    first_playlist_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": ticket},
+    )
+    assert first_playlist_response.status_code == 200
+    first_assets = _playlist_assets_from_response(first_playlist_response.text)
+    rolled_off_asset = first_assets[0]
+
+    _add_realtime_media_segment(
+        tmp_path,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        camera_slug=camera_slug,
+        segment_index=2,
+        start_timestamp=datetime(2026, 3, 30, 8, 30, 2, tzinfo=UTC),
+    )
+    second_playlist_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": ticket},
+    )
+    assert second_playlist_response.status_code == 200
+    second_assets = _playlist_assets_from_response(second_playlist_response.text)
+    assert rolled_off_asset not in second_assets
+
+    stale_asset_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/{rolled_off_asset}",
+        params={"ticket": ticket},
+    )
+
+    assert stale_asset_response.status_code == 404
+
+
+def test_realtime_media_routes_map_storage_resolution_failures_to_service_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers = build_admin_client(monkeypatch, tmp_path)
+    safe_client = TestClient(client.app, raise_server_exceptions=False)
+    camera_id, stream_session_id, _camera_slug = _seed_realtime_media_camera(tmp_path)
+    ticket = issue_media_ticket(
+        user_id=1,
+        camera_id=camera_id,
+        profile="primary",
+        stream_session_id=stream_session_id,
+    )
+
+    def fail_resolve(*args: object, **kwargs: object) -> Path:
+        raise OSError("simulated storage failure")
+
+    monkeypatch.setattr("apps.api.routes.realtime.resolve_realtime_media_asset", fail_resolve)
+
+    response = safe_client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": ticket},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "simulated storage failure"
 
 
 def test_realtime_media_routes_reject_ticket_scope_mismatches(

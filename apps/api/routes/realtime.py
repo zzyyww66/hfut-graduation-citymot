@@ -199,7 +199,7 @@ def get_realtime_media_playlist(
         )
     except ValueError as error:
         raise _not_found(error) from error
-    except RuntimeError as error:
+    except (OSError, RuntimeError) as error:
         raise _media_service_unavailable(str(error)) from error
     try:
         playlist_body = asset_path.read_text(encoding="utf-8")
@@ -230,6 +230,6 @@ def get_realtime_media_asset(
         )
     except ValueError as error:
         raise _not_found(error) from error
-    except RuntimeError as error:
+    except (OSError, RuntimeError) as error:
         raise _media_service_unavailable(str(error)) from error
     return FileResponse(asset_path, media_type=_media_type_for_asset(asset_path.name))
