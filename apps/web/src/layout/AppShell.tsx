@@ -31,15 +31,15 @@ export const SHELL_SECTIONS: ShellSection[] = [
   {
     key: "realtime",
     path: "/realtime",
-    label: "Realtime Monitoring",
-    navPhase: "Phase 5",
+    label: "Realtime Control Tower",
+    navPhase: "Phase 6",
     description:
-      "Phase 5 verification surface for structured result ingest, duplicate delivery checks, and alignment warning review.",
-    phaseTag: "Phase 5 verification",
+      "Phase 6 control tower with one dominant analysis channel, live secondaries, and operator-led focus controls.",
+    phaseTag: "Phase 6 dashboard",
     futurePhases: [
-      "Phase 6 multi-camera live monitoring dashboard",
-      "Main analysis channel selection",
-      "Realtime device health and drill-down workflows",
+      "Reconnect and stale-state operator UX",
+      "Event-to-focus handoff and history transfer workflows",
+      "Responsive drawer treatment for dense incident review",
     ],
   },
   {

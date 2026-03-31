@@ -1,197 +1,343 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { listCameras } from "../devices/deviceApi";
-import type { Camera } from "../devices/types";
+import { HlsVideo } from "../realtime/HlsVideo";
 import {
-  getCameraCoverage,
-  getCameraOverlay,
-  listResultStatuses,
+  getRealtimeDashboard,
+  patchRealtimeFocus,
+  refreshRealtimeOverlay,
 } from "../realtime/realtimeApi";
+import { connectRealtimeSocket } from "../realtime/realtimeSocket";
 import type {
-  CameraResultCoverage,
-  CameraResultOverlay,
-  ResultIngestStatus,
+  RealtimeChannelSummary,
+  RealtimeDashboardSnapshot,
+  RealtimeEvent,
+  RealtimeFocusState,
+  RealtimeFocusUpdate,
+  RealtimeMediaDescriptor,
+  RealtimeOverlay,
+  RealtimeOverlayWindow,
+  RealtimeSocketMessage,
 } from "../realtime/types";
 
 type RealtimePageProps = {
   accessToken: string;
 };
 
-function compareByName<T extends { name: string; id: number }>(left: T, right: T) {
-  return left.name.localeCompare(right.name) || left.id - right.id;
-}
+const OVERLAY_WINDOW_MS = 15_000;
+const MAX_EVENTS = 18;
 
 function formatErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : "Request failed.";
 }
 
-function resolveSelectedCameraId(
-  currentCameraId: number | null,
-  nextCameras: Camera[],
-) {
-  if (
-    currentCameraId !== null &&
-    nextCameras.some((camera) => camera.id === currentCameraId)
-  ) {
-    return currentCameraId;
+function formatStatusValue(value: string | null | undefined) {
+  if (value === null || value === undefined || value === "") {
+    return "Unavailable";
   }
 
-  return nextCameras[0]?.id ?? null;
+  return value.replace(/[_-]+/g, " ");
 }
 
-function buildRecentWindow(status: ResultIngestStatus | null | undefined) {
-  const latestFrameTimestamp = status?.latest_frame_timestamp;
-  const parsedLatestFrame =
-    latestFrameTimestamp === null || latestFrameTimestamp === undefined
-      ? Number.NaN
-      : Date.parse(latestFrameTimestamp);
-  const end = Number.isNaN(parsedLatestFrame)
-    ? new Date()
-    : new Date(parsedLatestFrame);
-  const start = new Date(end.getTime() - 5 * 60 * 1000);
+function formatTimestamp(timestamp: string | null | undefined) {
+  if (timestamp === null || timestamp === undefined) {
+    return "Unavailable";
+  }
+
+  const parsed = Date.parse(timestamp);
+
+  if (Number.isNaN(parsed)) {
+    return timestamp;
+  }
+
+  return new Intl.DateTimeFormat(undefined, {
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    month: "short",
+    second: "2-digit",
+  }).format(parsed);
+}
+
+function buildOverlayWindow(serverTime: string): RealtimeOverlayWindow {
+  const end = Date.parse(serverTime);
+  const endDate = Number.isNaN(end) ? new Date() : new Date(end);
+  const startDate = new Date(endDate.getTime() - OVERLAY_WINDOW_MS);
 
   return {
-    start: start.toISOString(),
-    end: end.toISOString(),
+    start: startDate.toISOString(),
+    end: endDate.toISOString(),
   };
 }
 
-function getStatusForCamera(
-  cameraId: number,
-  statuses: ResultIngestStatus[],
+function isManualLockActive(focus: RealtimeFocusState | null | undefined) {
+  return focus?.mode === "manual_locked" && focus.locked_camera_id !== null;
+}
+
+function getFocusModeLabel(focus: RealtimeFocusState | null | undefined) {
+  switch (focus?.mode) {
+    case "manual_locked":
+      return "Manual lock active";
+    case "manual_with_auto_follow":
+      return "Manual focus with auto-follow";
+    case "auto_follow":
+      return "Auto-follow active";
+    default:
+      return "Focus synchronizing";
+  }
+}
+
+function resolveFocusCameraId(
+  focus: RealtimeFocusState,
+  channels: RealtimeChannelSummary[],
 ) {
-  return statuses.find((status) => status.camera_id === cameraId);
+  const explicitCameraId = focus.locked_camera_id ?? focus.camera_id;
+
+  if (
+    explicitCameraId !== null &&
+    channels.some((channel) => channel.camera_id === explicitCameraId)
+  ) {
+    return explicitCameraId;
+  }
+
+  return channels.find((channel) => channel.focused)?.camera_id ?? channels[0]?.camera_id ?? null;
+}
+
+function findChannel(
+  channels: RealtimeChannelSummary[],
+  cameraId: number | null,
+) {
+  if (cameraId === null) {
+    return null;
+  }
+
+  return channels.find((channel) => channel.camera_id === cameraId) ?? null;
+}
+
+function findMedia(
+  media: RealtimeMediaDescriptor[],
+  cameraId: number | null,
+  profile: "primary" | "tile",
+) {
+  if (cameraId === null) {
+    return null;
+  }
+
+  return (
+    media.find(
+      (descriptor) =>
+        descriptor.camera_id === cameraId && descriptor.profile === profile,
+    ) ?? null
+  );
+}
+
+function upsertChannel(
+  channels: RealtimeChannelSummary[],
+  nextChannel: RealtimeChannelSummary,
+) {
+  const nextChannels = [...channels];
+  const index = nextChannels.findIndex(
+    (channel) => channel.camera_id === nextChannel.camera_id,
+  );
+
+  if (index === -1) {
+    nextChannels.push(nextChannel);
+    return nextChannels;
+  }
+
+  nextChannels[index] = nextChannel;
+  return nextChannels;
+}
+
+function upsertMedia(
+  media: RealtimeMediaDescriptor[],
+  nextMedia: RealtimeMediaDescriptor,
+) {
+  const nextDescriptors = [...media];
+  const index = nextDescriptors.findIndex(
+    (descriptor) =>
+      descriptor.camera_id === nextMedia.camera_id &&
+      descriptor.profile === nextMedia.profile,
+  );
+
+  if (index === -1) {
+    nextDescriptors.push(nextMedia);
+    return nextDescriptors;
+  }
+
+  nextDescriptors[index] = nextMedia;
+  return nextDescriptors;
+}
+
+function applyFocusState(
+  snapshot: RealtimeDashboardSnapshot,
+  focus: RealtimeFocusState,
+) {
+  const focusedCameraId = resolveFocusCameraId(focus, snapshot.channels);
+
+  return {
+    ...snapshot,
+    channels: snapshot.channels.map((channel) => ({
+      ...channel,
+      focused: channel.camera_id === focusedCameraId,
+    })),
+    focus,
+  };
+}
+
+function shouldIgnoreIncomingFocus(
+  currentFocus: RealtimeFocusState | null,
+  incomingFocus: RealtimeFocusState,
+) {
+  if (!isManualLockActive(currentFocus)) {
+    return false;
+  }
+
+  const currentLockedCameraId = currentFocus?.locked_camera_id ?? null;
+  if (incomingFocus.mode === "manual_locked") {
+    return incomingFocus.locked_camera_id !== currentLockedCameraId;
+  }
+
+  return true;
+}
+
+function getLatestOverlayFrame(overlay: RealtimeOverlay | null) {
+  return overlay?.frames[0] ?? null;
+}
+
+function getFocusReasonText(focus: RealtimeFocusState | null | undefined) {
+  if (focus?.last_switch_reason === null || focus?.last_switch_reason === undefined) {
+    return "Operator focus stable";
+  }
+
+  return focus.last_switch_reason.replace(":", " / ");
+}
+
+function applySocketMessage(
+  snapshot: RealtimeDashboardSnapshot,
+  message: RealtimeSocketMessage,
+) {
+  switch (message.type) {
+    case "channel.updated":
+      return {
+        ...snapshot,
+        channels: upsertChannel(snapshot.channels, message.channel),
+      };
+    case "event.created":
+      return {
+        ...snapshot,
+        events: [message.event, ...snapshot.events].slice(0, MAX_EVENTS),
+      };
+    case "media.status.changed":
+      return {
+        ...snapshot,
+        media: upsertMedia(snapshot.media, message.media),
+      };
+    default:
+      return snapshot;
+  }
 }
 
 export function RealtimePage({ accessToken }: RealtimePageProps) {
-  const [cameras, setCameras] = useState<Camera[]>([]);
-  const [statuses, setStatuses] = useState<ResultIngestStatus[]>([]);
-  const [selectedCameraId, setSelectedCameraId] = useState<number | null>(null);
-  const [selectedCoverage, setSelectedCoverage] =
-    useState<CameraResultCoverage | null>(null);
-  const [selectedOverlay, setSelectedOverlay] = useState<CameraResultOverlay | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isCoverageLoading, setIsCoverageLoading] = useState(false);
+  const [dashboard, setDashboard] = useState<RealtimeDashboardSnapshot | null>(null);
+  const [activeCameraId, setActiveCameraId] = useState<number | null>(null);
+  const [overlay, setOverlay] = useState<RealtimeOverlay | null>(null);
+  const [isDashboardLoading, setIsDashboardLoading] = useState(true);
   const [isOverlayLoading, setIsOverlayLoading] = useState(false);
-  const [pageError, setPageError] = useState<string | null>(null);
-  const [coverageError, setCoverageError] = useState<string | null>(null);
+  const [isFocusUpdating, setIsFocusUpdating] = useState(false);
+  const [isSocketStale, setIsSocketStale] = useState(false);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
   const [overlayError, setOverlayError] = useState<string | null>(null);
+  const [focusError, setFocusError] = useState<string | null>(null);
+  const [dashboardRefreshKey, setDashboardRefreshKey] = useState(0);
+  const [overlayRefreshKey, setOverlayRefreshKey] = useState(0);
+  const activeCameraIdRef = useRef<number | null>(null);
+  const dashboardRef = useRef<RealtimeDashboardSnapshot | null>(null);
+  const focusRef = useRef<RealtimeFocusState | null>(null);
+
+  useEffect(() => {
+    activeCameraIdRef.current = activeCameraId;
+  }, [activeCameraId]);
+
+  useEffect(() => {
+    dashboardRef.current = dashboard;
+    focusRef.current = dashboard?.focus ?? null;
+  }, [dashboard]);
 
   useEffect(() => {
     let isCurrent = true;
+    const abortController = new AbortController();
 
-    async function loadVerificationSnapshot() {
-      setIsLoading(true);
-      setPageError(null);
+    async function loadDashboard() {
+      setIsDashboardLoading(true);
+      setDashboardError(null);
 
       try {
-        const nextCameras = (await listCameras({ accessToken })).sort(compareByName);
+        const nextDashboard = await getRealtimeDashboard(accessToken, {
+          signal: abortController.signal,
+        });
 
         if (!isCurrent) {
           return;
         }
 
-        setCameras(nextCameras);
-        setSelectedCameraId((currentCameraId) =>
-          resolveSelectedCameraId(currentCameraId, nextCameras),
-        );
-
-        if (nextCameras.length === 0) {
-          setStatuses([]);
-          return;
-        }
-
-        const nextStatuses = await listResultStatuses(
-          nextCameras.map((camera) => camera.id),
-          accessToken,
-        );
-
-        if (!isCurrent) {
-          return;
-        }
-
-        setStatuses(nextStatuses);
+        dashboardRef.current = nextDashboard;
+        focusRef.current = nextDashboard.focus;
+        setDashboard(nextDashboard);
+        setActiveCameraId(resolveFocusCameraId(nextDashboard.focus, nextDashboard.channels));
       } catch (error) {
         if (!isCurrent) {
           return;
         }
 
-        setPageError(formatErrorMessage(error));
+        setDashboardError(formatErrorMessage(error));
+        setDashboard(null);
+        setActiveCameraId(null);
       } finally {
         if (isCurrent) {
-          setIsLoading(false);
+          setIsDashboardLoading(false);
         }
       }
     }
 
-    void loadVerificationSnapshot();
+    void loadDashboard();
 
     return () => {
       isCurrent = false;
+      abortController.abort();
     };
-  }, [accessToken]);
+  }, [accessToken, dashboardRefreshKey]);
 
   useEffect(() => {
-    if (selectedCameraId === null) {
-      setSelectedCoverage(null);
-      setCoverageError(null);
-      setIsCoverageLoading(false);
-      setSelectedOverlay(null);
+    if (dashboard === null || activeCameraId === null) {
+      setOverlay(null);
       setOverlayError(null);
       setIsOverlayLoading(false);
       return;
     }
 
+    const overlayWindow = buildOverlayWindow(dashboard.server_time);
     let isCurrent = true;
-    setIsCoverageLoading(true);
+    const abortController = new AbortController();
+
     setIsOverlayLoading(true);
-    setCoverageError(null);
     setOverlayError(null);
-    setSelectedCoverage(null);
-    setSelectedOverlay(null);
-    const selectedStatus = getStatusForCamera(selectedCameraId, statuses);
-    const recentWindow = buildRecentWindow(selectedStatus);
 
-    getCameraCoverage(selectedCameraId, accessToken, {
-      start: recentWindow.start,
-      end: recentWindow.end,
-      resultVersionId: selectedStatus?.result_version_id,
+    refreshRealtimeOverlay(activeCameraId, accessToken, overlayWindow, {
+      signal: abortController.signal,
     })
-      .then((coverage) => {
+      .then((nextOverlay) => {
         if (!isCurrent) {
           return;
         }
-        setSelectedCoverage(coverage);
+
+        setOverlay(nextOverlay);
       })
       .catch((error: unknown) => {
         if (!isCurrent) {
           return;
         }
-        setSelectedCoverage(null);
-        setCoverageError(formatErrorMessage(error));
-      })
-      .finally(() => {
-        if (isCurrent) {
-          setIsCoverageLoading(false);
-        }
-      });
 
-    getCameraOverlay(selectedCameraId, accessToken, {
-      start: recentWindow.start,
-      end: recentWindow.end,
-      resultVersionId: selectedStatus?.result_version_id,
-    })
-      .then((overlay) => {
-        if (!isCurrent) {
-          return;
-        }
-        setSelectedOverlay(overlay);
-      })
-      .catch((error: unknown) => {
-        if (!isCurrent) {
-          return;
-        }
-        setSelectedOverlay(null);
+        setOverlay(null);
         setOverlayError(formatErrorMessage(error));
       })
       .finally(() => {
@@ -202,221 +348,509 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
     return () => {
       isCurrent = false;
+      abortController.abort();
     };
-  }, [accessToken, selectedCameraId, statuses]);
+  }, [accessToken, activeCameraId, dashboard?.server_time, overlayRefreshKey]);
 
-  const selectedCamera =
-    selectedCameraId === null
-      ? null
-      : cameras.find((camera) => camera.id === selectedCameraId) ?? null;
-  const selectedStatus =
-    selectedCameraId === null ? null : getStatusForCamera(selectedCameraId, statuses);
+  useEffect(() => {
+    if (dashboard?.ws_ticket === undefined) {
+      return;
+    }
+
+    let isCurrent = true;
+    let closeConnection = () => {};
+
+    void connectRealtimeSocket({
+      onMalformedMessage: () => {
+        // Task 7 owns malformed-frame UX. Keep the stream resilient here.
+      },
+      onMessage: (message) => {
+        if (!isCurrent) {
+          return;
+        }
+
+        if (message.type === "focus.updated") {
+          const currentFocus = focusRef.current;
+
+          if (shouldIgnoreIncomingFocus(currentFocus, message.focus)) {
+            return;
+          }
+
+          const currentSnapshot = dashboardRef.current;
+
+          if (currentSnapshot === null) {
+            return;
+          }
+
+          const nextSnapshot = applyFocusState(currentSnapshot, message.focus);
+
+          dashboardRef.current = nextSnapshot;
+          focusRef.current = nextSnapshot.focus;
+          setDashboard(nextSnapshot);
+          setActiveCameraId(resolveFocusCameraId(nextSnapshot.focus, nextSnapshot.channels));
+          return;
+        }
+
+        if (message.type === "overlay.updated") {
+          if (message.camera_id === activeCameraIdRef.current) {
+            setOverlayRefreshKey((currentKey) => currentKey + 1);
+          }
+          return;
+        }
+
+        const currentSnapshot = dashboardRef.current;
+
+        if (currentSnapshot === null) {
+          return;
+        }
+
+        const nextSnapshot = applySocketMessage(currentSnapshot, message);
+
+        if (nextSnapshot !== currentSnapshot) {
+          dashboardRef.current = nextSnapshot;
+          setDashboard(nextSnapshot);
+        }
+      },
+      onSnapshotRefreshRequired: () => {
+        setDashboardRefreshKey((currentKey) => currentKey + 1);
+      },
+      onStaleStateChange: (nextIsStale) => {
+        setIsSocketStale(nextIsStale);
+      },
+      ticket: dashboard.ws_ticket,
+    }).then((connection) => {
+      if (!isCurrent) {
+        connection.close(1000, "page unmounted");
+        return;
+      }
+
+      closeConnection = () => {
+        connection.close(1000, "page unmounted");
+      };
+    });
+
+    return () => {
+      isCurrent = false;
+      closeConnection();
+    };
+  }, [dashboard?.ws_ticket]);
+
+  async function submitFocusUpdate(
+    payload: RealtimeFocusUpdate,
+    optimisticCameraId: number | null,
+  ) {
+    const previousCameraId = activeCameraIdRef.current;
+
+    setIsFocusUpdating(true);
+    setFocusError(null);
+
+    if (optimisticCameraId !== null) {
+      setActiveCameraId(optimisticCameraId);
+    }
+
+    try {
+      const nextFocus = await patchRealtimeFocus(accessToken, payload);
+      const currentSnapshot = dashboardRef.current;
+
+      if (currentSnapshot !== null) {
+        const nextSnapshot = applyFocusState(currentSnapshot, nextFocus);
+
+        dashboardRef.current = nextSnapshot;
+        focusRef.current = nextSnapshot.focus;
+        setDashboard(nextSnapshot);
+      }
+
+      setDashboardRefreshKey((currentKey) => currentKey + 1);
+    } catch (error) {
+      setFocusError(formatErrorMessage(error));
+      setActiveCameraId(previousCameraId);
+    } finally {
+      setIsFocusUpdating(false);
+    }
+  }
+
+  function handlePromoteCamera(cameraId: number) {
+    void submitFocusUpdate(
+      {
+        auto_follow_enabled: true,
+        camera_id: cameraId,
+        mode: "manual_with_auto_follow",
+      },
+      cameraId,
+    );
+  }
+
+  function handleLockMainChannel() {
+    if (activeCameraIdRef.current === null) {
+      return;
+    }
+
+    void submitFocusUpdate(
+      {
+        auto_follow_enabled: false,
+        camera_id: activeCameraIdRef.current,
+        mode: "manual_locked",
+      },
+      activeCameraIdRef.current,
+    );
+  }
+
+  function handleResumeAutoFollow() {
+    if (activeCameraIdRef.current === null) {
+      return;
+    }
+
+    void submitFocusUpdate(
+      {
+        auto_follow_enabled: true,
+        camera_id: activeCameraIdRef.current,
+        mode: "auto_follow",
+      },
+      activeCameraIdRef.current,
+    );
+  }
+
+  const channels = dashboard?.channels ?? [];
+  const activeChannel = findChannel(channels, activeCameraId);
+  const primaryMedia = findMedia(dashboard?.media ?? [], activeCameraId, "primary");
+  const secondaryChannels = channels.filter(
+    (channel) => channel.camera_id !== activeCameraId,
+  );
+  const latestOverlayFrame = getLatestOverlayFrame(overlay);
+  const focusLabel = getFocusModeLabel(dashboard?.focus);
+  const focusReasonText = getFocusReasonText(dashboard?.focus);
+  const latestTrackCount = latestOverlayFrame?.tracks.length ?? 0;
+  const latestDetectionCount = latestOverlayFrame?.detections.length ?? 0;
+  const latestEventForActiveChannel =
+    dashboard?.events.find((event) => event.camera_id === activeCameraId) ?? null;
 
   return (
-    <section className="page">
+    <section className="page page--realtime">
       <div className="page__lead">
         <div>
-          <p className="page__eyebrow">Phase 5 verification surface</p>
-          <h2 className="page__title">Structured result ingest verification</h2>
+          <p className="page__eyebrow">Phase 6 realtime dashboard</p>
+          <h2 className="page__title">Control Tower Dashboard</h2>
         </div>
         <code className="page__route">/realtime</code>
       </div>
 
       <p className="page__description">
-        Structured result ingest verification for monitoring operators before the
-        Phase 6 realtime dashboard lands.
+        One dominant analysis channel, fifteen live secondaries, operator focus
+        controls, and a single realtime event stack for active incidents.
       </p>
 
-      {pageError === null ? null : (
-        <p role="alert">Failed to load verification snapshot: {pageError}</p>
+      {dashboardError === null ? null : (
+        <p role="alert">Failed to load control tower snapshot: {dashboardError}</p>
       )}
 
-      {isLoading ? <p>Loading cameras and result statuses...</p> : null}
+      {focusError === null ? null : (
+        <p role="alert">Failed to update focus controls: {focusError}</p>
+      )}
 
-      {!isLoading && cameras.length === 0 ? (
-        <p>No cameras available for realtime verification.</p>
+      {isDashboardLoading && dashboard === null ? (
+        <p>Loading control tower snapshot...</p>
       ) : null}
 
-      {!isLoading && cameras.length > 0 ? (
-        <>
-          <div className="page__band">
-            <div>
-              <p className="page__band-label">Structured ingest snapshot by camera</p>
-              <ul className="page__future-list">
-                {cameras.map((camera) => {
-                  const status = getStatusForCamera(camera.id, statuses);
-                  return (
-                    <li key={camera.id}>
-                      <p>{camera.name}</p>
-                      <p>
-                        Dataset slug: {status?.dataset_slug ?? "Not available"}
-                      </p>
-                      <p>
-                        Replay state: {status?.replay_state ?? "idle"}
-                      </p>
-                      <p>
-                        Last successful ingest:{" "}
-                        {status?.last_successful_ingest_at ?? "Not available"}
-                      </p>
-                      <p>
-                        Duplicate deliveries:{" "}
-                        {status?.duplicate_delivery_count_total ?? 0}
-                      </p>
-                      <p>
-                        Alignment warnings:{" "}
-                        {status?.alignment_warning_count_total ?? 0}
-                      </p>
-                      <p>Latest channel error: {status?.latest_error ?? "None"}</p>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          </div>
+      {!isDashboardLoading && channels.length === 0 ? (
+        <p>No channels are available for the realtime control tower.</p>
+      ) : null}
 
-          <div className="page__band">
-            <div>
-              <label htmlFor="realtime-camera-select">Verification camera</label>
-              <select
-                id="realtime-camera-select"
-                value={selectedCameraId ?? ""}
-                onChange={(event) => setSelectedCameraId(Number(event.target.value))}
-              >
-                {cameras.map((camera) => (
-                  <option key={camera.id} value={camera.id}>
-                    {camera.name}
-                  </option>
-                ))}
-              </select>
+      {channels.length > 0 ? (
+        <div className="realtime-dashboard">
+          <section
+            aria-labelledby="device-state-rail-heading"
+            className="realtime-dashboard__rail"
+          >
+            <div className="realtime-section-header">
+              <div>
+                <p className="page__eyebrow">Channel state</p>
+                <h3 className="realtime-section-title" id="device-state-rail-heading">
+                  Device state rail
+                </h3>
+              </div>
+              <span className="realtime-badge">
+                {isSocketStale ? "Socket stale" : "Socket live"}
+              </span>
             </div>
-            <div>
-              <p className="page__band-label">Selected camera</p>
-              <p className="page__band-value">{selectedCamera?.name ?? "N/A"}</p>
-            </div>
-          </div>
 
-          <div className="page__band">
-            <div>
-              <p className="page__band-label">Dataset slug</p>
-              <p className="page__band-value">{selectedStatus?.dataset_slug ?? "Not available"}</p>
-            </div>
-            <div>
-              <p className="page__band-label">Replay state</p>
-              <p className="page__band-value">{selectedStatus?.replay_state ?? "idle"}</p>
-            </div>
-          </div>
+            <ul className="channel-rail" role="list">
+              {channels.map((channel) => {
+                const isActiveChannel = channel.camera_id === activeCameraId;
 
-          <div className="page__band">
-            <div>
-              <p className="page__band-label">Last successful ingest</p>
-              <p className="page__band-value">
-                {selectedStatus?.last_successful_ingest_at ?? "Not available"}
-              </p>
-            </div>
-            <div>
-              <p className="page__band-label">Duplicate deliveries</p>
-              <p className="page__band-value">
-                {selectedStatus?.duplicate_delivery_count_total ?? 0}
-              </p>
-            </div>
-            <div>
-              <p className="page__band-label">Alignment warnings</p>
-              <p className="page__band-value">
-                {selectedStatus?.alignment_warning_count_total ?? 0}
-              </p>
-            </div>
-            <div>
-              <p className="page__band-label">Latest channel error</p>
-              <p className="page__band-value">{selectedStatus?.latest_error ?? "None"}</p>
-            </div>
-          </div>
+                return (
+                  <li key={channel.camera_id}>
+                    <article
+                      className={
+                        isActiveChannel
+                          ? "channel-rail__item channel-rail__item--active"
+                          : "channel-rail__item"
+                      }
+                    >
+                      <div className="channel-rail__heading">
+                        <div>
+                          <p className="channel-rail__name">{channel.display_name}</p>
+                          <p className="channel-rail__meta">
+                            Session {channel.active_stream_session_id ?? "offline"}
+                          </p>
+                        </div>
+                        <span className="channel-rail__alerts">
+                          {channel.alert_count} alerts
+                        </span>
+                      </div>
 
-          <div className="page__band">
-            <div>
-              <p className="page__band-label">Recent coverage window</p>
-              <p className="page__band-value">
-                {selectedCoverage?.window_start ?? "Not available"} to{" "}
-                {selectedCoverage?.window_end ?? "Not available"}
-              </p>
-            </div>
-            <div>
-              <p className="page__band-label">First result in window</p>
-              <p className="page__band-value">
-                {selectedCoverage?.first_frame_timestamp ?? "No frame available"}
-              </p>
-            </div>
-            <div>
-              <p className="page__band-label">Last result in window</p>
-              <p className="page__band-value">
-                {selectedCoverage?.last_frame_timestamp ?? "No frame available"}
-              </p>
-            </div>
-          </div>
+                      <dl className="channel-rail__status-grid">
+                        <div>
+                          <dt>Stream</dt>
+                          <dd>{formatStatusValue(channel.stream_status)}</dd>
+                        </div>
+                        <div>
+                          <dt>Recording</dt>
+                          <dd>{formatStatusValue(channel.recording_health)}</dd>
+                        </div>
+                        <div>
+                          <dt>Freshness</dt>
+                          <dd>{formatStatusValue(channel.result_freshness)}</dd>
+                        </div>
+                      </dl>
 
-          <div className="page__band">
-            <div>
-              <p className="page__band-label">Frames in window</p>
-              <p className="page__band-value">{selectedCoverage?.frame_count ?? 0}</p>
-            </div>
-            <div>
-              <p className="page__band-label">Aligned frames</p>
-              <p className="page__band-value">
-                {selectedCoverage?.aligned_frame_count ?? 0}
-              </p>
-            </div>
-            <div>
-              <p className="page__band-label">Unaligned frames</p>
-              <p className="page__band-value">
-                {selectedCoverage?.unaligned_frame_count ?? 0}
-              </p>
-            </div>
-            <div>
-              <p className="page__band-label">Recent overlay data</p>
-              <p className="page__band-value">
-                {selectedOverlay?.frames[0]?.absolute_timestamp ?? "No frame available"}
-              </p>
-            </div>
-            <div>
-              <p className="page__band-label">Overlay alignment warnings</p>
-              <p className="page__band-value">
-                {selectedOverlay?.alignment_warning_count_total ?? 0}
-              </p>
-            </div>
-          </div>
-
-          {isCoverageLoading ? <p>Loading recent coverage...</p> : null}
-
-          {coverageError === null ? null : (
-            <p role="alert">Failed to load coverage data: {coverageError}</p>
-          )}
-
-          {isOverlayLoading ? <p>Loading recent overlay...</p> : null}
-
-          {overlayError === null ? null : (
-            <p role="alert">Failed to load overlay data: {overlayError}</p>
-          )}
-
-          {!isOverlayLoading &&
-          overlayError === null &&
-          (selectedOverlay?.frames.length ?? 0) > 0 ? (
-            <ul className="page__future-list">
-              {selectedOverlay?.frames.map((frame) => (
-                <li key={frame.id}>
-                  <div>{frame.absolute_timestamp}</div>
-                  {frame.tracks.length === 0 ? (
-                    <p>No tracks in this frame.</p>
-                  ) : (
-                    <ul>
-                      {frame.tracks.map((track) => (
-                        <li key={`${frame.id}-${track.track_id}`}>Track {track.track_id}</li>
-                      ))}
-                    </ul>
-                  )}
-                </li>
-              ))}
+                      {channel.latest_error === null ? null : (
+                        <p className="channel-rail__error">{channel.latest_error}</p>
+                      )}
+                    </article>
+                  </li>
+                );
+              })}
             </ul>
-          ) : null}
-        </>
+          </section>
+
+          <section
+            aria-labelledby="main-analysis-workspace-heading"
+            className="realtime-dashboard__workspace"
+          >
+            <div className="realtime-section-header">
+              <div>
+                <p className="page__eyebrow">Operator focus</p>
+                <h3
+                  className="realtime-section-title"
+                  id="main-analysis-workspace-heading"
+                >
+                  Main analysis workspace
+                </h3>
+              </div>
+
+              <div className="focus-controls">
+                <span className="focus-pill">{focusLabel}</span>
+                <span className="focus-reason">{focusReasonText}</span>
+                {isManualLockActive(dashboard?.focus) ? (
+                  <button
+                    className="session-button"
+                    disabled={isFocusUpdating}
+                    onClick={handleResumeAutoFollow}
+                    type="button"
+                  >
+                    Resume auto-follow
+                  </button>
+                ) : (
+                  <button
+                    className="session-button"
+                    disabled={activeCameraId === null || isFocusUpdating}
+                    onClick={handleLockMainChannel}
+                    type="button"
+                  >
+                    Lock main channel
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <article className="primary-stage">
+              <div className="primary-stage__header">
+                <div>
+                  <p className="primary-stage__eyebrow">Primary analysis channel</p>
+                  <h4 className="primary-stage__title">
+                    {activeChannel?.display_name ?? "Awaiting channel focus"}
+                  </h4>
+                </div>
+
+                <dl className="primary-stage__metrics">
+                  <div>
+                    <dt>Recording</dt>
+                    <dd>{formatStatusValue(activeChannel?.recording_health)}</dd>
+                  </div>
+                  <div>
+                    <dt>Freshness</dt>
+                    <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
+                  </div>
+                  <div>
+                    <dt>Track load</dt>
+                    <dd>{latestTrackCount}</dd>
+                  </div>
+                </dl>
+              </div>
+
+              <div className="primary-stage__surface">
+                <HlsVideo
+                  aria-label="Primary analysis video"
+                  autoPlay
+                  className="primary-stage__video"
+                  media={primaryMedia}
+                  muted
+                  playsInline
+                />
+
+                <div className="primary-stage__hud">
+                  <div>
+                    <p className="primary-stage__hud-label">Overlay window</p>
+                    <p className="primary-stage__hud-value">
+                      {dashboard === null
+                        ? "Synchronizing"
+                        : formatTimestamp(buildOverlayWindow(dashboard.server_time).end)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="primary-stage__hud-label">Detections</p>
+                    <p className="primary-stage__hud-value">{latestDetectionCount}</p>
+                  </div>
+                  <div>
+                    <p className="primary-stage__hud-label">Tracks</p>
+                    <p className="primary-stage__hud-value">{latestTrackCount}</p>
+                  </div>
+                  <div>
+                    <p className="primary-stage__hud-label">Alignment warnings</p>
+                    <p className="primary-stage__hud-value">
+                      {overlay?.alignment_warning_count_total ?? 0}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {overlayError === null ? null : (
+                <p className="primary-stage__status" role="alert">
+                  Failed to refresh overlay: {overlayError}
+                </p>
+              )}
+
+              {isOverlayLoading ? (
+                <p className="primary-stage__status">Refreshing overlay summary...</p>
+              ) : null}
+            </article>
+
+            <div className="secondary-strip">
+              {secondaryChannels.map((channel) => (
+                <button
+                  key={channel.camera_id}
+                  aria-label={`Promote ${channel.display_name} to primary analysis`}
+                  className="secondary-tile"
+                  disabled={isFocusUpdating}
+                  onClick={() => {
+                    handlePromoteCamera(channel.camera_id);
+                  }}
+                  type="button"
+                >
+                  <div className="secondary-tile__media">
+                    <HlsVideo
+                      aria-label={`Secondary channel video ${channel.display_name}`}
+                      autoPlay
+                      className="secondary-tile__video"
+                      media={findMedia(dashboard?.media ?? [], channel.camera_id, "tile")}
+                      muted
+                      playsInline
+                    />
+                  </div>
+                  <div className="secondary-tile__copy">
+                    <span className="secondary-tile__title">{channel.display_name}</span>
+                    <span className="secondary-tile__meta">
+                      {formatStatusValue(channel.result_freshness)}
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <section
+            aria-labelledby="realtime-detail-stack-heading"
+            className="realtime-dashboard__detail"
+          >
+            <div className="realtime-section-header">
+              <div>
+                <p className="page__eyebrow">Combined incident feed</p>
+                <h3 className="realtime-section-title" id="realtime-detail-stack-heading">
+                  Realtime event and detail stack
+                </h3>
+              </div>
+            </div>
+
+            <div className="detail-stack">
+              <section className="detail-stack__panel">
+                <h4 className="detail-stack__title">Realtime event stream</h4>
+                <ol className="event-feed">
+                  {(dashboard?.events ?? []).map((event) => (
+                    <li key={event.event_id}>
+                      <article className="event-feed__item">
+                        <div className="event-feed__heading">
+                          <span className="event-feed__severity">{event.severity}</span>
+                          <span className="event-feed__source">{event.source_kind}</span>
+                        </div>
+                        <p className="event-feed__title">{event.title}</p>
+                        {event.detail === null ? null : (
+                          <p className="event-feed__detail">{event.detail}</p>
+                        )}
+                        <p className="event-feed__meta">
+                          {formatTimestamp(event.occurred_at)}
+                        </p>
+                      </article>
+                    </li>
+                  ))}
+                </ol>
+              </section>
+
+              <section className="detail-stack__panel">
+                <h4 className="detail-stack__title">Selected channel detail</h4>
+                <dl className="detail-stack__summary">
+                  <div>
+                    <dt>Channel</dt>
+                    <dd>{activeChannel?.display_name ?? "Unavailable"}</dd>
+                  </div>
+                  <div>
+                    <dt>Stream</dt>
+                    <dd>{formatStatusValue(activeChannel?.stream_status)}</dd>
+                  </div>
+                  <div>
+                    <dt>Recording</dt>
+                    <dd>{formatStatusValue(activeChannel?.recording_health)}</dd>
+                  </div>
+                  <div>
+                    <dt>Freshness</dt>
+                    <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
+                  </div>
+                  <div>
+                    <dt>Latest overlay frame</dt>
+                    <dd>{formatTimestamp(latestOverlayFrame?.absolute_timestamp)}</dd>
+                  </div>
+                  <div>
+                    <dt>Focus reason</dt>
+                    <dd>{focusReasonText}</dd>
+                  </div>
+                </dl>
+
+                {latestEventForActiveChannel === null ? null : (
+                  <div className="detail-stack__incident">
+                    <p className="detail-stack__incident-label">Active incident</p>
+                    <p className="detail-stack__incident-title">
+                      {latestEventForActiveChannel.title}
+                    </p>
+                    {latestEventForActiveChannel.detail === null ? null : (
+                      <p className="detail-stack__incident-copy">
+                        {latestEventForActiveChannel.detail}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </section>
+            </div>
+          </section>
+        </div>
       ) : null}
     </section>
   );

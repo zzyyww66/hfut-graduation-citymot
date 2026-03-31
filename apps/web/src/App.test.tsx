@@ -13,6 +13,38 @@ const DEFAULT_RUNTIME_CONFIG = {
   api_base_url: "http://localhost:8000/api/v1",
 };
 
+const realtimeSocketMock = vi.hoisted(() => ({
+  close: vi.fn(),
+  connect: vi.fn(async () => ({
+    close: realtimeSocketMock.close,
+    socket: {
+      addEventListener: vi.fn(),
+      close: vi.fn(),
+      removeEventListener: vi.fn(),
+    },
+    url: "ws://localhost:8000/api/v1/realtime/ws?ticket=phase6-ticket",
+  })),
+}));
+
+vi.mock("./realtime/HlsVideo", () => ({
+  HlsVideo: ({
+    media,
+    ...videoProps
+  }: {
+    media: { camera_id: number; profile: string } | null;
+  } & Record<string, unknown>) => (
+    <video
+      {...videoProps}
+      data-camera-id={media?.camera_id ?? "none"}
+      data-profile={media?.profile ?? "none"}
+    />
+  ),
+}));
+
+vi.mock("./realtime/realtimeSocket", () => ({
+  connectRealtimeSocket: realtimeSocketMock.connect,
+}));
+
 type MockSession = {
   access_token: string;
   token_type: SessionPayload["token_type"];
@@ -54,6 +86,73 @@ function jsonResponse(body: unknown, init: ResponseInit = {}) {
   });
 }
 
+function createRealtimeDashboard(focusCameraId: number) {
+  const channels = Array.from({ length: 16 }, (_, index) => {
+    const cameraId = 44 + index;
+
+    return {
+      camera_id: cameraId,
+      camera_slug: `channel-${index + 1}`,
+      display_name: `Channel ${String(index + 1).padStart(2, "0")}`,
+      active_stream_session_id: 700 + cameraId,
+      stream_status: cameraId === 44 ? "running" : "degraded",
+      recording_health: cameraId % 3 === 0 ? "warning" : "healthy",
+      result_freshness: cameraId === 44 ? "fresh-300ms" : "fresh-900ms",
+      alert_count: cameraId === 44 ? 2 : 0,
+      latest_error: cameraId === 44 ? null : "Segment writer behind target",
+      history_handoff_url: `/history?camera_id=${cameraId}`,
+      focused: cameraId === focusCameraId,
+    };
+  });
+
+  return {
+    channels,
+    events: [
+      {
+        event_id: "evt-44",
+        camera_id: 44,
+        event_type: "intrusion_detected",
+        source_kind: "result",
+        severity: "critical",
+        occurred_at: "2026-03-29T09:22:03Z",
+        title: "North gate intrusion",
+        detail: "Focus recommendation escalated for Channel 01.",
+        focus_recommended: true,
+        focus_reason: "result:intrusion_detected",
+      },
+    ],
+    focus: {
+      auto_follow_enabled: true,
+      camera_id: focusCameraId,
+      cooldown_active: false,
+      last_switch_reason: "result:intrusion_detected",
+      locked_camera_id: null,
+      mode: "auto_follow",
+      return_camera_id: null,
+    },
+    media: [
+      ...channels.map((channel) => ({
+        camera_id: channel.camera_id,
+        profile: "tile" as const,
+        playlist_url: `https://media.example.com/${channel.camera_slug}/tile.m3u8`,
+        expires_at: "2026-03-29T09:30:00Z",
+        latency_class: "subsecond",
+        status: "ready",
+      })),
+      {
+        camera_id: focusCameraId,
+        profile: "primary" as const,
+        playlist_url: "https://media.example.com/channel-01/primary.m3u8",
+        expires_at: "2026-03-29T09:30:00Z",
+        latency_class: "subsecond",
+        status: "ready",
+      },
+    ],
+    server_time: "2026-03-29T09:22:03Z",
+    ws_ticket: "phase6-ticket",
+  };
+}
+
 function mockFetch(
   handler: (input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response>,
 ) {
@@ -89,6 +188,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   resetApiRuntimeConfigForTests();
+  realtimeSocketMock.close.mockClear();
+  realtimeSocketMock.connect.mockClear();
 });
 
 describe("frontend auth shell", () => {
@@ -122,66 +223,13 @@ describe("frontend auth shell", () => {
         return jsonResponse(session);
       }
 
-      if (url.includes("/devices/cameras")) {
-        return jsonResponse([
-          {
-            id: 44,
-            slug: "north-gate",
-            name: "North Gate",
-            edge_node_id: null,
-            source_type: "simulated_edge",
-            source_uri: "sim://north-gate",
-            status: "running",
-            last_error: null,
-            config: null,
-            created_at: "2026-03-29T08:00:00Z",
-          },
-        ]);
+      if (url.includes("/realtime/dashboard")) {
+        return jsonResponse(createRealtimeDashboard(44));
       }
 
-      if (url.includes("/results/statuses")) {
-        return jsonResponse([
-          {
-            camera_id: 44,
-            result_version_id: 1,
-            result_version_slug: "realtime",
-            dataset_slug: "city-demo-16",
-            replay_state: "running",
-            publisher_active: true,
-            latest_stream_session_id: 9,
-            latest_batch_sequence: 2,
-            last_successful_ingest_at: "2026-03-29T09:22:00Z",
-            latest_frame_timestamp: "2026-03-29T09:22:03Z",
-            duplicate_delivery_count_total: 2,
-            alignment_warning_count_total: 1,
-            latest_error: null,
-          },
-        ]);
-      }
-
-      if (url.includes("/results/cameras/44/coverage")) {
+      if (url.includes("/realtime/cameras/44/overlay")) {
         expect(url).toContain("start=");
         expect(url).toContain("end=");
-        expect(url).toContain("result_version_id=1");
-        return jsonResponse({
-          camera_id: 44,
-          result_version_id: 1,
-          result_version_slug: "realtime",
-          dataset_slug: "city-demo-16",
-          window_start: "2026-03-29T09:17:03Z",
-          window_end: "2026-03-29T09:22:03Z",
-          first_frame_timestamp: "2026-03-29T09:21:58Z",
-          last_frame_timestamp: "2026-03-29T09:22:03Z",
-          frame_count: 6,
-          aligned_frame_count: 5,
-          unaligned_frame_count: 1,
-        });
-      }
-
-      if (url.includes("/results/cameras/44/overlay")) {
-        expect(url).toContain("start=");
-        expect(url).toContain("end=");
-        expect(url).toContain("result_version_id=1");
         return jsonResponse({
           camera_id: 44,
           result_version_id: 1,
@@ -215,21 +263,26 @@ describe("frontend auth shell", () => {
     expect(
       await screen.findByRole("heading", {
         level: 1,
-        name: "Realtime Monitoring",
+        name: "Realtime Control Tower",
       }),
     ).toBeInTheDocument();
     expect(
       await screen.findByRole("heading", {
         level: 2,
-        name: /structured result ingest verification/i,
+        name: /control tower dashboard/i,
       }),
     ).toBeInTheDocument();
-    expect(await screen.findByText("Track 701")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", {
+        level: 4,
+        name: "Selected channel detail",
+      }),
+    ).toBeInTheDocument();
 
     const navigation = screen.getByRole("navigation");
 
     expect(within(navigation).getByText("Overview")).toBeInTheDocument();
-    expect(within(navigation).getByText("Realtime Monitoring")).toBeInTheDocument();
+    expect(within(navigation).getByText("Realtime Control Tower")).toBeInTheDocument();
     expect(within(navigation).getByText("Historical Analysis")).toBeInTheDocument();
     expect(within(navigation).queryByText("Algorithm Lab")).not.toBeInTheDocument();
     expect(
@@ -237,7 +290,7 @@ describe("frontend auth shell", () => {
     ).not.toBeInTheDocument();
     expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
     expect(screen.getByText("monitoring_operator")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   test("shows only analyst sections in the shell navigation", async () => {
@@ -273,7 +326,7 @@ describe("frontend auth shell", () => {
     expect(within(navigation).getByText("Overview")).toBeInTheDocument();
     expect(within(navigation).getByText("Historical Analysis")).toBeInTheDocument();
     expect(within(navigation).getByText("Algorithm Lab")).toBeInTheDocument();
-    expect(within(navigation).queryByText("Realtime Monitoring")).not.toBeInTheDocument();
+    expect(within(navigation).queryByText("Realtime Control Tower")).not.toBeInTheDocument();
     expect(
       within(navigation).queryByText("Device & Rule Management"),
     ).not.toBeInTheDocument();
@@ -328,7 +381,7 @@ describe("frontend auth shell", () => {
     expect(within(navigation).getByText("Overview")).toBeInTheDocument();
     expect(within(navigation).getByText("Device Management")).toBeInTheDocument();
     expect(
-      within(navigation).queryByText("Realtime Monitoring"),
+      within(navigation).queryByText("Realtime Control Tower"),
     ).not.toBeInTheDocument();
     expect(
       within(navigation).queryByText("Historical Analysis"),

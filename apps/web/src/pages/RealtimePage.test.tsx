@@ -1,30 +1,53 @@
-import { render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
-import { afterEach, expect, test, vi } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-import App from "../App";
-import type { SessionPayload } from "../auth/types";
 import { resetApiRuntimeConfigForTests } from "../lib/api";
+import type { RealtimeFocusState } from "../realtime/types";
 
-const RUNTIME_CONFIG = {
+import { RealtimePage } from "./RealtimePage";
+
+const runtimeConfig = {
   app_name: "City MOT Platform",
   api_prefix: "/api/v1",
   api_base_url: "http://localhost:8000/api/v1",
 };
 
-const session: SessionPayload = {
-  access_token: "operator-token",
-  token_type: "bearer",
-  expires_in: 3600,
-  user: {
-    id: 2,
-    email: "operator@citymot.io",
-    display_name: "Monitoring Operator",
-    roles: ["monitoring_operator"],
-  },
-  permissions: ["overview:view", "realtime:view", "history:view"],
-  sections: ["overview", "realtime", "history"],
-};
+const socketMock = vi.hoisted(() => ({
+  close: vi.fn(),
+  connect: vi.fn(async (handlers: Record<string, unknown>) => {
+    socketMock.handlers = handlers;
+
+    return {
+      close: socketMock.close,
+      socket: {
+        addEventListener: vi.fn(),
+        close: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+      url: "ws://localhost:8000/api/v1/realtime/ws?ticket=phase6-ticket",
+    };
+  }),
+  handlers: null as Record<string, unknown> | null,
+}));
+
+vi.mock("../realtime/HlsVideo", () => ({
+  HlsVideo: ({
+    media,
+    ...videoProps
+  }: {
+    media: { camera_id: number; profile: string } | null;
+  } & Record<string, unknown>) => (
+    <video
+      {...videoProps}
+      data-camera-id={media?.camera_id ?? "none"}
+      data-profile={media?.profile ?? "none"}
+    />
+  ),
+}));
+
+vi.mock("../realtime/realtimeSocket", () => ({
+  connectRealtimeSocket: socketMock.connect,
+}));
 
 function jsonResponse(body: unknown, init: ResponseInit = {}) {
   return new Response(JSON.stringify(body), {
@@ -34,315 +57,323 @@ function jsonResponse(body: unknown, init: ResponseInit = {}) {
   });
 }
 
+function createFocusState(
+  cameraId: number,
+  overrides: Partial<RealtimeFocusState> = {},
+): RealtimeFocusState {
+  return {
+    auto_follow_enabled: true,
+    camera_id: cameraId,
+    cooldown_active: false,
+    last_switch_reason: "result:person_density",
+    locked_camera_id: null,
+    mode: "auto_follow",
+    return_camera_id: null,
+    ...overrides,
+  };
+}
+
+function createDashboard(
+  focusCameraId: number,
+  focusOverrides: Partial<RealtimeFocusState> = {},
+) {
+  const channels = Array.from({ length: 16 }, (_, index) => {
+    const cameraId = 101 + index;
+
+    return {
+      camera_id: cameraId,
+      camera_slug: `channel-${index + 1}`,
+      display_name: `Channel ${String(index + 1).padStart(2, "0")}`,
+      active_stream_session_id: 300 + cameraId,
+      stream_status: cameraId % 5 === 0 ? "degraded" : "running",
+      recording_health: cameraId % 4 === 0 ? "warning" : "healthy",
+      result_freshness: cameraId % 3 === 0 ? "stale-2s" : "fresh-400ms",
+      alert_count: cameraId % 4,
+      latest_error:
+        cameraId === 108 ? "RTSP jitter exceeded threshold" : null,
+      history_handoff_url: `/history?camera_id=${cameraId}`,
+      focused: cameraId === focusCameraId,
+    };
+  });
+
+  return {
+    channels,
+    events: [
+      {
+        event_id: "evt-1",
+        camera_id: focusCameraId,
+        event_type: "intrusion_detected",
+        source_kind: "result",
+        severity: "critical",
+        occurred_at: "2026-03-31T02:00:05Z",
+        title: "Fence breach detected",
+        detail: "Tracker confidence rose above 0.94 near the east loading gate.",
+        focus_recommended: true,
+        focus_reason: "result:intrusion_detected",
+      },
+      {
+        event_id: "evt-2",
+        camera_id: 108,
+        event_type: "recorder_warning",
+        source_kind: "platform",
+        severity: "warning",
+        occurred_at: "2026-03-31T01:59:58Z",
+        title: "Recorder backlog increasing",
+        detail: "Segment writer is 3 seconds behind target.",
+        focus_recommended: false,
+        focus_reason: null,
+      },
+    ],
+    focus: createFocusState(focusCameraId, focusOverrides),
+    media: [
+      ...channels.map((channel) => ({
+        camera_id: channel.camera_id,
+        profile: "tile" as const,
+        playlist_url: `https://media.example.com/${channel.camera_slug}/tile.m3u8`,
+        expires_at: "2026-03-31T02:05:00Z",
+        latency_class: "subsecond",
+        status: "ready",
+      })),
+      {
+        camera_id: focusCameraId,
+        profile: "primary" as const,
+        playlist_url: `https://media.example.com/channel-${focusCameraId}/primary.m3u8`,
+        expires_at: "2026-03-31T02:05:00Z",
+        latency_class: "subsecond",
+        status: "ready",
+      },
+    ],
+    server_time: "2026-03-31T02:00:10Z",
+    ws_ticket: "phase6-ticket",
+  };
+}
+
+function createOverlay(cameraId: number) {
+  return {
+    alignment_warning_count_total: cameraId % 2,
+    camera_id: cameraId,
+    dataset_slug: "city-demo-16",
+    frames: [
+      {
+        id: 1_000 + cameraId,
+        absolute_timestamp: "2026-03-31T02:00:09Z",
+        alignment_status: "aligned" as const,
+        detections: [{ bbox: [20, 30, 150, 210], score: 0.92, class_id: 0 }],
+        tracks: [{ track_id: cameraId, bbox: [20, 30, 150, 210], score: 0.89, class_id: 0 }],
+      },
+    ],
+    result_version_id: 9,
+    result_version_slug: "realtime",
+  };
+}
+
+function installFetchStub(initialFocusCameraId = 101) {
+  let currentFocus = createFocusState(initialFocusCameraId);
+  const patchPayloads: Array<{
+    auto_follow_enabled: boolean;
+    camera_id?: number | null;
+    mode: string;
+  }> = [];
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (url.endsWith("/realtime/dashboard")) {
+      return jsonResponse(
+        createDashboard(currentFocus.camera_id ?? initialFocusCameraId, currentFocus),
+      );
+    }
+
+    if (url.endsWith("/realtime/focus")) {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as {
+        auto_follow_enabled: boolean;
+        camera_id?: number | null;
+        mode: string;
+      };
+      patchPayloads.push(payload);
+
+      if (
+        payload.mode === "manual_with_auto_follow" &&
+        payload.camera_id !== undefined
+      ) {
+        currentFocus = createFocusState(payload.camera_id ?? initialFocusCameraId, {
+          auto_follow_enabled: true,
+          camera_id: payload.camera_id ?? initialFocusCameraId,
+          last_switch_reason: "manual",
+          locked_camera_id: null,
+          mode: "manual_with_auto_follow",
+        });
+        return jsonResponse(currentFocus);
+      }
+
+      if (payload.mode === "manual_locked" && payload.camera_id !== undefined) {
+        currentFocus = createFocusState(payload.camera_id ?? initialFocusCameraId, {
+          auto_follow_enabled: false,
+          camera_id: payload.camera_id ?? initialFocusCameraId,
+          last_switch_reason: "manual",
+          locked_camera_id: payload.camera_id ?? initialFocusCameraId,
+          mode: "manual_locked",
+        });
+        return jsonResponse(currentFocus);
+      }
+
+      currentFocus = createFocusState(payload.camera_id ?? initialFocusCameraId, {
+        auto_follow_enabled: true,
+        camera_id: payload.camera_id ?? initialFocusCameraId,
+        last_switch_reason: "auto_follow:operator_release",
+        locked_camera_id: null,
+        mode: "auto_follow",
+      });
+      return jsonResponse(currentFocus);
+    }
+
+    const overlayMatch = url.match(/\/realtime\/cameras\/(\d+)\/overlay\?/);
+    if (overlayMatch) {
+      return jsonResponse(createOverlay(Number(overlayMatch[1])));
+    }
+
+    throw new Error(`Unhandled request: ${url}`);
+  });
+
+  vi.stubGlobal("fetch", fetchMock);
+
+  return {
+    fetchMock,
+    patchPayloads,
+  };
+}
+
+beforeEach(() => {
+  socketMock.close.mockClear();
+  socketMock.connect.mockClear();
+  socketMock.handlers = null;
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
   resetApiRuntimeConfigForTests();
 });
 
-test("realtime page shows last ingest time, duplicate counters, and channel error detail", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
-      const url = input.toString();
+test("renders the phase 6 control tower layout with one primary channel and fifteen secondary videos", async () => {
+  installFetchStub();
 
-      if (url === "/citymot-runtime.json") {
-        return jsonResponse(RUNTIME_CONFIG);
-      }
-      if (url.includes("/auth/me")) {
-        return jsonResponse(session);
-      }
-      if (url.includes("/devices/cameras")) {
-        return jsonResponse([
-          {
-            id: 1,
-            slug: "demo-01",
-            name: "Demo Camera 01",
-            edge_node_id: 1,
-            source_type: "simulated_edge",
-            source_uri: "videos/demo-01.mp4",
-            status: "running",
-            last_error: null,
-            config: null,
-            created_at: "2026-03-30T08:29:00Z",
-          },
-        ]);
-      }
-      if (url.includes("/results/statuses")) {
-        return jsonResponse([
-          {
-            camera_id: 1,
-            result_version_id: 1,
-            result_version_slug: "realtime",
-            dataset_slug: "city-demo-16",
-            replay_state: "running",
-            publisher_active: true,
-            latest_stream_session_id: 7,
-            latest_batch_sequence: 1,
-            last_successful_ingest_at: "2026-03-30T08:30:02Z",
-            latest_frame_timestamp: "2026-03-30T08:30:00.080000Z",
-            duplicate_delivery_count_total: 3,
-            alignment_warning_count_total: 1,
-            latest_error: "out of order timestamps: 40 < 80",
-          },
-        ]);
-      }
-      if (url.includes("/results/cameras/1/coverage")) {
-        const parsed = new URL(url);
-        expect(parsed.searchParams.get("start")).toBe("2026-03-30T08:25:00.080Z");
-        expect(parsed.searchParams.get("end")).toBe("2026-03-30T08:30:00.080Z");
-        expect(parsed.searchParams.get("result_version_id")).toBe("1");
-        return jsonResponse({
-          camera_id: 1,
-          result_version_id: 1,
-          result_version_slug: "realtime",
-          dataset_slug: "city-demo-16",
-          window_start: "2026-03-30T08:25:00.080000Z",
-          window_end: "2026-03-30T08:30:00.080000Z",
-          first_frame_timestamp: "2026-03-30T08:29:59.960000Z",
-          last_frame_timestamp: "2026-03-30T08:30:00.080000Z",
-          frame_count: 4,
-          aligned_frame_count: 3,
-          unaligned_frame_count: 1,
-        });
-      }
-      if (url.includes("/results/cameras/1/overlay")) {
-        const parsed = new URL(url);
-        expect(parsed.searchParams.get("start")).toBe("2026-03-30T08:25:00.080Z");
-        expect(parsed.searchParams.get("end")).toBe("2026-03-30T08:30:00.080Z");
-        expect(parsed.searchParams.get("result_version_id")).toBe("1");
-        return jsonResponse({
-          camera_id: 1,
-          result_version_id: 1,
-          result_version_slug: "realtime",
-          dataset_slug: "city-demo-16",
-          alignment_warning_count_total: 1,
-          frames: [
-            {
-              id: 11,
-              absolute_timestamp: "2026-03-30T08:30:00.080000Z",
-              alignment_status: "aligned",
-              detections: [{ bbox: [12, 20, 32, 40], score: 0.91, class_id: 0 }],
-              tracks: [{ track_id: 7, bbox: [12, 20, 32, 40], score: 0.89, class_id: 0 }],
-            },
-          ],
-        });
-      }
+  render(<RealtimePage accessToken="operator-token" />);
 
-      throw new Error(`Unhandled request: ${url}`);
-    }),
-  );
+  expect(
+    await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" }),
+  ).toBeInTheDocument();
 
-  render(
-    <MemoryRouter
-      future={{ v7_relativeSplatPath: true, v7_startTransition: true }}
-      initialEntries={["/realtime"]}
-    >
-      <App initialSession={session} />
-    </MemoryRouter>,
-  );
+  const deviceRail = screen.getByRole("region", { name: "Device state rail" });
+  const mainWorkspace = screen.getByRole("region", { name: "Main analysis workspace" });
+  const detailStack = screen.getByRole("region", { name: "Realtime event and detail stack" });
 
-  const duplicateDeliveriesCard = (await screen.findByText("Duplicate deliveries"))
-    .parentElement as HTMLElement;
-  const framesInWindowCard = (await screen.findByText("Frames in window"))
-    .parentElement as HTMLElement;
-  const alignedFramesCard = (await screen.findByText("Aligned frames"))
-    .parentElement as HTMLElement;
-  const unalignedFramesCard = (await screen.findByText("Unaligned frames"))
-    .parentElement as HTMLElement;
+  expect(within(deviceRail).getByText("Channel 01")).toBeInTheDocument();
+  expect(within(mainWorkspace).getByText("Channel 01")).toBeInTheDocument();
+  expect(within(detailStack).getAllByText("Fence breach detected")).toHaveLength(2);
+  expect(within(detailStack).getByRole("heading", { name: "Selected channel detail" })).toBeInTheDocument();
 
-  expect(await screen.findByText("Structured result ingest verification")).toBeInTheDocument();
-  expect(await screen.findByText("Last successful ingest")).toBeInTheDocument();
-  expect(await screen.findByText("Duplicate deliveries")).toBeInTheDocument();
-  expect(within(duplicateDeliveriesCard).getByText("3")).toBeInTheDocument();
-  expect(await screen.findByText("Alignment warnings")).toBeInTheDocument();
-  expect(await screen.findByText("Recent coverage window")).toBeInTheDocument();
-  expect(await screen.findByText("Frames in window")).toBeInTheDocument();
-  expect(within(framesInWindowCard).getByText("4")).toBeInTheDocument();
-  expect(await screen.findByText("Aligned frames")).toBeInTheDocument();
-  expect(within(alignedFramesCard).getByText("3")).toBeInTheDocument();
-  expect(await screen.findByText("Unaligned frames")).toBeInTheDocument();
-  expect(within(unalignedFramesCard).getByText("1")).toBeInTheDocument();
-  expect(await screen.findByText("Latest channel error")).toBeInTheDocument();
-  expect(await screen.findByText("out of order timestamps: 40 < 80")).toBeInTheDocument();
-  expect(await screen.findByText("Track 7")).toBeInTheDocument();
+  const primaryVideo = within(mainWorkspace).getByLabelText("Primary analysis video");
+
+  expect(primaryVideo).toHaveAttribute("data-camera-id", "101");
+  expect(primaryVideo).toHaveAttribute("data-profile", "primary");
+  expect(within(mainWorkspace).getAllByLabelText(/Secondary channel video/i)).toHaveLength(15);
+
+  await waitFor(() => {
+    expect(socketMock.connect).toHaveBeenCalledTimes(1);
+  });
 });
 
-test("realtime page keeps coverage visible when overlay request fails", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
-      const url = input.toString();
+test("promotes a secondary tile into the main analysis channel without enabling manual lock", async () => {
+  const { patchPayloads } = installFetchStub();
 
-      if (url === "/citymot-runtime.json") {
-        return jsonResponse(RUNTIME_CONFIG);
-      }
-      if (url.includes("/auth/me")) {
-        return jsonResponse(session);
-      }
-      if (url.includes("/devices/cameras")) {
-        return jsonResponse([
-          {
-            id: 1,
-            slug: "demo-01",
-            name: "Demo Camera 01",
-            edge_node_id: 1,
-            source_type: "simulated_edge",
-            source_uri: "videos/demo-01.mp4",
-            status: "running",
-            last_error: null,
-            config: null,
-            created_at: "2026-03-30T08:29:00Z",
-          },
-        ]);
-      }
-      if (url.includes("/results/statuses")) {
-        return jsonResponse([
-          {
-            camera_id: 1,
-            result_version_id: 1,
-            result_version_slug: "realtime",
-            dataset_slug: "city-demo-16",
-            replay_state: "running",
-            publisher_active: true,
-            latest_stream_session_id: 7,
-            latest_batch_sequence: 1,
-            last_successful_ingest_at: "2026-03-30T08:30:02Z",
-            latest_frame_timestamp: "2026-03-30T08:30:00.080000Z",
-            duplicate_delivery_count_total: 3,
-            alignment_warning_count_total: 1,
-            latest_error: null,
-          },
-        ]);
-      }
-      if (url.includes("/results/cameras/1/coverage")) {
-        return jsonResponse({
-          camera_id: 1,
-          result_version_id: 1,
-          result_version_slug: "realtime",
-          dataset_slug: "city-demo-16",
-          window_start: "2026-03-30T08:25:00.080000Z",
-          window_end: "2026-03-30T08:30:00.080000Z",
-          first_frame_timestamp: "2026-03-30T08:29:59.960000Z",
-          last_frame_timestamp: "2026-03-30T08:30:00.080000Z",
-          frame_count: 4,
-          aligned_frame_count: 3,
-          unaligned_frame_count: 1,
-        });
-      }
-      if (url.includes("/results/cameras/1/overlay")) {
-        return jsonResponse(
-          { detail: "overlay request failed" },
-          { status: 500, statusText: "Internal Server Error" },
-        );
-      }
+  render(<RealtimePage accessToken="operator-token" />);
 
-      throw new Error(`Unhandled request: ${url}`);
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Promote Channel 06 to primary analysis",
     }),
   );
 
-  render(
-    <MemoryRouter
-      future={{ v7_relativeSplatPath: true, v7_startTransition: true }}
-      initialEntries={["/realtime"]}
-    >
-      <App initialSession={session} />
-    </MemoryRouter>,
-  );
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "106",
+    );
+  });
 
-  const framesInWindowCard = (await screen.findByText("Frames in window"))
-    .parentElement as HTMLElement;
-
-  expect(await screen.findByText("Failed to load overlay data: overlay request failed")).toBeInTheDocument();
-  expect(within(framesInWindowCard).getByText("4")).toBeInTheDocument();
-  expect(screen.queryByText("Track 7")).not.toBeInTheDocument();
+  expect(screen.getByText("Manual focus with auto-follow")).toBeInTheDocument();
+  expect(patchPayloads).toContainEqual({
+    auto_follow_enabled: true,
+    camera_id: 106,
+    mode: "manual_with_auto_follow",
+  });
 });
 
-test("realtime page keeps overlay visible when coverage request fails", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
-      const url = input.toString();
+test("keeps the operator selection when a websocket focus suggestion arrives after an explicit main-channel lock", async () => {
+  installFetchStub();
 
-      if (url === "/citymot-runtime.json") {
-        return jsonResponse(RUNTIME_CONFIG);
-      }
-      if (url.includes("/auth/me")) {
-        return jsonResponse(session);
-      }
-      if (url.includes("/devices/cameras")) {
-        return jsonResponse([
-          {
-            id: 1,
-            slug: "demo-01",
-            name: "Demo Camera 01",
-            edge_node_id: 1,
-            source_type: "simulated_edge",
-            source_uri: "videos/demo-01.mp4",
-            status: "running",
-            last_error: null,
-            config: null,
-            created_at: "2026-03-30T08:29:00Z",
-          },
-        ]);
-      }
-      if (url.includes("/results/statuses")) {
-        return jsonResponse([
-          {
-            camera_id: 1,
-            result_version_id: 1,
-            result_version_slug: "realtime",
-            dataset_slug: "city-demo-16",
-            replay_state: "running",
-            publisher_active: true,
-            latest_stream_session_id: 7,
-            latest_batch_sequence: 1,
-            last_successful_ingest_at: "2026-03-30T08:30:02Z",
-            latest_frame_timestamp: "2026-03-30T08:30:00.080000Z",
-            duplicate_delivery_count_total: 3,
-            alignment_warning_count_total: 1,
-            latest_error: null,
-          },
-        ]);
-      }
-      if (url.includes("/results/cameras/1/coverage")) {
-        return jsonResponse(
-          { detail: "coverage request failed" },
-          { status: 500, statusText: "Internal Server Error" },
-        );
-      }
-      if (url.includes("/results/cameras/1/overlay")) {
-        return jsonResponse({
-          camera_id: 1,
-          result_version_id: 1,
-          result_version_slug: "realtime",
-          dataset_slug: "city-demo-16",
-          alignment_warning_count_total: 1,
-          frames: [
-            {
-              id: 11,
-              absolute_timestamp: "2026-03-30T08:30:00.080000Z",
-              alignment_status: "aligned",
-              detections: [{ bbox: [12, 20, 32, 40], score: 0.91, class_id: 0 }],
-              tracks: [{ track_id: 7, bbox: [12, 20, 32, 40], score: 0.89, class_id: 0 }],
-            },
-          ],
-        });
-      }
+  render(<RealtimePage accessToken="operator-token" />);
 
-      throw new Error(`Unhandled request: ${url}`);
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Promote Channel 05 to primary analysis",
     }),
   );
 
-  render(
-    <MemoryRouter
-      future={{ v7_relativeSplatPath: true, v7_startTransition: true }}
-      initialEntries={["/realtime"]}
-    >
-      <App initialSession={session} />
-    </MemoryRouter>,
-  );
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "105",
+    );
+  });
 
-  expect(await screen.findByText("Failed to load coverage data: coverage request failed")).toBeInTheDocument();
-  expect(await screen.findByText("Track 7")).toBeInTheDocument();
-  expect(screen.getByText("Frames in window")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Lock main channel" }));
+
+  await waitFor(() => {
+    expect(screen.getByText("Manual lock active")).toBeInTheDocument();
+  });
+
+  await waitFor(() => {
+    expect(socketMock.connect).toHaveBeenCalledTimes(1);
+  });
+
+  const onMessage = socketMock.handlers?.onMessage as
+    | ((message: {
+        focus: RealtimeFocusState;
+        type: "focus.updated";
+      }) => void)
+    | undefined;
+
+  onMessage?.({
+    type: "focus.updated",
+    focus: createFocusState(112, {
+      auto_follow_enabled: true,
+      camera_id: 112,
+      last_switch_reason: "result:queue_build_up",
+      locked_camera_id: null,
+      mode: "auto_follow",
+    }),
+  });
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "105",
+    );
+  });
+
+  expect(screen.getByText("Manual lock active")).toBeInTheDocument();
+  expect(
+    within(screen.getByRole("region", { name: "Main analysis workspace" })).getByText(
+      "Channel 05",
+    ),
+  ).toBeInTheDocument();
 });
