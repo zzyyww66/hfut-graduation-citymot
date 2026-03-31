@@ -477,7 +477,9 @@ describe("frontend auth shell", () => {
     expect(
       screen.queryByRole("heading", { level: 1, name: /sign in/i }),
     ).not.toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    });
     expect(JSON.parse(window.localStorage.getItem(SESSION_STORAGE_KEY) ?? "null")).toEqual(
       session,
     );
