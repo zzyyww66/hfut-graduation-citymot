@@ -2,6 +2,7 @@ import Hls from "hls.js";
 import { useEffect, useRef } from "react";
 import type { VideoHTMLAttributes } from "react";
 
+import { resolveRuntimeUrl } from "../lib/api";
 import type { RealtimeMediaDescriptor } from "./types";
 
 type HlsVideoProps = Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> & {
@@ -18,6 +19,8 @@ export function HlsVideo({ media, ...videoProps }: HlsVideoProps) {
   useEffect(() => {
     const video = videoRef.current;
     const src = mediaStatus === "ready" ? playlistUrl : null;
+    let isCurrent = true;
+    let hls: Hls | null = null;
 
     if (video === null) {
       return;
@@ -28,22 +31,44 @@ export function HlsVideo({ media, ...videoProps }: HlsVideoProps) {
       return;
     }
 
-    if (video.canPlayType(HLS_MIME_TYPE) !== "") {
-      video.src = src;
-      return;
+    const startPlayback = (resolvedSrc: string) => {
+      if (!isCurrent) {
+        return;
+      }
+
+      if (video.canPlayType(HLS_MIME_TYPE) !== "") {
+        video.src = resolvedSrc;
+        return;
+      }
+
+      if (Hls.isSupported()) {
+        hls = new Hls();
+        hls.loadSource(resolvedSrc);
+        hls.attachMedia(video);
+        return;
+      }
+
+      video.src = resolvedSrc;
+    };
+
+    if (src.startsWith("http://") || src.startsWith("https://")) {
+      startPlayback(src);
+    } else {
+      void resolveRuntimeUrl(src)
+        .then(startPlayback)
+        .catch(() => {
+          if (!isCurrent) {
+            return;
+          }
+
+          video.removeAttribute("src");
+        });
     }
 
-    if (Hls.isSupported()) {
-      const hls = new Hls();
-      hls.loadSource(src);
-      hls.attachMedia(video);
-
-      return () => {
-        hls.destroy();
-      };
-    }
-
-    video.src = src;
+    return () => {
+      isCurrent = false;
+      hls?.destroy();
+    };
   }, [mediaStatus, playlistUrl]);
 
   return <video ref={videoRef} {...videoProps} />;

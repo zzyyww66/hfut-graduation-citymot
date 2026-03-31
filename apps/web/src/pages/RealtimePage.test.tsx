@@ -211,6 +211,10 @@ function setViewportWidth(width: number) {
   window.dispatchEvent(new Event("resize"));
 }
 
+function countRequests(fetchMock: ReturnType<typeof vi.fn>, suffix: string) {
+  return fetchMock.mock.calls.filter(([input]) => input.toString().endsWith(suffix)).length;
+}
+
 function installFetchStub({
   dashboardResponder,
   events,
@@ -284,6 +288,27 @@ function installFetchStub({
         });
       }
 
+      if (payload.mode === "auto_follow") {
+        if (payload.camera_id !== undefined) {
+          return jsonResponse(
+            { detail: "camera_id is not allowed when mode=auto_follow" },
+            {
+              status: 422,
+              statusText: "Unprocessable Entity",
+            },
+          );
+        }
+
+        currentFocus = createFocusState(currentFocus.camera_id ?? initialFocusCameraId, {
+          auto_follow_enabled: true,
+          camera_id: currentFocus.camera_id ?? initialFocusCameraId,
+          last_switch_reason: "auto_follow:operator_release",
+          locked_camera_id: null,
+          mode: "auto_follow",
+        });
+        return jsonResponse(currentFocus);
+      }
+
       if (
         payload.mode === "manual_with_auto_follow" &&
         payload.camera_id !== undefined
@@ -309,14 +334,7 @@ function installFetchStub({
         return jsonResponse(currentFocus);
       }
 
-      currentFocus = createFocusState(payload.camera_id ?? initialFocusCameraId, {
-        auto_follow_enabled: true,
-        camera_id: payload.camera_id ?? initialFocusCameraId,
-        last_switch_reason: "auto_follow:operator_release",
-        locked_camera_id: null,
-        mode: "auto_follow",
-      });
-      return jsonResponse(currentFocus);
+      throw new Error(`Unhandled focus payload: ${JSON.stringify(payload)}`);
     }
 
     const overlayMatch = url.match(/\/realtime\/cameras\/(\d+)\/overlay\?/);
@@ -471,6 +489,45 @@ test("keeps the operator selection when a websocket focus suggestion arrives aft
   ).toBeInTheDocument();
 });
 
+test("resumes auto-follow with a backend-valid payload that omits camera_id", async () => {
+  const { patchPayloads } = installFetchStub();
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Promote Channel 05 to primary analysis",
+    }),
+  );
+
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "105",
+    );
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Lock main channel" }));
+
+  await waitFor(() => {
+    expect(screen.getByText("Manual lock active")).toBeInTheDocument();
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Resume auto-follow" }));
+
+  await waitFor(() => {
+    expect(screen.getByText("Auto-follow active")).toBeInTheDocument();
+  });
+
+  expect(patchPayloads.at(-1)).toEqual({
+    auto_follow_enabled: true,
+    mode: "auto_follow",
+  });
+  expect(patchPayloads.at(-1)).not.toHaveProperty("camera_id");
+});
+
 test("advances the overlay refresh window when successive overlay.updated messages arrive", async () => {
   const nowSpy = vi.spyOn(Date, "now");
   nowSpy.mockReturnValue(new Date("2026-03-31T02:00:20Z").valueOf());
@@ -502,6 +559,96 @@ test("advances the overlay refresh window when successive overlay.updated messag
   expect(Date.parse(overlayRequestWindows[1])).toBeGreaterThan(
     Date.parse(overlayRequestWindows[0]),
   );
+});
+
+test("refreshes the dashboard before media tickets expire even without media.status.changed events", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-03-31T02:00:10Z"));
+
+  const { fetchMock } = installFetchStub({
+    dashboardResponder: ({ currentFocus, requestCount }) => {
+      const snapshot = createDashboard(
+        currentFocus.camera_id ?? 101,
+        currentFocus,
+      );
+
+      return jsonResponse({
+        ...snapshot,
+        media: snapshot.media.map((descriptor) => ({
+          ...descriptor,
+          expires_at:
+            requestCount === 1
+              ? "2026-03-31T02:00:20Z"
+              : "2026-03-31T02:05:00Z",
+        })),
+        server_time:
+          requestCount === 1
+            ? "2026-03-31T02:00:10Z"
+            : "2026-03-31T02:00:16Z",
+        ws_ticket: `phase6-ticket-${requestCount}`,
+      });
+    },
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(
+    screen.getByRole("heading", { level: 2, name: "Control Tower Dashboard" }),
+  ).toBeInTheDocument();
+  expect(socketMock.connect).toHaveBeenCalledTimes(1);
+
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
+
+  await vi.advanceTimersByTimeAsync(1_000);
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(2);
+  expect(socketMock.connect).toHaveBeenCalledTimes(2);
+});
+
+test("refreshes the dashboard on a low-frequency cadence so websocket tickets rotate without socket events", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-03-31T02:00:10Z"));
+
+  const { fetchMock } = installFetchStub({
+    dashboardResponder: ({ currentFocus, requestCount }) => {
+      const snapshot = createDashboard(
+        currentFocus.camera_id ?? 101,
+        currentFocus,
+      );
+
+      return jsonResponse({
+        ...snapshot,
+        media: snapshot.media.map((descriptor) => ({
+          ...descriptor,
+          expires_at: "2026-03-31T02:10:00Z",
+        })),
+        server_time: "2026-03-31T02:00:10Z",
+        ws_ticket: `phase6-ticket-${requestCount}`,
+      });
+    },
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(
+    screen.getByRole("heading", { level: 2, name: "Control Tower Dashboard" }),
+  ).toBeInTheDocument();
+  expect(socketMock.connect).toHaveBeenCalledTimes(1);
+
+  await vi.advanceTimersByTimeAsync(29_000);
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
+
+  await vi.advanceTimersByTimeAsync(1_000);
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(2);
+  expect(socketMock.connect).toHaveBeenCalledTimes(2);
 });
 
 test("surfaces a controlled stale-state message when realtime socket bootstrap fails", async () => {

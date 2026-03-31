@@ -26,6 +26,8 @@ type RealtimePageProps = {
 const OVERLAY_WINDOW_MS = 15_000;
 const MAX_EVENTS = 18;
 const DETAIL_DRAWER_BREAKPOINT_PX = 900;
+const DASHBOARD_REFRESH_INTERVAL_MS = 30_000;
+const DASHBOARD_REFRESH_BEFORE_EXPIRY_MS = 5_000;
 
 function formatErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : "Request failed.";
@@ -307,6 +309,23 @@ function applySocketMessage(
   }
 }
 
+function getNextDashboardRefreshDelayMs(snapshot: RealtimeDashboardSnapshot) {
+  const refreshClockMs = parseTimestampMs(snapshot.server_time) ?? Date.now();
+  const expiringMediaRefreshDelays = snapshot.media
+    .map((descriptor) => parseTimestampMs(descriptor.expires_at))
+    .filter((expiresAtMs): expiresAtMs is number => expiresAtMs !== null)
+    .map((expiresAtMs) =>
+      expiresAtMs - refreshClockMs - DASHBOARD_REFRESH_BEFORE_EXPIRY_MS,
+    );
+
+  const nextExpiryRefreshDelayMs =
+    expiringMediaRefreshDelays.length === 0
+      ? DASHBOARD_REFRESH_INTERVAL_MS
+      : Math.min(...expiringMediaRefreshDelays, DASHBOARD_REFRESH_INTERVAL_MS);
+
+  return Math.max(0, nextExpiryRefreshDelayMs);
+}
+
 export function RealtimePage({ accessToken }: RealtimePageProps) {
   const [dashboard, setDashboard] = useState<RealtimeDashboardSnapshot | null>(null);
   const [activeCameraId, setActiveCameraId] = useState<number | null>(null);
@@ -369,6 +388,20 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       setIsEventDrawerOpen(false);
     }
   }, [isCompactViewport]);
+
+  useEffect(() => {
+    if (dashboard === null) {
+      return;
+    }
+
+    const refreshTimer = window.setTimeout(() => {
+      setDashboardRefreshKey((currentKey) => currentKey + 1);
+    }, getNextDashboardRefreshDelayMs(dashboard));
+
+    return () => {
+      window.clearTimeout(refreshTimer);
+    };
+  }, [dashboard]);
 
   useEffect(() => {
     let isCurrent = true;
@@ -707,7 +740,6 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     void submitFocusUpdate(
       {
         auto_follow_enabled: true,
-        camera_id: activeCameraIdRef.current,
         mode: "auto_follow",
       },
       activeCameraIdRef.current,

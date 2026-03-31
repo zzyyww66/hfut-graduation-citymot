@@ -1,6 +1,7 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { resetApiRuntimeConfigForTests } from "../lib/api";
 import type { RealtimeMediaDescriptor } from "./types";
 
 const hlsSpies = vi.hoisted(() => ({
@@ -28,6 +29,12 @@ vi.mock("hls.js", () => ({
 
 import { HlsVideo } from "./HlsVideo";
 
+const runtimeConfig = {
+  app_name: "City MOT Platform",
+  api_prefix: "/api/v1",
+  api_base_url: "http://localhost:8000/api/v1",
+};
+
 const readyPrimaryMedia: RealtimeMediaDescriptor = {
   camera_id: 7,
   expires_at: "2026-03-31T02:00:00Z",
@@ -37,6 +44,14 @@ const readyPrimaryMedia: RealtimeMediaDescriptor = {
   status: "ready",
 };
 
+function jsonResponse(body: unknown, init: ResponseInit = {}) {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+}
+
 afterEach(() => {
   hlsSpies.attachMedia.mockReset();
   hlsSpies.destroy.mockReset();
@@ -44,6 +59,8 @@ afterEach(() => {
   hlsSpies.loadSource.mockReset();
   hlsSpies.on.mockReset();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  resetApiRuntimeConfigForTests();
 });
 
 describe("HlsVideo", () => {
@@ -68,6 +85,59 @@ describe("HlsVideo", () => {
     render(<HlsVideo data-testid="player" media={readyPrimaryMedia} />);
 
     expect(hlsSpies.loadSource).toHaveBeenCalledWith(readyPrimaryMedia.playlist_url);
+    expect(hlsSpies.attachMedia).toHaveBeenCalledWith(screen.getByTestId("player"));
+  });
+
+  test("resolves relative playlist URLs against the runtime API origin for native playback", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("probably");
+    hlsSpies.isSupported.mockReturnValue(true);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse(runtimeConfig)),
+    );
+
+    render(
+      <HlsVideo
+        data-testid="player"
+        media={{
+          ...readyPrimaryMedia,
+          playlist_url: "/api/v1/realtime/media/channel-7/primary.m3u8",
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("player")).toHaveAttribute(
+        "src",
+        "http://localhost:8000/api/v1/realtime/media/channel-7/primary.m3u8",
+      );
+    });
+    expect(hlsSpies.loadSource).not.toHaveBeenCalled();
+  });
+
+  test("resolves relative playlist URLs against the runtime API origin before handing them to hls.js", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
+    hlsSpies.isSupported.mockReturnValue(true);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse(runtimeConfig)),
+    );
+
+    render(
+      <HlsVideo
+        data-testid="player"
+        media={{
+          ...readyPrimaryMedia,
+          playlist_url: "/api/v1/realtime/media/channel-7/primary.m3u8",
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(hlsSpies.loadSource).toHaveBeenCalledWith(
+        "http://localhost:8000/api/v1/realtime/media/channel-7/primary.m3u8",
+      );
+    });
     expect(hlsSpies.attachMedia).toHaveBeenCalledWith(screen.getByTestId("player"));
   });
 

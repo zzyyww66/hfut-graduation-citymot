@@ -95,6 +95,24 @@ function joinApiBaseUrl(baseUrl: string, path: string): string {
   return `${normalizedBaseUrl}${normalizedPath}`;
 }
 
+export async function resolveRuntimeUrl(path: string): Promise<string> {
+  if (path.startsWith("http://") || path.startsWith("https://")) {
+    return path;
+  }
+
+  const runtimeConfig = await getRuntimeConfig();
+
+  if (path.startsWith("/")) {
+    return new URL(path, runtimeConfig.api_base_url).toString();
+  }
+
+  const normalizedBaseUrl = runtimeConfig.api_base_url.endsWith("/")
+    ? runtimeConfig.api_base_url
+    : `${runtimeConfig.api_base_url}/`;
+
+  return new URL(path, normalizedBaseUrl).toString();
+}
+
 export async function buildApiUrl(path: string): Promise<string> {
   if (path.startsWith("http://") || path.startsWith("https://")) {
     return path;
