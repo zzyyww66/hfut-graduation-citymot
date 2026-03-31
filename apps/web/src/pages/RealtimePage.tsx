@@ -234,6 +234,22 @@ function applyFocusState(
   };
 }
 
+function applyRefreshSnapshot(
+  currentSnapshot: RealtimeDashboardSnapshot | null,
+  nextSnapshot: RealtimeDashboardSnapshot,
+) {
+  const currentFocus = currentSnapshot?.focus ?? null;
+
+  if (
+    currentFocus !== null &&
+    shouldIgnoreIncomingFocus(currentFocus, nextSnapshot.focus)
+  ) {
+    return applyFocusState(nextSnapshot, currentFocus);
+  }
+
+  return nextSnapshot;
+}
+
 function shouldIgnoreIncomingFocus(
   currentFocus: RealtimeFocusState | null,
   incomingFocus: RealtimeFocusState,
@@ -360,13 +376,16 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       setDashboardError(null);
 
       try {
-        const nextDashboard = await getRealtimeDashboard(accessToken, {
+        const fetchedDashboard = await getRealtimeDashboard(accessToken, {
           signal: abortController.signal,
         });
 
         if (!isCurrent) {
           return;
         }
+
+        const currentSnapshot = dashboardRef.current;
+        const nextDashboard = applyRefreshSnapshot(currentSnapshot, fetchedDashboard);
 
         dashboardRef.current = nextDashboard;
         focusRef.current = nextDashboard.focus;
@@ -387,9 +406,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
         }
 
         setDashboardError(formatErrorMessage(error));
-        setDashboard(null);
-        setActiveCameraId(null);
-        overlayWindowEndMsRef.current = null;
+
+        if (dashboardRef.current === null) {
+          setDashboard(null);
+          setActiveCameraId(null);
+          overlayWindowEndMsRef.current = null;
+        }
       } finally {
         if (isCurrent) {
           setIsDashboardLoading(false);

@@ -656,6 +656,76 @@ test("does not override a manual lock when the operator clicks an event and surf
   ).toBeInTheDocument();
 });
 
+test.each(["reconnected", "server-requested"] as const)(
+  "does not override an active manual lock during a %s snapshot refresh",
+  async (reason) => {
+    installFetchStub({
+      dashboardResponder: ({ requestCount }) => {
+        if (requestCount === 1) {
+          return jsonResponse(
+            createDashboard(
+              105,
+              createFocusState(105, {
+                auto_follow_enabled: false,
+                camera_id: 105,
+                last_switch_reason: "manual",
+                locked_camera_id: 105,
+                mode: "manual_locked",
+              }),
+            ),
+          );
+        }
+
+        return jsonResponse(
+          createDashboard(
+            112,
+            createFocusState(112, {
+              auto_follow_enabled: true,
+              camera_id: 112,
+              last_switch_reason: "result:queue_build_up",
+              locked_camera_id: null,
+              mode: "auto_follow",
+            }),
+          ),
+        );
+      },
+    });
+
+    render(<RealtimePage accessToken="operator-token" />);
+
+    await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+        "data-camera-id",
+        "105",
+      );
+    });
+
+    expect(screen.getByText("Manual lock active")).toBeInTheDocument();
+
+    const onSnapshotRefreshRequired = socketMock.handlers?.onSnapshotRefreshRequired as
+      | ((payload: { reason: "reconnected" | "server-requested" }) => void)
+      | undefined;
+
+    onSnapshotRefreshRequired?.({ reason });
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+        "data-camera-id",
+        "105",
+      );
+    });
+
+    expect(screen.getByText("Manual lock active")).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("region", { name: "Main analysis workspace" })).getByText(
+        "Channel 05",
+      ),
+    ).toBeInTheDocument();
+  },
+);
+
 test("keeps the last good snapshot visible and marked stale until the reconnect refresh completes", async () => {
   const refreshedDashboard = createDashboard(
     106,
@@ -724,6 +794,53 @@ test("keeps the last good snapshot visible and marked stale until the reconnect 
       ),
     ).not.toBeInTheDocument();
   });
+});
+
+test("preserves the last good snapshot when a reconnect refresh fails", async () => {
+  installFetchStub({
+    dashboardResponder: ({ requestCount }) => {
+      if (requestCount === 1) {
+        return jsonResponse(createDashboard(101));
+      }
+
+      return Promise.reject(new Error("refresh timed out"));
+    },
+  });
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  const onSnapshotRefreshRequired = socketMock.handlers?.onSnapshotRefreshRequired as
+    | ((payload: { reason: "reconnected" | "server-requested" }) => void)
+    | undefined;
+  const onStaleStateChange = socketMock.handlers?.onStaleStateChange as
+    | ((isStale: boolean) => void)
+    | undefined;
+
+  onStaleStateChange?.(true);
+
+  expect(
+    await screen.findByText(
+      "Showing the last synchronized snapshot while the realtime feed reconnects.",
+    ),
+  ).toBeInTheDocument();
+
+  onStaleStateChange?.(false);
+  onSnapshotRefreshRequired?.({ reason: "reconnected" });
+
+  expect(
+    await screen.findByText("Failed to load control tower snapshot: refresh timed out"),
+  ).toBeInTheDocument();
+  expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+    "data-camera-id",
+    "101",
+  );
+  expect(
+    screen.getByText(
+      "Showing the last synchronized snapshot while the realtime feed reconnects.",
+    ),
+  ).toBeInTheDocument();
 });
 
 test("uses an explicit event drawer toggle on narrow widths and restores the persistent detail stack on wider widths", async () => {
