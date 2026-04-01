@@ -5,10 +5,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from apps.api.db.models import HistoryExportAsset, HistoryExportJob
+from apps.api.db.models import AnalysisResultVersion, Camera, HistoryExportAsset, HistoryExportJob
 from apps.api.history.export_rendering import (
     HistoryExportRenderError,
     materialize_clip_export,
@@ -53,11 +53,65 @@ def _get_asset(db: Session, *, export_job_id: int) -> HistoryExportAsset | None:
     )
 
 
+def _asset_is_expired(asset: HistoryExportAsset) -> bool:
+    return asset.expires_at is not None and _normalize_utc(asset.expires_at) <= datetime.now(UTC)
+
+
+def _not_found(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+
+def _require_cameras_exist(db: Session, camera_ids: list[int]) -> None:
+    unique_camera_ids = list(dict.fromkeys(camera_ids))
+    existing_camera_ids = set(db.scalars(select(Camera.id).where(Camera.id.in_(unique_camera_ids))).all())
+    missing_camera_ids = [camera_id for camera_id in unique_camera_ids if camera_id not in existing_camera_ids]
+    if not missing_camera_ids:
+        return
+
+    if len(missing_camera_ids) == 1:
+        raise _not_found(f"Camera {missing_camera_ids[0]} does not exist")
+    camera_tokens = ", ".join(str(camera_id) for camera_id in missing_camera_ids)
+    raise _not_found(f"Cameras {camera_tokens} do not exist")
+
+
+def _require_result_version_exists(db: Session, result_version_id: int | None) -> None:
+    if result_version_id is None:
+        return
+    if db.get(AnalysisResultVersion, result_version_id) is None:
+        raise _not_found(f"Result version {result_version_id} does not exist")
+
+
+def _claim_job_for_processing(db: Session, *, job: HistoryExportJob) -> bool:
+    update_filters = [HistoryExportJob.id == job.id, HistoryExportJob.requested_by_user_id == job.requested_by_user_id]
+    if job.status == "pending":
+        update_filters.append(HistoryExportJob.status == "pending")
+    else:
+        update_filters.extend(
+            [
+                HistoryExportJob.status == "processing",
+                HistoryExportJob.updated_at == job.updated_at,
+            ]
+        )
+
+    result = db.execute(
+        update(HistoryExportJob)
+        .where(*update_filters)
+        .values(
+            status="processing",
+            failure_reason=None,
+            updated_at=func.now(),
+        )
+    )
+    db.commit()
+    return bool(result.rowcount)
+
+
 def _job_to_read(
     job: HistoryExportJob,
     *,
     asset: HistoryExportAsset | None = None,
 ) -> HistoryExportJobRead:
+    readable_asset = None if asset is None or _asset_is_expired(asset) else asset
     return HistoryExportJobRead(
         id=job.id,
         export_kind=job.export_kind,
@@ -65,12 +119,12 @@ def _job_to_read(
         failure_reason=job.failure_reason,
         asset=(
             None
-            if asset is None
+            if readable_asset is None
             else HistoryExportAssetRead(
-                file_name=asset.file_name,
-                content_type=asset.content_type,
-                file_size_bytes=asset.file_size_bytes,
-                expires_at=asset.expires_at,
+                file_name=readable_asset.file_name,
+                content_type=readable_asset.content_type,
+                file_size_bytes=readable_asset.file_size_bytes,
+                expires_at=readable_asset.expires_at,
             )
         ),
         created_at=job.created_at,
@@ -84,6 +138,8 @@ def create_history_export_job(
     user_id: int,
     payload: HistoryExportJobCreate,
 ) -> HistoryExportJobRead:
+    _require_cameras_exist(db, payload.camera_ids)
+    _require_result_version_exists(db, payload.result_version_id)
     job = HistoryExportJob(
         requested_by_user_id=user_id,
         export_kind=payload.export_kind,
@@ -126,17 +182,18 @@ def process_history_export_job(
     job = _get_owned_job(db, export_job_id=export_job_id, user_id=user_id)
     if job.status in {"ready", "failed"}:
         return job
-    if job.status == "processing":
-        if not _processing_job_is_stale(job):
-            return job
+
+    stale_processing_job = job.status == "processing" and _processing_job_is_stale(job)
+    if job.status == "processing" and not stale_processing_job:
+        return job
+    if stale_processing_job:
         LOGGER.warning("Recovering stale history export job %s last updated at %s", job.id, job.updated_at)
 
     if job.status in {"pending", "processing"}:
-        job.status = "processing"
-        job.failure_reason = None
-        db.add(job)
-        db.commit()
-        db.refresh(job)
+        claimed = _claim_job_for_processing(db, job=job)
+        job = _get_owned_job(db, export_job_id=export_job_id, user_id=user_id)
+        if not claimed:
+            return job
 
     export_root = get_settings().history_exports_root / str(job.id)
     export_root.mkdir(parents=True, exist_ok=True)
@@ -186,6 +243,8 @@ def resolve_history_export_asset(
 
     asset = _get_asset(db, export_job_id=export_job_id)
     if asset is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export asset not found")
+    if _asset_is_expired(asset):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export asset not found")
 
     asset_path = Path(asset.storage_path)

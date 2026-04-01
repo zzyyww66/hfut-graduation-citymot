@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -847,6 +848,59 @@ def test_history_export_creation_rejects_windows_longer_than_configured_max(
     assert "5" in str(response.json()["detail"])
 
 
+def test_history_export_creation_rejects_unknown_primary_camera(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    safe_client = TestClient(client.app, raise_server_exceptions=False)
+    invalid_camera_id = camera_id + 10_000
+
+    response = safe_client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": invalid_camera_id,
+            "camera_ids": [invalid_camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == f"Camera {invalid_camera_id} does not exist"
+
+
+def test_history_export_creation_rejects_unknown_result_version(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    safe_client = TestClient(client.app, raise_server_exceptions=False)
+    invalid_result_version_id = 99_999
+
+    response = safe_client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+            "result_version_id": invalid_result_version_id,
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == f"Result version {invalid_result_version_id} does not exist"
+
+
 def test_history_export_asset_rejects_non_owner_download(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1008,6 +1062,110 @@ def test_history_export_status_poll_is_idempotent_while_processing(
     assert render_calls == 0
 
 
+def test_history_export_status_poll_claims_pending_job_once_under_concurrent_access(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    with SessionLocal() as session:
+        job = session.get(HistoryExportJob, export_id)
+        assert job is not None
+        user_id = job.requested_by_user_id
+
+    original_get_owned_job = history_export_service._get_owned_job
+    pending_read_lock = threading.Lock()
+    pending_reads_released = threading.Event()
+    render_lock = threading.Lock()
+    pending_reads = 0
+    render_calls = 0
+    thread_errors: list[BaseException] = []
+    thread_statuses: dict[str, str] = {}
+
+    def synchronized_get_owned_job(db: object, *, export_job_id: int, user_id: int) -> HistoryExportJob:
+        nonlocal pending_reads
+        job = original_get_owned_job(db, export_job_id=export_job_id, user_id=user_id)
+        should_wait = False
+        with pending_read_lock:
+            if job.id == export_id and job.status == "pending" and pending_reads < 2:
+                pending_reads += 1
+                should_wait = True
+                if pending_reads == 2:
+                    pending_reads_released.set()
+        if should_wait:
+            assert pending_reads_released.wait(timeout=2.0)
+        return job
+
+    def blocking_renderer(*args: object, **kwargs: object) -> HistoryExportAsset:
+        nonlocal render_calls
+        job = kwargs["job"]
+        export_root = kwargs["export_root"]
+        with render_lock:
+            render_calls += 1
+            call_number = render_calls
+
+        asset_path = export_root / f"rendered-snapshot-{call_number}.jpg"
+        asset_bytes = b"snapshot-bytes"
+        asset_path.write_bytes(asset_bytes)
+        return HistoryExportAsset(
+            export_job_id=job.id,
+            storage_path=str(asset_path),
+            file_name=asset_path.name,
+            content_type="image/jpeg",
+            file_size_bytes=len(asset_bytes),
+            checksum="0" * 64,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+
+    monkeypatch.setattr(history_export_service, "_get_owned_job", synchronized_get_owned_job)
+    monkeypatch.setattr(history_export_service, "materialize_snapshot_export", blocking_renderer)
+
+    def poll_job(name: str) -> None:
+        try:
+            with SessionLocal() as session:
+                job = history_export_service.process_history_export_job(
+                    session,
+                    export_job_id=export_id,
+                    user_id=user_id,
+                )
+                thread_statuses[name] = str(job.status)
+        except BaseException as error:  # pragma: no cover - assertion surface for thread failures
+            thread_errors.append(error)
+
+    first_poll = threading.Thread(target=poll_job, args=("first",))
+    second_poll = threading.Thread(target=poll_job, args=("second",))
+
+    first_poll.start()
+    second_poll.start()
+    first_poll.join(timeout=2.0)
+    second_poll.join(timeout=2.0)
+
+    assert not first_poll.is_alive()
+    assert not second_poll.is_alive()
+    assert thread_errors == []
+    assert render_calls == 1
+    assert set(thread_statuses.values()) <= {"processing", "ready"}
+    assert list(thread_statuses.values()).count("ready") >= 1
+
+
 def test_history_export_status_poll_recovers_stale_processing_job(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1044,6 +1202,46 @@ def test_history_export_status_poll_recovers_stale_processing_job(
 
     assert status_response.status_code == 200
     assert status_response.json()["status"] == "ready"
+
+
+def test_history_export_asset_download_rejects_expired_asset(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "ready"
+
+    with SessionLocal() as session:
+        asset = session.scalar(select(HistoryExportAsset).where(HistoryExportAsset.export_job_id == export_id))
+        assert asset is not None
+        assert Path(asset.storage_path).is_file()
+        asset.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        session.add(asset)
+        session.commit()
+
+    expired_response = client.get(f"/api/v1/history/exports/{export_id}/asset", headers=headers)
+    assert expired_response.status_code == 404
 
 
 def test_history_export_status_poll_marks_unexpected_renderer_errors_failed(
