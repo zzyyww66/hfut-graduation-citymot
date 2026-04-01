@@ -145,9 +145,12 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         window_end: datetime,
     ) -> Path:
         session_token = "none" if stream_session_id is None else str(stream_session_id)
-        start_token = self._normalize_utc(window_start).strftime("%Y%m%dT%H%M%S")
-        end_token = self._normalize_utc(window_end).strftime("%Y%m%dT%H%M%S")
+        start_token = self._window_token(window_start)
+        end_token = self._window_token(window_end)
         return self._hls_root / "history" / camera_slug / session_token / f"{start_token}-{end_token}"
+
+    def _window_token(self, value: datetime) -> str:
+        return self._normalize_utc(value).strftime("%Y%m%dT%H%M%S.%fZ")
 
     def _list_window_source_segment_rows(
         self,

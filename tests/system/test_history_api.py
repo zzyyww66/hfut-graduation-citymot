@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, inspect, select
 
 from apps.api.db.models import Camera, HistoryExportAsset, HistoryExportJob, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal
+from apps.api.history.media import HistorySegmentHlsProvider
 from apps.api.settings import get_settings
 from apps.api.history.tickets import decode_history_media_ticket
 from tests.system.test_auth_api import bearer_headers, seed_readonly_user, seed_user
@@ -899,3 +900,91 @@ def test_history_media_playlist_returns_full_historical_window_beyond_live_playl
     assert playlist_response.status_code == 200
     assert len(_playlist_asset_names(playlist_response.text)) == 7
     assert _playlist_total_duration_seconds(playlist_response.text) == pytest.approx(14.0)
+
+
+def test_history_media_materializes_distinct_subsecond_windows_to_distinct_roots(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        existing_segments = session.scalars(
+            select(RecordingSegment).where(RecordingSegment.camera_id == camera_id)
+        ).all()
+        for segment in existing_segments:
+            session.delete(segment)
+        session.flush()
+
+        segment_start = HISTORY_BASE + timedelta(seconds=10)
+        segment_end = HISTORY_BASE + timedelta(seconds=11)
+        segment_dir = (
+            tmp_path
+            / "history-recordings"
+            / camera.slug
+            / str(stream_session_id)
+            / "segment-000000"
+        )
+        _write_segment_frames(
+            segment_dir,
+            camera_id=camera_id,
+            stream_session_id=stream_session_id,
+            segment_index=0,
+            start_timestamp=segment_start,
+            end_timestamp=segment_end,
+            frame_count=10,
+            fps=10.0,
+        )
+        session.add(
+            RecordingSegment(
+                camera_id=camera_id,
+                stream_session_id=stream_session_id,
+                segment_index=0,
+                start_timestamp=segment_start,
+                end_timestamp=segment_end,
+                local_path=str(segment_dir),
+                container="jpeg_sequence",
+                codec="jpeg",
+                fps=10.0,
+                frame_count=10,
+                duration_seconds=1.0,
+                status="finalized",
+                integrity_flag="ok",
+            )
+        )
+        session.commit()
+
+        provider = HistorySegmentHlsProvider()
+        first_state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=segment_start + timedelta(milliseconds=100),
+            window_end=segment_start + timedelta(milliseconds=400),
+        )
+        first_playlist_path = first_state.profiles["primary"].playlist_path
+        first_playlist_body = first_playlist_path.read_text(encoding="utf-8")
+
+        second_state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=segment_start + timedelta(milliseconds=500),
+            window_end=segment_start + timedelta(milliseconds=900),
+        )
+        second_playlist_path = second_state.profiles["primary"].playlist_path
+        second_playlist_body = second_playlist_path.read_text(encoding="utf-8")
+
+    assert first_state.profiles["primary"].status == "ready"
+    assert second_state.profiles["primary"].status == "ready"
+    assert first_state.stream_root != second_state.stream_root
+    assert first_playlist_path != second_playlist_path
+    assert first_playlist_path.read_text(encoding="utf-8") == first_playlist_body
+    assert _playlist_total_duration_seconds(first_playlist_body) == pytest.approx(0.3)
+    assert _playlist_total_duration_seconds(second_playlist_body) == pytest.approx(0.4)
