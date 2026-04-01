@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import AnalysisResultVersion, Camera, HistoryExportAsset, HistoryExportJob
+from apps.api.db.session import SessionLocal
 from apps.api.history.export_rendering import (
     HistoryExportRenderError,
     materialize_clip_export,
@@ -32,6 +35,10 @@ def _processing_stale_after() -> timedelta:
     return timedelta(
         seconds=max(settings.history_max_window_seconds, MIN_HISTORY_EXPORT_PROCESSING_STALE_SECONDS)
     )
+
+
+def _processing_heartbeat_interval_seconds() -> float:
+    return max(1.0, _processing_stale_after().total_seconds() / 3.0)
 
 
 def _processing_job_is_stale(job: HistoryExportJob) -> bool:
@@ -82,6 +89,7 @@ def _require_result_version_exists(db: Session, result_version_id: int | None) -
 
 
 def _claim_job_for_processing(db: Session, *, job: HistoryExportJob) -> bool:
+    claimed_at = datetime.now(UTC)
     update_filters = [HistoryExportJob.id == job.id, HistoryExportJob.requested_by_user_id == job.requested_by_user_id]
     if job.status == "pending":
         update_filters.append(HistoryExportJob.status == "pending")
@@ -99,11 +107,67 @@ def _claim_job_for_processing(db: Session, *, job: HistoryExportJob) -> bool:
         .values(
             status="processing",
             failure_reason=None,
-            updated_at=func.now(),
+            updated_at=claimed_at,
         )
     )
     db.commit()
     return bool(result.rowcount)
+
+
+def _refresh_processing_job_lease(*, export_job_id: int, user_id: int) -> bool:
+    with SessionLocal() as heartbeat_db:
+        refreshed_at = datetime.now(UTC)
+        result = heartbeat_db.execute(
+            update(HistoryExportJob)
+            .where(
+                HistoryExportJob.id == export_job_id,
+                HistoryExportJob.requested_by_user_id == user_id,
+                HistoryExportJob.status == "processing",
+            )
+            .values(updated_at=refreshed_at)
+        )
+        heartbeat_db.commit()
+        return bool(result.rowcount)
+
+
+def _run_processing_job_heartbeat(
+    *,
+    export_job_id: int,
+    user_id: int,
+    stop_event: threading.Event,
+) -> None:
+    interval_seconds = _processing_heartbeat_interval_seconds()
+    while not stop_event.wait(interval_seconds):
+        try:
+            refreshed = _refresh_processing_job_lease(export_job_id=export_job_id, user_id=user_id)
+        except Exception:  # pragma: no cover - defensive logging path
+            LOGGER.exception("Failed to refresh history export lease for job %s", export_job_id)
+            continue
+        if not refreshed:
+            return
+
+
+@contextlib.contextmanager
+def _processing_job_heartbeat(*, export_job_id: int, user_id: int):
+    stop_event = threading.Event()
+    heartbeat_thread = threading.Thread(
+        target=_run_processing_job_heartbeat,
+        kwargs={
+            "export_job_id": export_job_id,
+            "user_id": user_id,
+            "stop_event": stop_event,
+        },
+        name=f"history-export-heartbeat-{export_job_id}",
+        daemon=True,
+    )
+    heartbeat_thread.start()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        heartbeat_thread.join(timeout=max(1.0, _processing_heartbeat_interval_seconds() * 2.0))
+        if heartbeat_thread.is_alive():  # pragma: no cover - defensive logging path
+            LOGGER.warning("History export heartbeat thread did not stop cleanly for job %s", export_job_id)
 
 
 def _job_to_read(
@@ -167,6 +231,7 @@ def _mark_job_failed(
 ) -> HistoryExportJob:
     job.status = "failed"
     job.failure_reason = reason
+    job.updated_at = datetime.now(UTC)
     db.add(job)
     db.commit()
     db.refresh(job)
@@ -199,11 +264,12 @@ def process_history_export_job(
     export_root.mkdir(parents=True, exist_ok=True)
 
     try:
-        asset = (
-            materialize_snapshot_export(db, job=job, export_root=export_root)
-            if job.export_kind == "snapshot"
-            else materialize_clip_export(db, job=job, export_root=export_root)
-        )
+        with _processing_job_heartbeat(export_job_id=job.id, user_id=user_id):
+            asset = (
+                materialize_snapshot_export(db, job=job, export_root=export_root)
+                if job.export_kind == "snapshot"
+                else materialize_clip_export(db, job=job, export_root=export_root)
+            )
     except HistoryExportRenderError as error:
         return _mark_job_failed(db, job=job, reason=str(error))
     except Exception as error:
@@ -215,6 +281,7 @@ def process_history_export_job(
         db.add(asset)
     job.status = "ready"
     job.failure_reason = None
+    job.updated_at = datetime.now(UTC)
     db.add(job)
     db.commit()
     db.refresh(job)

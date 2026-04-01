@@ -245,6 +245,7 @@ def _build_asset(
     if not asset_path.exists() or not asset_path.is_file():
         raise HistoryExportRenderError(f"History export asset {asset_path} was not created")
 
+    materialized_at = datetime.now(UTC)
     asset_bytes = asset_path.read_bytes()
     return HistoryExportAsset(
         export_job_id=job.id,
@@ -253,8 +254,7 @@ def _build_asset(
         content_type=content_type,
         file_size_bytes=len(asset_bytes),
         checksum=sha256(asset_bytes).hexdigest(),
-        expires_at=_normalize_utc(job.created_at)
-        + timedelta(seconds=get_settings().history_export_asset_ttl_seconds),
+        expires_at=materialized_at + timedelta(seconds=get_settings().history_export_asset_ttl_seconds),
     )
 
 

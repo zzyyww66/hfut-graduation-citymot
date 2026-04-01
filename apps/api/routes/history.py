@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_permission
-from apps.api.db.models import User
+from apps.api.db.models import AnalysisResultVersion, User
 from apps.api.history.export_service import (
     create_history_export_job,
     get_history_export_job,
@@ -49,6 +49,13 @@ def _media_service_unavailable(detail: str) -> HTTPException:
 
 def _invalid_window(error: ValueError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+
+
+def _require_result_version_exists(db: Session, result_version_id: int | None) -> None:
+    if result_version_id is None:
+        return
+    if db.get(AnalysisResultVersion, result_version_id) is None:
+        raise _not_found(ValueError(f"Result version {result_version_id} does not exist"))
 
 
 def _media_type_for_asset(asset_name: str) -> str:
@@ -110,6 +117,7 @@ def get_history_workspace(
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("history:view")),
 ) -> HistoryWorkspaceSnapshotRead:
+    _require_result_version_exists(db, result_version_id)
     try:
         return build_history_workspace(
             db,
@@ -137,6 +145,7 @@ def get_history_timeline(
         start, end = validate_history_window(start, end)
     except ValueError as error:
         raise _invalid_window(error) from error
+    _require_result_version_exists(db, result_version_id)
     try:
         return query_history_timeline(
             db,
@@ -163,6 +172,7 @@ def get_history_overlay(
         start, end = validate_history_window(start, end)
     except ValueError as error:
         raise _invalid_window(error) from error
+    _require_result_version_exists(db, result_version_id)
     return query_camera_result_overlay(
         db,
         camera_id,
