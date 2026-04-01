@@ -105,6 +105,22 @@ def test_phase_six_realtime_settings_defaults(monkeypatch, tmp_path) -> None:
     assert settings.realtime_hls_primary_height == 720
 
 
+def test_phase_seven_history_settings_defaults(monkeypatch, tmp_path) -> None:
+    clear_citymot_env(monkeypatch)
+    monkeypatch.delenv("CITYMOT_HISTORY_EXPORTS_ROOT", raising=False)
+    monkeypatch.delenv("CITYMOT_HISTORY_DEFAULT_WINDOW_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_HISTORY_MAX_WINDOW_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_HISTORY_EXPORT_ASSET_TTL_SECONDS", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.history_exports_root == Path("runtime/history/exports")
+    assert settings.history_default_window_seconds == 30
+    assert settings.history_max_window_seconds == 300
+    assert settings.history_export_asset_ttl_seconds == 3600
+
+
 def test_settings_honor_citymot_env_overrides(monkeypatch, tmp_path):
     clear_citymot_env(monkeypatch)
     monkeypatch.chdir(tmp_path)

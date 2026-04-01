@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     realtime_hls_tile_height: int = Field(default=DEFAULT_REALTIME_HLS_TILE_HEIGHT, gt=0)
     realtime_hls_primary_width: int = Field(default=DEFAULT_REALTIME_HLS_PRIMARY_WIDTH, gt=0)
     realtime_hls_primary_height: int = Field(default=DEFAULT_REALTIME_HLS_PRIMARY_HEIGHT, gt=0)
+    history_exports_root: Path = Field(default_factory=lambda: Path("runtime/history/exports"))
+    history_default_window_seconds: int = Field(default=30, gt=0)
+    history_max_window_seconds: int = Field(default=300, gt=0)
+    history_export_asset_ttl_seconds: int = Field(default=3600, gt=0)
     ui_origin: str = "http://localhost:5173"
     timezone: str = "UTC"
     rtsp_connect_timeout_seconds: int = Field(default=10, gt=0)
