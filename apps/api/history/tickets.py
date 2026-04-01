@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import math
 from uuid import uuid4
 
 import jwt
@@ -66,10 +67,11 @@ def history_media_ticket_expires_at(
     settings = get_settings()
     resolved_issued_at = datetime.now(UTC) if issued_at is None else _normalize_utc(issued_at)
     window_duration_seconds = max(
-        int((_normalize_utc(window_end) - _normalize_utc(window_start)).total_seconds()),
+        math.ceil((_normalize_utc(window_end) - _normalize_utc(window_start)).total_seconds()),
         0,
     )
     ttl_seconds = max(settings.history_max_window_seconds, window_duration_seconds)
+    ttl_seconds += max(int(settings.realtime_hls_segment_seconds), 2)
     return resolved_issued_at + timedelta(seconds=ttl_seconds)
 
 

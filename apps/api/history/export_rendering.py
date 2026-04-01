@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+import shutil
 import subprocess
 
 import cv2
@@ -351,35 +352,38 @@ def materialize_clip_export(
             overlay_frame=overlay_frame,
         )
 
-    asset_path = export_root / f"history-export-{job.id}-clip.mp4"
-    export_framerate = _clip_export_framerate(
-        frame_count=len(frame_sources),
-        window_start=job.window_start,
-        window_end=job.window_end,
-    )
-    command = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-framerate",
-        f"{export_framerate:.6f}",
-        "-i",
-        str(frame_root / "frame-%06d.jpg"),
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-pix_fmt",
-        "yuv420p",
-        str(asset_path),
-    ]
-    completed = subprocess.run(command, capture_output=True, text=True, check=False)
-    if completed.returncode != 0:
-        raise HistoryExportRenderError(
-            completed.stderr.strip() or completed.stdout.strip() or "ffmpeg failed while building the clip export."
+    try:
+        asset_path = export_root / f"history-export-{job.id}-clip.mp4"
+        export_framerate = _clip_export_framerate(
+            frame_count=len(frame_sources),
+            window_start=job.window_start,
+            window_end=job.window_end,
         )
+        command = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-framerate",
+            f"{export_framerate:.6f}",
+            "-i",
+            str(frame_root / "frame-%06d.jpg"),
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            str(asset_path),
+        ]
+        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        if completed.returncode != 0:
+            raise HistoryExportRenderError(
+                completed.stderr.strip() or completed.stdout.strip() or "ffmpeg failed while building the clip export."
+            )
 
-    return _build_asset(job=job, asset_path=asset_path, content_type="video/mp4")
+        return _build_asset(job=job, asset_path=asset_path, content_type="video/mp4")
+    finally:
+        shutil.rmtree(frame_root, ignore_errors=True)

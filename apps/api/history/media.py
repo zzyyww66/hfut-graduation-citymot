@@ -420,6 +420,11 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         lines.append("#EXT-X-ENDLIST")
         playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    def _cached_state_usable(self, state: RealtimeHlsSessionState) -> bool:
+        if any(profile_state.status != "ready" for profile_state in state.profiles.values()):
+            return False
+        return super()._cached_state_usable(state)
+
     def _normalize_utc(self, value: datetime) -> datetime:
         if value.tzinfo is None:
             return value.replace(tzinfo=UTC)

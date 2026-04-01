@@ -23,7 +23,7 @@ from apps.api.history import HISTORY_MEDIA_PROFILES
 from apps.api.history import export_service as history_export_service
 from apps.api.history.media import HistorySegmentHlsProvider
 from apps.api.settings import get_settings
-from apps.api.history.tickets import decode_history_media_ticket
+from apps.api.history.tickets import decode_history_media_ticket, history_media_ticket_expires_at
 from tests.system.test_auth_api import bearer_headers, seed_readonly_user, seed_user
 from tests.system.test_realtime_api import build_operator_client, lookup_active_stream_session_id
 from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload
@@ -847,10 +847,17 @@ def test_history_media_segments_remain_fetchable_after_short_realtime_ticket_ttl
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("CITYMOT_REALTIME_MEDIA_TICKET_TTL_SECONDS", "1")
-    monkeypatch.setenv("CITYMOT_HISTORY_DEFAULT_WINDOW_SECONDS", "4")
-    monkeypatch.setenv("CITYMOT_HISTORY_MAX_WINDOW_SECONDS", "4")
+    monkeypatch.setenv("CITYMOT_HISTORY_DEFAULT_WINDOW_SECONDS", "2")
+    monkeypatch.setenv("CITYMOT_HISTORY_MAX_WINDOW_SECONDS", "2")
     client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
     seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    issued_at = datetime.now(UTC)
+    assert history_media_ticket_expires_at(
+        window_start=HISTORY_BASE + timedelta(seconds=11),
+        window_end=HISTORY_BASE + timedelta(seconds=13),
+        issued_at=issued_at,
+    ) > issued_at + timedelta(seconds=2)
 
     workspace_response = client.get(
         "/api/v1/history/workspace",
@@ -869,7 +876,7 @@ def test_history_media_segments_remain_fetchable_after_short_realtime_ticket_ttl
         if line.strip() and not line.lstrip().startswith("#")
     )
 
-    time.sleep(2.1)
+    time.sleep(2.2)
 
     segment_response = client.get(urljoin(playlist_url, first_segment_url))
     assert segment_response.status_code == 200
@@ -1122,6 +1129,40 @@ def test_history_clip_export_preserves_source_fps_for_duration(
         duration_seconds = _read_video_duration_seconds(Path(asset.storage_path))
 
     assert duration_seconds == pytest.approx(1.0, abs=0.25)
+
+
+def test_history_clip_export_cleans_staged_frames_after_success(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "clip",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": False,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "ready"
+
+    with SessionLocal() as session:
+        asset = session.scalar(select(HistoryExportAsset).where(HistoryExportAsset.export_job_id == export_id))
+        assert asset is not None
+        assert not (Path(asset.storage_path).parent / "frames").exists()
 
 
 def test_history_export_asset_expiry_is_based_on_materialization_time(
@@ -1606,13 +1647,16 @@ def test_history_export_asset_download_rejects_expired_asset(
     with SessionLocal() as session:
         asset = session.scalar(select(HistoryExportAsset).where(HistoryExportAsset.export_job_id == export_id))
         assert asset is not None
-        assert Path(asset.storage_path).is_file()
+        asset_path = Path(asset.storage_path)
+        assert asset_path.is_file()
         asset.expires_at = datetime.now(UTC) - timedelta(seconds=1)
         session.add(asset)
         session.commit()
 
     expired_response = client.get(f"/api/v1/history/exports/{export_id}/asset", headers=headers)
     assert expired_response.status_code == 404
+    assert not asset_path.exists()
+    assert not asset_path.parent.exists()
 
 
 def test_history_export_status_poll_marks_unexpected_renderer_errors_failed(
@@ -1660,6 +1704,44 @@ def test_history_export_status_poll_marks_unexpected_renderer_errors_failed(
         assert job is not None
         assert job.status == "failed"
         assert "unexpected renderer failure" in str(job.failure_reason)
+
+
+def test_history_export_failed_owned_lease_cleans_lease_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    exports_root = tmp_path / "history-exports"
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(exports_root))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    def fail_renderer(*args: object, **kwargs: object) -> HistoryExportAsset:
+        raise history_export_service.HistoryExportRenderError("forced renderer failure")
+
+    monkeypatch.setattr(history_export_service, "materialize_snapshot_export", fail_renderer)
+
+    status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "failed"
+    assert "forced renderer failure" in str(status_response.json()["failure_reason"])
+    assert not (exports_root / str(export_id)).exists()
 
 
 def test_history_export_job_records_failure_reason_for_partial_gap_clip_window(
@@ -2113,3 +2195,51 @@ def test_history_media_primary_profile_survives_tile_profile_materialization_fai
         )
 
     assert playlist_path.exists()
+
+
+def test_history_media_retries_cached_degraded_window_after_transient_profile_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+    original_materialize_profile = provider._materialize_profile
+    fail_tile_once = True
+
+    def flaky_tile_profile(*args: object, **kwargs: object):
+        nonlocal fail_tile_once
+        if kwargs["profile"] == "tile" and fail_tile_once:
+            fail_tile_once = False
+            raise RuntimeError("transient tile profile failure")
+        return original_materialize_profile(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "_materialize_profile", flaky_tile_profile)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        first_state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        second_state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+
+    assert first_state.profiles["tile"].status == "degraded"
+    assert second_state.profiles["primary"].status == "ready"
+    assert second_state.profiles["tile"].status == "ready"

@@ -98,8 +98,30 @@ def _lease_export_root(*, export_job_id: int, claim_token: datetime) -> Path:
     return get_settings().history_exports_root / str(export_job_id) / _lease_token_path_component(claim_token)
 
 
+def _prune_empty_export_parents(path: Path) -> None:
+    exports_root = get_settings().history_exports_root.resolve()
+    current = path.resolve()
+    while current != exports_root:
+        try:
+            current.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            break
+        current = current.parent
+
+
+def _cleanup_export_artifact(path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError, OSError):
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink()
+    _prune_empty_export_parents(path.parent)
+
+
 def _cleanup_lease_export_root(export_root: Path) -> None:
-    shutil.rmtree(export_root, ignore_errors=True)
+    _cleanup_export_artifact(export_root)
 
 
 def _get_owned_job(db: Session, *, export_job_id: int, user_id: int) -> HistoryExportJob:
@@ -310,6 +332,8 @@ def _mark_job_failed(
     if not result.rowcount:
         lease.mark_lost()
         _cleanup_lease_export_root(lease.export_root)
+    else:
+        _cleanup_lease_export_root(lease.export_root)
     return _get_owned_job(db, export_job_id=job.id, user_id=job.requested_by_user_id)
 
 
@@ -422,6 +446,7 @@ def resolve_history_export_asset(
     if asset is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export asset not found")
     if _asset_is_expired(asset):
+        _cleanup_export_artifact(Path(asset.storage_path))
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export asset not found")
 
     asset_path = Path(asset.storage_path)
