@@ -1,6 +1,6 @@
 from apps.api.db.models.auth import AuditLog, Permission, Role, User, role_permissions, user_roles
 from apps.api.db.models.devices import Camera, CameraGroup, EdgeNode, StreamSession, camera_group_members
-from apps.api.db.models.realtime import PlatformRuntimeEvent, RealtimeOperatorPreference
+from apps.api.db.models.realtime import PlatformRuntimeEvent, PlatformRuntimeEventState, RealtimeOperatorPreference
 from apps.api.db.models.recordings import RecordingSegment
 from apps.api.db.models.results import (
     AnalysisResultVersion,
@@ -20,6 +20,7 @@ __all__ = [
     "FrameResult",
     "Permission",
     "PlatformRuntimeEvent",
+    "PlatformRuntimeEventState",
     "RealtimeOperatorPreference",
     "RecordingSegment",
     "ResultIngestBatch",

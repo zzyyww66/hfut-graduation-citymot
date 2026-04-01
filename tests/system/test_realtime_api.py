@@ -10,6 +10,7 @@ from apps.api.db.models import (
     Camera,
     EdgeNode,
     PlatformRuntimeEvent,
+    PlatformRuntimeEventState,
     RecordingSegment,
     RealtimeOperatorPreference,
     StreamSession,
@@ -402,8 +403,181 @@ def test_realtime_dashboard_snapshot_dedupes_runtime_platform_event_rows_across_
                 PlatformRuntimeEvent.event_type == "device_offline",
             )
         )
+        active_state_count = session.scalar(
+            select(func.count(PlatformRuntimeEventState.id)).where(
+                PlatformRuntimeEventState.camera_id == offline_camera_id,
+                PlatformRuntimeEventState.stream_session_id == offline_session_id,
+                PlatformRuntimeEventState.event_type == "device_offline",
+            )
+        )
 
     assert int(device_offline_count or 0) == 1
+    assert int(active_state_count or 0) == 1
+
+
+def test_realtime_dashboard_reactivated_platform_condition_preserves_history_without_duplicate_active_event(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    offline_camera_id = camera_ids[1]
+    offline_session_id = lookup_active_stream_session_id(offline_camera_id)
+
+    with SessionLocal() as session:
+        offline_session = session.get(StreamSession, offline_session_id)
+        offline_camera = session.get(Camera, offline_camera_id)
+        assert offline_session is not None
+        assert offline_camera is not None
+
+        offline_session.status = "offline"
+        offline_session.health_state = "offline"
+        offline_session.last_error = "Heartbeat lost from edge device"
+        offline_camera.status = "offline"
+        offline_camera.last_error = "Heartbeat lost from edge device"
+        session.add_all([offline_session, offline_camera])
+        session.commit()
+
+    first_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert first_response.status_code == 200
+
+    with SessionLocal() as session:
+        recovered_session = session.get(StreamSession, offline_session_id)
+        recovered_camera = session.get(Camera, offline_camera_id)
+        assert recovered_session is not None
+        assert recovered_camera is not None
+
+        recovered_session.status = "running"
+        recovered_session.health_state = "healthy"
+        recovered_session.last_error = None
+        recovered_camera.status = "running"
+        recovered_camera.last_error = None
+        session.add_all([recovered_session, recovered_camera])
+        session.commit()
+
+    recovered_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert recovered_response.status_code == 200
+
+    with SessionLocal() as session:
+        reactivated_session = session.get(StreamSession, offline_session_id)
+        reactivated_camera = session.get(Camera, offline_camera_id)
+        assert reactivated_session is not None
+        assert reactivated_camera is not None
+
+        reactivated_session.status = "offline"
+        reactivated_session.health_state = "offline"
+        reactivated_session.last_error = "Heartbeat lost from edge device"
+        reactivated_camera.status = "offline"
+        reactivated_camera.last_error = "Heartbeat lost from edge device"
+        session.add_all([reactivated_session, reactivated_camera])
+        session.commit()
+
+    reactivated_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert reactivated_response.status_code == 200
+    reactivated_body = reactivated_response.json()
+    device_offline_events = [
+        event
+        for event in reactivated_body["events"]
+        if event["camera_id"] == offline_camera_id
+        and event["source_kind"] == "platform"
+        and event["event_type"] == "device_offline"
+    ]
+
+    with SessionLocal() as session:
+        historical_event_rows = session.scalars(
+            select(PlatformRuntimeEvent)
+            .where(
+                PlatformRuntimeEvent.camera_id == offline_camera_id,
+                PlatformRuntimeEvent.stream_session_id == offline_session_id,
+                PlatformRuntimeEvent.event_type == "device_offline",
+            )
+            .order_by(PlatformRuntimeEvent.id.asc())
+        ).all()
+        device_offline_count = session.scalar(
+            select(func.count(PlatformRuntimeEvent.id)).where(
+                PlatformRuntimeEvent.camera_id == offline_camera_id,
+                PlatformRuntimeEvent.stream_session_id == offline_session_id,
+                PlatformRuntimeEvent.event_type == "device_offline",
+            )
+        )
+
+    assert len(device_offline_events) == 2
+    assert int(device_offline_count or 0) == 2
+    assert historical_event_rows
+    latest_event_id = historical_event_rows[-1].id
+    assert sum(event["event_id"] == f"platform-{latest_event_id}" for event in device_offline_events) == 1
+
+
+def test_realtime_dashboard_clears_platform_active_state_when_condition_resolves(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    offline_camera_id = camera_ids[1]
+    offline_session_id = lookup_active_stream_session_id(offline_camera_id)
+
+    with SessionLocal() as session:
+        offline_session = session.get(StreamSession, offline_session_id)
+        offline_camera = session.get(Camera, offline_camera_id)
+        assert offline_session is not None
+        assert offline_camera is not None
+
+        offline_session.status = "offline"
+        offline_session.health_state = "offline"
+        offline_session.last_error = "Heartbeat lost from edge device"
+        offline_camera.status = "offline"
+        offline_camera.last_error = "Heartbeat lost from edge device"
+        session.add_all([offline_session, offline_camera])
+        session.commit()
+
+    first_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert first_response.status_code == 200
+
+    with SessionLocal() as session:
+        active_state_count = session.scalar(
+            select(func.count(PlatformRuntimeEventState.id)).where(
+                PlatformRuntimeEventState.camera_id == offline_camera_id,
+                PlatformRuntimeEventState.stream_session_id == offline_session_id,
+                PlatformRuntimeEventState.event_type == "device_offline",
+            )
+        )
+
+    assert int(active_state_count or 0) == 1
+
+    with SessionLocal() as session:
+        recovered_session = session.get(StreamSession, offline_session_id)
+        recovered_camera = session.get(Camera, offline_camera_id)
+        assert recovered_session is not None
+        assert recovered_camera is not None
+
+        recovered_session.status = "running"
+        recovered_session.health_state = "healthy"
+        recovered_session.last_error = None
+        recovered_camera.status = "running"
+        recovered_camera.last_error = None
+        session.add_all([recovered_session, recovered_camera])
+        session.commit()
+
+    recovered_response = client.get("/api/v1/realtime/dashboard", headers=headers)
+    assert recovered_response.status_code == 200
+
+    with SessionLocal() as session:
+        active_state_count = session.scalar(
+            select(func.count(PlatformRuntimeEventState.id)).where(
+                PlatformRuntimeEventState.camera_id == offline_camera_id,
+                PlatformRuntimeEventState.stream_session_id == offline_session_id,
+                PlatformRuntimeEventState.event_type == "device_offline",
+            )
+        )
+        historical_event_count = session.scalar(
+            select(func.count(PlatformRuntimeEvent.id)).where(
+                PlatformRuntimeEvent.camera_id == offline_camera_id,
+                PlatformRuntimeEvent.stream_session_id == offline_session_id,
+                PlatformRuntimeEvent.event_type == "device_offline",
+            )
+        )
+
+    assert int(active_state_count or 0) == 0
+    assert int(historical_event_count or 0) == 1
 
 
 def test_merge_realtime_events_keeps_active_platform_event_visible_when_recent_window_is_full(

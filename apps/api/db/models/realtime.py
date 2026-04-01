@@ -107,7 +107,6 @@ class RealtimeOperatorPreference(Base):
 class PlatformRuntimeEvent(Base):
     __tablename__ = "platform_runtime_events"
     __table_args__ = (
-        UniqueConstraint("signature_key"),
         CheckConstraint(
             "stream_session_id IS NULL OR camera_id IS NOT NULL",
             name="platform_runtime_events_stream_session_requires_camera",
@@ -132,6 +131,7 @@ class PlatformRuntimeEvent(Base):
         String(64),
         nullable=False,
         default=_platform_runtime_event_signature_key_default,
+        index=True,
     )
     focus_recommended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
     focus_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -139,8 +139,52 @@ class PlatformRuntimeEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
+class PlatformRuntimeEventState(Base):
+    __tablename__ = "platform_runtime_event_states"
+    __table_args__ = (
+        UniqueConstraint("signature_key"),
+        CheckConstraint(
+            "stream_session_id IS NULL OR camera_id IS NOT NULL",
+            name="platform_runtime_event_states_stream_session_requires_camera",
+        ),
+        ForeignKeyConstraint(
+            ["camera_id", "stream_session_id"],
+            ["stream_sessions.camera_id", "stream_sessions.id"],
+            ondelete="CASCADE",
+            name="fk_platform_runtime_event_states_camera_stream_session",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    camera_id: Mapped[int | None] = mapped_column(ForeignKey("cameras.id", ondelete="CASCADE"), nullable=True, index=True)
+    stream_session_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    latest_event_id: Mapped[int] = mapped_column(ForeignKey("platform_runtime_events.id", ondelete="CASCADE"), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    source_kind: Mapped[str] = mapped_column(platform_runtime_event_source_enum, nullable=False)
+    severity: Mapped[str] = mapped_column(realtime_event_severity_enum, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    signature_key: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default=_platform_runtime_event_signature_key_default,
+    )
+    focus_recommended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    focus_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    first_occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    last_observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
 __all__ = [
     "PlatformRuntimeEvent",
+    "PlatformRuntimeEventState",
     "RealtimeOperatorPreference",
     "realtime_event_severity_enum",
     "platform_runtime_event_source_enum",

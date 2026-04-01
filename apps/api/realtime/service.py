@@ -12,7 +12,14 @@ from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from apps.api.db.models import Camera, FrameResult, PlatformRuntimeEvent, RealtimeOperatorPreference, StreamSession
+from apps.api.db.models import (
+    Camera,
+    FrameResult,
+    PlatformRuntimeEvent,
+    PlatformRuntimeEventState,
+    RealtimeOperatorPreference,
+    StreamSession,
+)
 from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.devices.service import list_cameras, list_stream_sessions
 from apps.api.recordings.service import get_camera_recording_status
@@ -25,7 +32,7 @@ from apps.api.results.service import (
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
 from apps.api.realtime.event_hub import publish_dashboard_snapshot_refreshed, publish_focus_updated
 from apps.api.realtime.focus import FocusCandidate, FocusPolicy, resolve_focus_transition
-from apps.api.realtime.media import RecordingSegmentHlsProvider
+from apps.api.realtime.provider import get_realtime_media_provider
 from apps.api.realtime.schemas import (
     RealtimeChannelSummaryRead,
     RealtimeDashboardSnapshotRead,
@@ -116,6 +123,24 @@ def _focus_priority_adjustment(channel: RealtimeChannelSummaryRead | None) -> in
         adjustment -= 4
 
     return adjustment
+
+
+def _refresh_platform_history_events(
+    history_events: list[RealtimeEventRead],
+    active_events: list[RealtimeEventRead],
+) -> list[RealtimeEventRead]:
+    refreshed_history = list(history_events)
+    index_by_event_id = {
+        event.event_id: index
+        for index, event in enumerate(refreshed_history)
+        if event.source_kind == "platform"
+    }
+    for active_event in active_events:
+        history_index = index_by_event_id.get(active_event.event_id)
+        if history_index is None:
+            continue
+        refreshed_history[history_index] = active_event
+    return refreshed_history
 
 
 def _event_ranking_key(
@@ -320,7 +345,8 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
         media=media,
         now=now,
     )
-    events = merge_realtime_events(recent_events, active_platform_events)
+    refreshed_platform_events = _refresh_platform_history_events(platform_events, active_platform_events)
+    events = merge_realtime_events(result_events, refreshed_platform_events, active_platform_events)
     active_alert_counts = _count_active_alerts_by_camera(active_platform_events)
     channels = _mark_focused_channels(
         build_channel_summaries(
@@ -531,7 +557,7 @@ def build_media_descriptors(
     now: datetime,
 ) -> list[RealtimeMediaDescriptorRead]:
     ttl_seconds = get_settings().realtime_media_ticket_ttl_seconds
-    media_provider = RecordingSegmentHlsProvider()
+    media_provider = get_realtime_media_provider()
     descriptors: list[RealtimeMediaDescriptorRead] = []
     for channel in channels:
         profile = "primary" if channel.camera_id == focus_camera_id else "tile"
@@ -604,12 +630,6 @@ def _platform_candidate_signature(
     )
 
 
-def _platform_row_signature(
-    row: PlatformRuntimeEvent,
-) -> str:
-    return row.signature_key
-
-
 def _platform_row_to_realtime_event(row: PlatformRuntimeEvent) -> RealtimeEventRead:
     return RealtimeEventRead(
         event_id=f"platform-{row.id}",
@@ -618,6 +638,21 @@ def _platform_row_to_realtime_event(row: PlatformRuntimeEvent) -> RealtimeEventR
         source_kind="platform",
         severity=row.severity,
         occurred_at=_normalize_utc(row.occurred_at),
+        title=row.title,
+        detail=row.detail,
+        focus_recommended=row.focus_recommended,
+        focus_reason=row.focus_reason,
+    )
+
+
+def _platform_state_to_realtime_event(row: PlatformRuntimeEventState) -> RealtimeEventRead:
+    return RealtimeEventRead(
+        event_id=f"platform-{row.latest_event_id}",
+        camera_id=row.camera_id,
+        event_type=row.event_type,
+        source_kind="platform",
+        severity=row.severity,
+        occurred_at=_normalize_utc(row.last_observed_at),
         title=row.title,
         detail=row.detail,
         focus_recommended=row.focus_recommended,
@@ -841,47 +876,51 @@ def _build_media_runtime_event_candidates(
     return candidates
 
 
-def _load_matching_platform_runtime_rows(
+def _load_relevant_platform_runtime_states(
     db: Session,
     *,
-    candidates: list[_PlatformRuntimeEventCandidate],
-) -> dict[str, PlatformRuntimeEvent]:
-    if not candidates:
-        return {}
+    camera_ids: list[int],
+) -> dict[str, PlatformRuntimeEventState]:
+    if camera_ids:
+        platform_filter = or_(
+            PlatformRuntimeEventState.camera_id.in_(camera_ids),
+            PlatformRuntimeEventState.camera_id.is_(None),
+        )
+    else:
+        platform_filter = PlatformRuntimeEventState.camera_id.is_(None)
 
-    signature_keys = sorted({_platform_candidate_signature(candidate) for candidate in candidates})
     rows = db.scalars(
-        select(PlatformRuntimeEvent)
-        .where(PlatformRuntimeEvent.signature_key.in_(signature_keys))
-        .order_by(desc(PlatformRuntimeEvent.occurred_at), desc(PlatformRuntimeEvent.id))
+        select(PlatformRuntimeEventState)
+        .where(platform_filter)
+        .order_by(desc(PlatformRuntimeEventState.last_observed_at), desc(PlatformRuntimeEventState.id))
     ).all()
 
-    rows_by_signature: dict[str, PlatformRuntimeEvent] = {}
+    rows_by_signature: dict[str, PlatformRuntimeEventState] = {}
     for row in rows:
-        signature = _platform_row_signature(row)
+        signature = row.signature_key
         if signature not in rows_by_signature:
             rows_by_signature[signature] = row
     return rows_by_signature
 
 
-def _load_platform_runtime_row_by_signature(
+def _load_platform_runtime_state_by_signature(
     db: Session,
     *,
     signature_key: str,
-) -> PlatformRuntimeEvent | None:
+) -> PlatformRuntimeEventState | None:
     return db.scalar(
-        select(PlatformRuntimeEvent).where(PlatformRuntimeEvent.signature_key == signature_key)
+        select(PlatformRuntimeEventState).where(PlatformRuntimeEventState.signature_key == signature_key)
     )
 
 
-def _persist_platform_runtime_event_candidate(
+def _activate_platform_runtime_event_candidate(
     db: Session,
     *,
     candidate: _PlatformRuntimeEventCandidate,
     occurred_at: datetime,
-) -> tuple[PlatformRuntimeEvent, bool]:
+) -> tuple[PlatformRuntimeEventState, bool]:
     signature_key = _platform_candidate_signature(candidate)
-    row = PlatformRuntimeEvent(
+    event_row = PlatformRuntimeEvent(
         camera_id=candidate.camera_id,
         stream_session_id=candidate.stream_session_id,
         event_type=candidate.event_type,
@@ -896,15 +935,32 @@ def _persist_platform_runtime_event_candidate(
     )
     try:
         with db.begin_nested():
-            db.add(row)
+            db.add(event_row)
+            db.flush()
+            state_row = PlatformRuntimeEventState(
+                camera_id=candidate.camera_id,
+                stream_session_id=candidate.stream_session_id,
+                latest_event_id=event_row.id,
+                event_type=candidate.event_type,
+                source_kind="platform",
+                severity=candidate.severity,
+                title=candidate.title,
+                detail=candidate.detail,
+                signature_key=signature_key,
+                focus_recommended=candidate.focus_recommended,
+                focus_reason=candidate.focus_reason,
+                first_occurred_at=occurred_at,
+                last_observed_at=occurred_at,
+            )
+            db.add(state_row)
             db.flush()
     except IntegrityError:
-        existing_row = _load_platform_runtime_row_by_signature(db, signature_key=signature_key)
-        if existing_row is None:
+        existing_state = _load_platform_runtime_state_by_signature(db, signature_key=signature_key)
+        if existing_state is None:
             raise
-        return existing_row, False
+        return existing_state, False
 
-    return row, True
+    return state_row, True
 
 
 def build_platform_runtime_events(
@@ -919,6 +975,7 @@ def build_platform_runtime_events(
     now: datetime,
 ) -> list[RealtimeEventRead]:
     channels_by_camera = {channel.camera_id: channel for channel in channels}
+    camera_ids = [camera.id for camera in cameras]
     candidates: list[_PlatformRuntimeEventCandidate] = []
     for camera in cameras:
         channel = channels_by_camera.get(camera.id)
@@ -964,26 +1021,50 @@ def build_platform_runtime_events(
         seen_signatures.add(signature)
         deduped_candidates.append(candidate)
 
-    rows_by_signature = _load_matching_platform_runtime_rows(db, candidates=deduped_candidates)
-    new_rows_added = False
+    states_by_signature = _load_relevant_platform_runtime_states(db, camera_ids=camera_ids)
+    active_states_by_signature: dict[str, PlatformRuntimeEventState] = {}
+    states_changed = False
     for candidate in deduped_candidates:
         signature = _platform_candidate_signature(candidate)
-        if signature in rows_by_signature:
+        existing_state = states_by_signature.get(signature)
+        if existing_state is not None:
+            if (
+                existing_state.severity != candidate.severity
+                or existing_state.focus_recommended != candidate.focus_recommended
+                or existing_state.focus_reason != candidate.focus_reason
+                or existing_state.last_observed_at != now
+            ):
+                existing_state.severity = candidate.severity
+                existing_state.focus_recommended = candidate.focus_recommended
+                existing_state.focus_reason = candidate.focus_reason
+                existing_state.last_observed_at = now
+                db.add(existing_state)
+                states_changed = True
+            active_states_by_signature[signature] = existing_state
             continue
 
-        row, was_added = _persist_platform_runtime_event_candidate(
+        state_row, was_added = _activate_platform_runtime_event_candidate(
             db,
             candidate=candidate,
             occurred_at=now,
         )
-        rows_by_signature[signature] = row
-        new_rows_added = new_rows_added or was_added
+        if not was_added and state_row.last_observed_at != now:
+            state_row.last_observed_at = now
+            db.add(state_row)
+        active_states_by_signature[signature] = state_row
+        states_changed = True
 
-    if new_rows_added:
+    for signature, state_row in states_by_signature.items():
+        if signature in active_states_by_signature:
+            continue
+        db.delete(state_row)
+        states_changed = True
+
+    if states_changed:
         db.commit()
 
     return [
-        _platform_row_to_realtime_event(rows_by_signature[_platform_candidate_signature(candidate)])
+        _platform_state_to_realtime_event(active_states_by_signature[_platform_candidate_signature(candidate)])
         for candidate in deduped_candidates
     ]
 
@@ -1251,7 +1332,7 @@ def resolve_realtime_media_asset(
     if camera is None:
         raise ValueError(f"Camera {camera_id} does not exist")
     try:
-        return RecordingSegmentHlsProvider().resolve_asset_path(
+        return get_realtime_media_provider().resolve_asset_path(
             db,
             camera_id=camera.id,
             camera_slug=camera.slug,

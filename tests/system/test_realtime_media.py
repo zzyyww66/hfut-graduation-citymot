@@ -555,6 +555,66 @@ def test_realtime_media_routes_map_storage_resolution_failures_to_service_unavai
     assert response.json()["detail"] == "simulated storage failure"
 
 
+def test_realtime_media_routes_use_media_provider_accessor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers = build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+    playlist_path = tmp_path / "provider" / "index.m3u8"
+    segment_path = tmp_path / "provider" / "segment-000001.ts"
+    playlist_path.parent.mkdir(parents=True, exist_ok=True)
+    playlist_path.write_text("#EXTM3U\n#EXTINF:1.0,\nsegment-000001.ts\n", encoding="utf-8")
+    segment_path.write_bytes(b"fake-segment")
+    ticket = issue_media_ticket(
+        user_id=1,
+        camera_id=camera_id,
+        profile="primary",
+        stream_session_id=stream_session_id,
+    )
+
+    calls: list[tuple[int, str, int | None, str, str]] = []
+
+    class StubProvider:
+        def resolve_asset_path(
+            self,
+            _db: object,
+            *,
+            camera_id: int,
+            camera_slug: str,
+            stream_session_id: int | None,
+            profile: str,
+            asset_name: str,
+        ) -> Path:
+            calls.append((camera_id, camera_slug, stream_session_id, profile, asset_name))
+            if asset_name == "index.m3u8":
+                return playlist_path
+            return segment_path
+
+    monkeypatch.setattr(
+        "apps.api.realtime.service.get_realtime_media_provider",
+        lambda: StubProvider(),
+    )
+
+    playlist_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": ticket},
+    )
+    segment_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/{segment_path.name}",
+        params={"ticket": ticket},
+    )
+
+    assert playlist_response.status_code == 200
+    assert "#EXTM3U" in playlist_response.text
+    assert segment_response.status_code == 200
+    assert calls == [
+        (camera_id, camera_slug, stream_session_id, "primary", "index.m3u8"),
+        (camera_id, camera_slug, stream_session_id, "primary", segment_path.name),
+    ]
+
+
 def test_realtime_media_routes_reject_ticket_scope_mismatches(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
