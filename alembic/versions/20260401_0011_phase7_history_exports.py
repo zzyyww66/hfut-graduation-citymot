@@ -19,7 +19,13 @@ def upgrade() -> None:
         sa.Column("requested_by_user_id", sa.Integer(), nullable=False),
         sa.Column(
             "export_kind",
-            sa.Enum("snapshot", "clip", name="history_export_kind", native_enum=False),
+            sa.Enum(
+                "snapshot",
+                "clip",
+                name="history_export_kind",
+                native_enum=False,
+                create_constraint=True,
+            ),
             nullable=False,
         ),
         sa.Column("primary_camera_id", sa.Integer(), nullable=False),
@@ -31,7 +37,15 @@ def upgrade() -> None:
         sa.Column("result_version_id", sa.Integer(), nullable=True),
         sa.Column(
             "status",
-            sa.Enum("pending", "processing", "ready", "failed", name="history_export_status", native_enum=False),
+            sa.Enum(
+                "pending",
+                "processing",
+                "ready",
+                "failed",
+                name="history_export_status",
+                native_enum=False,
+                create_constraint=True,
+            ),
             nullable=False,
         ),
         sa.Column("failure_reason", sa.Text(), nullable=True),
@@ -42,6 +56,24 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["result_version_id"], ["analysis_result_versions.id"], ondelete="SET NULL"),
         sa.PrimaryKeyConstraint("id"),
     )
+    op.create_index(
+        "ix_history_export_jobs_requested_by_user_id",
+        "history_export_jobs",
+        ["requested_by_user_id"],
+    )
+    op.create_index("ix_history_export_jobs_export_kind", "history_export_jobs", ["export_kind"])
+    op.create_index(
+        "ix_history_export_jobs_primary_camera_id",
+        "history_export_jobs",
+        ["primary_camera_id"],
+    )
+    op.create_index("ix_history_export_jobs_anchor_at", "history_export_jobs", ["anchor_at"])
+    op.create_index(
+        "ix_history_export_jobs_result_version_id",
+        "history_export_jobs",
+        ["result_version_id"],
+    )
+    op.create_index("ix_history_export_jobs_status", "history_export_jobs", ["status"])
     op.create_table(
         "history_export_assets",
         sa.Column("id", sa.Integer(), nullable=False),
@@ -56,8 +88,16 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["export_job_id"], ["history_export_jobs.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
     )
+    op.create_index("ix_history_export_assets_export_job_id", "history_export_assets", ["export_job_id"])
 
 
 def downgrade() -> None:
+    op.drop_index("ix_history_export_assets_export_job_id", table_name="history_export_assets")
+    op.drop_index("ix_history_export_jobs_status", table_name="history_export_jobs")
+    op.drop_index("ix_history_export_jobs_result_version_id", table_name="history_export_jobs")
+    op.drop_index("ix_history_export_jobs_anchor_at", table_name="history_export_jobs")
+    op.drop_index("ix_history_export_jobs_primary_camera_id", table_name="history_export_jobs")
+    op.drop_index("ix_history_export_jobs_export_kind", table_name="history_export_jobs")
+    op.drop_index("ix_history_export_jobs_requested_by_user_id", table_name="history_export_jobs")
     op.drop_table("history_export_assets")
     op.drop_table("history_export_jobs")
