@@ -21,6 +21,7 @@ from apps.api.history.schemas import (
     HistoryExportJobRead,
     HistoryTimelineRead,
     HistoryWorkspaceSnapshotRead,
+    validate_history_window,
 )
 from apps.api.history.service import (
     build_history_workspace,
@@ -44,6 +45,10 @@ def _media_forbidden(detail: str) -> HTTPException:
 
 def _media_service_unavailable(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail)
+
+
+def _invalid_window(error: ValueError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
 
 
 def _media_type_for_asset(asset_name: str) -> str:
@@ -128,8 +133,10 @@ def get_history_timeline(
     db: Session = Depends(get_db),
     _: User = Depends(require_permission("history:view")),
 ) -> HistoryTimelineRead:
-    if start >= end:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="start must be before end")
+    try:
+        start, end = validate_history_window(start, end)
+    except ValueError as error:
+        raise _invalid_window(error) from error
     try:
         return query_history_timeline(
             db,
@@ -152,8 +159,10 @@ def get_history_overlay(
     db: Session = Depends(get_db),
     _: User = Depends(require_permission("history:view")),
 ) -> ResultOverlayRead:
-    if start >= end:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="start must be before end")
+    try:
+        start, end = validate_history_window(start, end)
+    except ValueError as error:
+        raise _invalid_window(error) from error
     return query_camera_result_overlay(
         db,
         camera_id,
@@ -247,4 +256,3 @@ def get_history_export_asset(
 ) -> FileResponse:
     asset_path, content_type = resolve_history_export_asset(db, export_job_id=export_job_id, user_id=user.id)
     return FileResponse(asset_path, media_type=content_type)
-

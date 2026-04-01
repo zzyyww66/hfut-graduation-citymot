@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -618,6 +619,26 @@ def test_history_workspace_defaults_when_handoff_params_are_missing(
     assert body["selection"]["anchor_at"].endswith("Z")
 
 
+def test_history_workspace_rejects_invalid_explicit_camera_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    invalid_camera_id = max(camera_ids) + 999
+
+    response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[
+            ("camera_ids", str(camera_id)),
+            ("camera_ids", str(invalid_camera_id)),
+        ],
+    )
+
+    assert response.status_code == 404
+    assert str(invalid_camera_id) in str(response.json()["detail"])
+
+
 def test_history_timeline_clips_recording_items_to_requested_window(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -643,6 +664,29 @@ def test_history_timeline_clips_recording_items_to_requested_window(
     assert len(recording_items) == 1
     assert recording_items[0]["start_timestamp"] == _format_api_datetime(window_start)
     assert recording_items[0]["end_timestamp"] == _format_api_datetime(window_end)
+
+
+@pytest.mark.parametrize("endpoint", ["timeline", "overlay"])
+def test_history_read_endpoints_reject_windows_longer_than_configured_max(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    endpoint: str,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_MAX_WINDOW_SECONDS", "5")
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+    response = client.get(
+        f"/api/v1/history/cameras/{camera_id}/{endpoint}",
+        headers=headers,
+        params={
+            "start": _format_api_datetime(HISTORY_BASE + timedelta(seconds=8)),
+            "end": _format_api_datetime(HISTORY_BASE + timedelta(seconds=14)),
+            **({"anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT)} if endpoint == "timeline" else {}),
+        },
+    )
+
+    assert response.status_code == 422
+    assert "5" in str(response.json()["detail"])
 
 
 def test_history_media_playlist_requires_scoped_ticket(
@@ -775,6 +819,32 @@ def test_history_export_job_is_created_pending_then_reads_ready_with_protected_a
     assert asset_response.status_code == 200
     assert asset_response.headers["content-type"].startswith("image/")
     assert asset_response.content
+
+
+def test_history_export_creation_rejects_windows_longer_than_configured_max(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_MAX_WINDOW_SECONDS", "5")
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_BASE + timedelta(seconds=8)),
+            "window_end": _format_api_datetime(HISTORY_BASE + timedelta(seconds=14)),
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 422
+    assert "5" in str(response.json()["detail"])
 
 
 def test_history_export_asset_rejects_non_owner_download(
@@ -936,6 +1006,44 @@ def test_history_export_status_poll_is_idempotent_while_processing(
     assert status_response.status_code == 200
     assert status_response.json()["status"] == "processing"
     assert render_calls == 0
+
+
+def test_history_export_status_poll_recovers_stale_processing_job(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    with SessionLocal() as session:
+        job = session.get(HistoryExportJob, export_id)
+        assert job is not None
+        job.status = "processing"
+        job.updated_at = datetime.now(UTC) - timedelta(minutes=10)
+        session.add(job)
+        session.commit()
+
+    status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "ready"
 
 
 def test_history_export_status_poll_marks_unexpected_renderer_errors_failed(
@@ -1316,6 +1424,65 @@ def test_history_media_resolve_asset_path_reuses_cached_window_materialization(
             window_end=HISTORY_CLIP_READY_END,
             asset_name=first_asset_name,
         )
+        provider.resolve_asset_path(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            profile="primary",
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+            asset_name="index.m3u8",
+        )
+
+    assert materialize_profile_calls == len(HISTORY_MEDIA_PROFILES)
+
+
+def test_history_media_reuses_cached_window_materialization_after_realtime_ttl_age(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+    materialize_profile_calls = 0
+    original_materialize_profile = provider._materialize_profile
+
+    def counting_materialize_profile(*args: object, **kwargs: object):
+        nonlocal materialize_profile_calls
+        materialize_profile_calls += 1
+        return original_materialize_profile(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "_materialize_profile", counting_materialize_profile)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        cache_key = provider._window_cache_key(
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        cached = provider._state_cache[cache_key]
+        provider._state_cache[cache_key] = replace(
+            cached,
+            cached_at=cached.cached_at - timedelta(seconds=provider._cache_ttl_seconds + 5),
+        )
+
         provider.resolve_asset_path(
             session,
             camera_id=camera_id,

@@ -67,7 +67,6 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         if (
             cached is not None
             and cached.signature == source_signature
-            and (now - cached.cached_at).total_seconds() < self._cache_ttl_seconds
             and self._cached_state_usable(cached.state)
         ):
             return cached.state

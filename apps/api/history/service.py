@@ -53,6 +53,16 @@ def _resolve_primary_camera(
     requested_ids = list(camera_ids or [])
     resolved_ids: list[int] = []
 
+    invalid_requested_ids = [camera_id for camera_id in requested_ids if camera_id not in camera_by_id]
+    if invalid_requested_ids:
+        invalid_tokens = ", ".join(str(camera_id) for camera_id in invalid_requested_ids)
+        if len(invalid_requested_ids) == 1:
+            raise ValueError(f"Requested history camera {invalid_tokens} is not available")
+        raise ValueError(f"Requested history cameras {invalid_tokens} are not available")
+
+    if primary_camera_id is not None and primary_camera_id not in camera_by_id:
+        raise ValueError(f"Requested primary history camera {primary_camera_id} is not available")
+
     if primary_camera_id is not None and primary_camera_id in camera_by_id:
         resolved_ids.append(primary_camera_id)
     for camera_id in requested_ids:

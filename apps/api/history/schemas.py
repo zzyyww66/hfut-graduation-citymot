@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from apps.api.results.schemas import ResultOverlayRead
+from apps.api.settings import get_settings
 
 HistoryTimelineItemKind = Literal[
     "recording_segment",
@@ -20,6 +21,31 @@ HistoryOverlayState = Literal["ready", "no_overlay", "unaligned", "degraded"]
 HistoryMediaProfile = Literal["primary", "tile"]
 HistoryExportKind = Literal["snapshot", "clip"]
 HistoryExportStatus = Literal["pending", "processing", "ready", "failed"]
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def validate_history_window(
+    start: datetime,
+    end: datetime,
+    *,
+    start_label: str = "start",
+    end_label: str = "end",
+) -> tuple[datetime, datetime]:
+    normalized_start = _normalize_utc(start)
+    normalized_end = _normalize_utc(end)
+    if normalized_start >= normalized_end:
+        raise ValueError(f"{start_label} must be before {end_label}")
+
+    max_window_seconds = get_settings().history_max_window_seconds
+    if (normalized_end - normalized_start).total_seconds() > float(max_window_seconds):
+        raise ValueError(f"History window must not exceed {max_window_seconds} seconds")
+
+    return normalized_start, normalized_end
 
 
 class HistorySelectionRead(BaseModel):
@@ -110,8 +136,12 @@ class HistoryExportJobCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_export_window(self) -> "HistoryExportJobCreate":
-        if self.window_start >= self.window_end:
-            raise ValueError("window_start must be before window_end")
+        self.window_start, self.window_end = validate_history_window(
+            self.window_start,
+            self.window_end,
+            start_label="window_start",
+            end_label="window_end",
+        )
         if self.primary_camera_id not in self.camera_ids:
             raise ValueError("primary_camera_id must be included in camera_ids")
         return self
@@ -132,4 +162,3 @@ class HistoryExportJobRead(BaseModel):
     asset: HistoryExportAssetRead | None = None
     created_at: datetime
     updated_at: datetime
-

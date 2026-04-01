@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import HTTPException, status
@@ -17,6 +18,24 @@ from apps.api.history.schemas import HistoryExportAssetRead, HistoryExportJobCre
 from apps.api.settings import get_settings
 
 LOGGER = logging.getLogger(__name__)
+MIN_HISTORY_EXPORT_PROCESSING_STALE_SECONDS = 30
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _processing_stale_after() -> timedelta:
+    settings = get_settings()
+    return timedelta(
+        seconds=max(settings.history_max_window_seconds, MIN_HISTORY_EXPORT_PROCESSING_STALE_SECONDS)
+    )
+
+
+def _processing_job_is_stale(job: HistoryExportJob) -> bool:
+    return datetime.now(UTC) - _normalize_utc(job.updated_at) >= _processing_stale_after()
 
 
 def _get_owned_job(db: Session, *, export_job_id: int, user_id: int) -> HistoryExportJob:
@@ -108,9 +127,11 @@ def process_history_export_job(
     if job.status in {"ready", "failed"}:
         return job
     if job.status == "processing":
-        return job
+        if not _processing_job_is_stale(job):
+            return job
+        LOGGER.warning("Recovering stale history export job %s last updated at %s", job.id, job.updated_at)
 
-    if job.status == "pending":
+    if job.status in {"pending", "processing"}:
         job.status = "processing"
         job.failure_reason = None
         db.add(job)
