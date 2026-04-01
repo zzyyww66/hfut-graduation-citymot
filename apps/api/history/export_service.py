@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import shutil
 import threading
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -24,6 +26,38 @@ LOGGER = logging.getLogger(__name__)
 MIN_HISTORY_EXPORT_PROCESSING_STALE_SECONDS = 30
 
 
+@dataclass
+class _ProcessingLease:
+    export_job_id: int
+    user_id: int
+    claim_token: datetime
+    export_root: Path
+    current_token: datetime = field(init=False)
+    lost: bool = field(default=False, init=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        normalized_token = _normalize_utc(self.claim_token)
+        self.claim_token = normalized_token
+        self.current_token = normalized_token
+
+    def snapshot_token(self) -> datetime:
+        with self._lock:
+            return self.current_token
+
+    def advance(self, token: datetime) -> None:
+        with self._lock:
+            self.current_token = _normalize_utc(token)
+
+    def mark_lost(self) -> None:
+        with self._lock:
+            self.lost = True
+
+    def is_lost(self) -> bool:
+        with self._lock:
+            return self.lost
+
+
 def _normalize_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
@@ -43,6 +77,29 @@ def _processing_heartbeat_interval_seconds() -> float:
 
 def _processing_job_is_stale(job: HistoryExportJob) -> bool:
     return datetime.now(UTC) - _normalize_utc(job.updated_at) >= _processing_stale_after()
+
+
+def _next_lease_token(*, previous_token: datetime | None = None) -> datetime:
+    candidate = datetime.now(UTC)
+    if previous_token is None:
+        return candidate
+
+    normalized_previous = _normalize_utc(previous_token)
+    if candidate <= normalized_previous:
+        return normalized_previous + timedelta(microseconds=1)
+    return candidate
+
+
+def _lease_token_path_component(token: datetime) -> str:
+    return _normalize_utc(token).strftime("%Y%m%dT%H%M%S.%fZ")
+
+
+def _lease_export_root(*, export_job_id: int, claim_token: datetime) -> Path:
+    return get_settings().history_exports_root / str(export_job_id) / _lease_token_path_component(claim_token)
+
+
+def _cleanup_lease_export_root(export_root: Path) -> None:
+    shutil.rmtree(export_root, ignore_errors=True)
 
 
 def _get_owned_job(db: Session, *, export_job_id: int, user_id: int) -> HistoryExportJob:
@@ -89,7 +146,7 @@ def _require_result_version_exists(db: Session, result_version_id: int | None) -
 
 
 def _claim_job_for_processing(db: Session, *, job: HistoryExportJob) -> bool:
-    claimed_at = datetime.now(UTC)
+    claimed_at = _next_lease_token(previous_token=None if job.status == "pending" else job.updated_at)
     update_filters = [HistoryExportJob.id == job.id, HistoryExportJob.requested_by_user_id == job.requested_by_user_id]
     if job.status == "pending":
         update_filters.append(HistoryExportJob.status == "pending")
@@ -114,50 +171,54 @@ def _claim_job_for_processing(db: Session, *, job: HistoryExportJob) -> bool:
     return bool(result.rowcount)
 
 
-def _refresh_processing_job_lease(*, export_job_id: int, user_id: int) -> bool:
+def _refresh_processing_job_lease(*, lease: _ProcessingLease) -> bool:
     with SessionLocal() as heartbeat_db:
-        refreshed_at = datetime.now(UTC)
+        expected_token = lease.snapshot_token()
+        refreshed_at = _next_lease_token(previous_token=expected_token)
         result = heartbeat_db.execute(
             update(HistoryExportJob)
             .where(
-                HistoryExportJob.id == export_job_id,
-                HistoryExportJob.requested_by_user_id == user_id,
+                HistoryExportJob.id == lease.export_job_id,
+                HistoryExportJob.requested_by_user_id == lease.user_id,
                 HistoryExportJob.status == "processing",
+                HistoryExportJob.updated_at == expected_token,
             )
             .values(updated_at=refreshed_at)
         )
         heartbeat_db.commit()
-        return bool(result.rowcount)
+        if result.rowcount:
+            lease.advance(refreshed_at)
+            return True
+        return False
 
 
 def _run_processing_job_heartbeat(
     *,
-    export_job_id: int,
-    user_id: int,
+    lease: _ProcessingLease,
     stop_event: threading.Event,
 ) -> None:
     interval_seconds = _processing_heartbeat_interval_seconds()
     while not stop_event.wait(interval_seconds):
         try:
-            refreshed = _refresh_processing_job_lease(export_job_id=export_job_id, user_id=user_id)
+            refreshed = _refresh_processing_job_lease(lease=lease)
         except Exception:  # pragma: no cover - defensive logging path
-            LOGGER.exception("Failed to refresh history export lease for job %s", export_job_id)
+            LOGGER.exception("Failed to refresh history export lease for job %s", lease.export_job_id)
             continue
         if not refreshed:
+            lease.mark_lost()
             return
 
 
 @contextlib.contextmanager
-def _processing_job_heartbeat(*, export_job_id: int, user_id: int):
+def _processing_job_heartbeat(*, lease: _ProcessingLease):
     stop_event = threading.Event()
     heartbeat_thread = threading.Thread(
         target=_run_processing_job_heartbeat,
         kwargs={
-            "export_job_id": export_job_id,
-            "user_id": user_id,
+            "lease": lease,
             "stop_event": stop_event,
         },
-        name=f"history-export-heartbeat-{export_job_id}",
+        name=f"history-export-heartbeat-{lease.export_job_id}",
         daemon=True,
     )
     heartbeat_thread.start()
@@ -167,7 +228,7 @@ def _processing_job_heartbeat(*, export_job_id: int, user_id: int):
         stop_event.set()
         heartbeat_thread.join(timeout=max(1.0, _processing_heartbeat_interval_seconds() * 2.0))
         if heartbeat_thread.is_alive():  # pragma: no cover - defensive logging path
-            LOGGER.warning("History export heartbeat thread did not stop cleanly for job %s", export_job_id)
+            LOGGER.warning("History export heartbeat thread did not stop cleanly for job %s", lease.export_job_id)
 
 
 def _job_to_read(
@@ -228,14 +289,63 @@ def _mark_job_failed(
     *,
     job: HistoryExportJob,
     reason: str,
+    lease: _ProcessingLease,
 ) -> HistoryExportJob:
-    job.status = "failed"
-    job.failure_reason = reason
-    job.updated_at = datetime.now(UTC)
-    db.add(job)
+    failed_at = _next_lease_token(previous_token=lease.snapshot_token())
+    result = db.execute(
+        update(HistoryExportJob)
+        .where(
+            HistoryExportJob.id == job.id,
+            HistoryExportJob.requested_by_user_id == job.requested_by_user_id,
+            HistoryExportJob.status == "processing",
+            HistoryExportJob.updated_at == lease.snapshot_token(),
+        )
+        .values(
+            status="failed",
+            failure_reason=reason,
+            updated_at=failed_at,
+        )
+    )
     db.commit()
-    db.refresh(job)
-    return job
+    if not result.rowcount:
+        lease.mark_lost()
+        _cleanup_lease_export_root(lease.export_root)
+    return _get_owned_job(db, export_job_id=job.id, user_id=job.requested_by_user_id)
+
+
+def _mark_job_ready(
+    db: Session,
+    *,
+    job: HistoryExportJob,
+    asset: HistoryExportAsset,
+    lease: _ProcessingLease,
+) -> HistoryExportJob:
+    ready_at = _next_lease_token(previous_token=lease.snapshot_token())
+    result = db.execute(
+        update(HistoryExportJob)
+        .where(
+            HistoryExportJob.id == job.id,
+            HistoryExportJob.requested_by_user_id == job.requested_by_user_id,
+            HistoryExportJob.status == "processing",
+            HistoryExportJob.updated_at == lease.snapshot_token(),
+        )
+        .values(
+            status="ready",
+            failure_reason=None,
+            updated_at=ready_at,
+        )
+    )
+    if not result.rowcount:
+        db.rollback()
+        lease.mark_lost()
+        _cleanup_lease_export_root(lease.export_root)
+        return _get_owned_job(db, export_job_id=job.id, user_id=job.requested_by_user_id)
+
+    existing_asset = _get_asset(db, export_job_id=job.id)
+    if existing_asset is None:
+        db.add(asset)
+    db.commit()
+    return _get_owned_job(db, export_job_id=job.id, user_id=job.requested_by_user_id)
 
 
 def process_history_export_job(
@@ -260,32 +370,32 @@ def process_history_export_job(
         if not claimed:
             return job
 
-    export_root = get_settings().history_exports_root / str(job.id)
-    export_root.mkdir(parents=True, exist_ok=True)
+    lease = _ProcessingLease(
+        export_job_id=job.id,
+        user_id=user_id,
+        claim_token=_normalize_utc(job.updated_at),
+        export_root=_lease_export_root(export_job_id=job.id, claim_token=job.updated_at),
+    )
+    lease.export_root.mkdir(parents=True, exist_ok=True)
 
     try:
-        with _processing_job_heartbeat(export_job_id=job.id, user_id=user_id):
+        with _processing_job_heartbeat(lease=lease):
             asset = (
-                materialize_snapshot_export(db, job=job, export_root=export_root)
+                materialize_snapshot_export(db, job=job, export_root=lease.export_root)
                 if job.export_kind == "snapshot"
-                else materialize_clip_export(db, job=job, export_root=export_root)
+                else materialize_clip_export(db, job=job, export_root=lease.export_root)
             )
     except HistoryExportRenderError as error:
-        return _mark_job_failed(db, job=job, reason=str(error))
+        return _mark_job_failed(db, job=job, reason=str(error), lease=lease)
     except Exception as error:
         LOGGER.exception("Unexpected history export renderer failure for job %s", job.id)
-        return _mark_job_failed(db, job=job, reason=str(error) or error.__class__.__name__)
+        return _mark_job_failed(db, job=job, reason=str(error) or error.__class__.__name__, lease=lease)
 
-    existing_asset = _get_asset(db, export_job_id=job.id)
-    if existing_asset is None:
-        db.add(asset)
-    job.status = "ready"
-    job.failure_reason = None
-    job.updated_at = datetime.now(UTC)
-    db.add(job)
-    db.commit()
-    db.refresh(job)
-    return job
+    if lease.is_lost():
+        _cleanup_lease_export_root(lease.export_root)
+        return _get_owned_job(db, export_job_id=job.id, user_id=user_id)
+
+    return _mark_job_ready(db, job=job, asset=asset, lease=lease)
 
 
 def get_history_export_job(

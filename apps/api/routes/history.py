@@ -28,6 +28,7 @@ from apps.api.history.service import (
     query_history_timeline,
     resolve_history_media_asset,
 )
+from apps.api.recordings.service import ensure_camera_exists
 from apps.api.history.tickets import HistoryMediaTicketPayload, decode_history_media_ticket
 from apps.api.results.schemas import ResultOverlayRead
 from apps.api.results.service import query_camera_result_overlay
@@ -173,6 +174,10 @@ def get_history_overlay(
     except ValueError as error:
         raise _invalid_window(error) from error
     _require_result_version_exists(db, result_version_id)
+    try:
+        ensure_camera_exists(db, camera_id)
+    except ValueError as error:
+        raise _not_found(error) from error
     return query_camera_result_overlay(
         db,
         camera_id,

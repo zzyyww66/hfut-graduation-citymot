@@ -57,6 +57,22 @@ def _coerce_datetime_claim(value: object, *, claim_name: str) -> datetime:
     return _normalize_utc(parsed)
 
 
+def history_media_ticket_expires_at(
+    *,
+    window_start: datetime,
+    window_end: datetime,
+    issued_at: datetime | None = None,
+) -> datetime:
+    settings = get_settings()
+    resolved_issued_at = datetime.now(UTC) if issued_at is None else _normalize_utc(issued_at)
+    window_duration_seconds = max(
+        int((_normalize_utc(window_end) - _normalize_utc(window_start)).total_seconds()),
+        0,
+    )
+    ttl_seconds = max(settings.history_max_window_seconds, window_duration_seconds)
+    return resolved_issued_at + timedelta(seconds=ttl_seconds)
+
+
 def issue_history_media_ticket(
     *,
     user_id: int,
@@ -64,12 +80,17 @@ def issue_history_media_ticket(
     profile: str,
     window_start: datetime,
     window_end: datetime,
+    issued_at: datetime | None = None,
 ) -> str:
     if profile not in HISTORY_MEDIA_PROFILES:
         raise ValueError(f"Unsupported history media profile: {profile}")
 
-    settings = get_settings()
-    now = datetime.now(UTC)
+    now = datetime.now(UTC) if issued_at is None else _normalize_utc(issued_at)
+    expires_at = history_media_ticket_expires_at(
+        window_start=window_start,
+        window_end=window_end,
+        issued_at=now,
+    )
     payload = {
         "sub": str(user_id),
         "aud": HISTORY_MEDIA_TICKET_AUDIENCE,
@@ -79,7 +100,7 @@ def issue_history_media_ticket(
         "window_end": _normalize_utc(window_end).isoformat(),
         "jti": uuid4().hex,
         "iat": now,
-        "exp": now + timedelta(seconds=settings.realtime_media_ticket_ttl_seconds),
+        "exp": expires_at,
     }
     return jwt.encode(payload, _secret(), algorithm=_algorithm())
 
@@ -115,6 +136,6 @@ __all__ = [
     "HISTORY_MEDIA_TICKET_AUDIENCE",
     "HistoryMediaTicketPayload",
     "decode_history_media_ticket",
+    "history_media_ticket_expires_at",
     "issue_history_media_ticket",
 ]
-

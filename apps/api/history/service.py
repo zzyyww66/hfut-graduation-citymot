@@ -18,7 +18,7 @@ from apps.api.history.schemas import (
     HistoryWorkspaceDetailSummaryRead,
     HistoryWorkspaceSnapshotRead,
 )
-from apps.api.history.tickets import issue_history_media_ticket
+from apps.api.history.tickets import history_media_ticket_expires_at, issue_history_media_ticket
 from apps.api.recordings.service import build_recording_gaps, ensure_camera_exists, list_recording_segments
 from apps.api.results.schemas import ResultOverlayRead
 from apps.api.results.service import query_camera_result_coverage, query_camera_result_overlay
@@ -300,14 +300,19 @@ def _build_media_descriptor(
     window_end: datetime,
     ready: bool,
 ) -> HistoryMediaDescriptorRead:
-    settings = get_settings()
-    expires_at = datetime.now(UTC) + timedelta(seconds=settings.realtime_media_ticket_ttl_seconds)
+    issued_at = datetime.now(UTC)
+    expires_at = history_media_ticket_expires_at(
+        window_start=window_start,
+        window_end=window_end,
+        issued_at=issued_at,
+    )
     ticket = issue_history_media_ticket(
         user_id=user_id,
         camera_id=camera_id,
         profile=profile,
         window_start=window_start,
         window_end=window_end,
+        issued_at=issued_at,
     )
     return HistoryMediaDescriptorRead(
         camera_id=camera_id,

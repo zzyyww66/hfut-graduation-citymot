@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import cv2
 import jwt
@@ -720,6 +721,27 @@ def test_history_read_endpoints_reject_unknown_result_version(
     assert response.json()["detail"] == f"Result version {invalid_result_version_id} does not exist"
 
 
+def test_history_overlay_returns_404_for_unknown_camera(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+    invalid_camera_id = camera_id + 10_000
+
+    response = client.get(
+        f"/api/v1/history/cameras/{invalid_camera_id}/overlay",
+        headers=headers,
+        params={
+            "start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "end": _format_api_datetime(HISTORY_CLIP_READY_END),
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == f"Camera {invalid_camera_id} does not exist"
+
+
 @pytest.mark.parametrize("endpoint", ["timeline", "overlay"])
 def test_history_read_endpoints_reject_windows_longer_than_configured_max(
     monkeypatch: pytest.MonkeyPatch,
@@ -818,6 +840,40 @@ def test_history_media_playlist_rejects_expired_ticket_and_workspace_refresh_ret
 
     assert refreshed_playlist_url != first_playlist_url
     assert parse_qs(urlparse(refreshed_playlist_url).query)["ticket"][0]
+
+
+def test_history_media_segments_remain_fetchable_after_short_realtime_ticket_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_MEDIA_TICKET_TTL_SECONDS", "1")
+    monkeypatch.setenv("CITYMOT_HISTORY_DEFAULT_WINDOW_SECONDS", "4")
+    monkeypatch.setenv("CITYMOT_HISTORY_MAX_WINDOW_SECONDS", "4")
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    workspace_response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", _format_api_datetime(HISTORY_ANCHOR_AT))],
+    )
+    assert workspace_response.status_code == 200
+
+    playlist_url = workspace_response.json()["primary_channel"]["media"]["playlist_url"]
+    playlist_response = client.get(playlist_url)
+    assert playlist_response.status_code == 200
+
+    first_segment_url = next(
+        line.strip()
+        for line in playlist_response.text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+
+    time.sleep(2.1)
+
+    segment_response = client.get(urljoin(playlist_url, first_segment_url))
+    assert segment_response.status_code == 200
+    assert segment_response.content
 
 
 def test_history_workspace_handoff_params_do_not_bypass_history_view_permission(
@@ -1379,6 +1435,108 @@ def test_history_export_status_poll_keeps_processing_lease_fresh_while_renderer_
     assert thread_statuses.get("first") == "ready"
 
 
+def test_history_export_reclaimed_stale_worker_cannot_overwrite_new_owner_asset(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    with SessionLocal() as session:
+        job = session.get(HistoryExportJob, export_id)
+        assert job is not None
+        user_id = job.requested_by_user_id
+
+    render_started = threading.Event()
+    second_render_finished = threading.Event()
+    allow_first_finish = threading.Event()
+    render_lock = threading.Lock()
+    render_calls = 0
+    thread_errors: list[BaseException] = []
+
+    monkeypatch.setattr(history_export_service, "_processing_heartbeat_interval_seconds", lambda: 60.0, raising=False)
+    monkeypatch.setattr(history_export_service, "_processing_job_is_stale", lambda job: True)
+
+    def deterministic_renderer(*args: object, **kwargs: object) -> HistoryExportAsset:
+        nonlocal render_calls
+        job = kwargs["job"]
+        export_root = kwargs["export_root"]
+        with render_lock:
+            render_calls += 1
+            call_number = render_calls
+
+        asset_path = export_root / "shared-render.jpg"
+        if call_number == 1:
+            render_started.set()
+            assert second_render_finished.wait(timeout=5.0)
+            assert allow_first_finish.wait(timeout=5.0)
+            asset_bytes = b"stale-owner"
+        else:
+            asset_bytes = b"reclaimed-owner"
+            second_render_finished.set()
+        asset_path.write_bytes(asset_bytes)
+        return HistoryExportAsset(
+            export_job_id=job.id,
+            storage_path=str(asset_path),
+            file_name=asset_path.name,
+            content_type="image/jpeg",
+            file_size_bytes=len(asset_bytes),
+            checksum=str(call_number) * 64,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+
+    monkeypatch.setattr(history_export_service, "materialize_snapshot_export", deterministic_renderer)
+
+    def poll_job() -> None:
+        try:
+            with SessionLocal() as session:
+                history_export_service.process_history_export_job(
+                    session,
+                    export_job_id=export_id,
+                    user_id=user_id,
+                )
+        except BaseException as error:  # pragma: no cover - assertion surface for thread failures
+            thread_errors.append(error)
+
+    original_worker = threading.Thread(target=poll_job)
+    reclaimed_worker = threading.Thread(target=poll_job)
+
+    original_worker.start()
+    assert render_started.wait(timeout=2.0)
+
+    reclaimed_worker.start()
+    reclaimed_worker.join(timeout=2.0)
+    assert not reclaimed_worker.is_alive()
+
+    allow_first_finish.set()
+    original_worker.join(timeout=2.0)
+
+    assert not original_worker.is_alive()
+    assert thread_errors == []
+    assert render_calls == 2
+
+    asset_response = client.get(f"/api/v1/history/exports/{export_id}/asset", headers=headers)
+    assert asset_response.status_code == 200
+    assert asset_response.content == b"reclaimed-owner"
+
+
 def test_history_export_status_poll_recovers_stale_processing_job(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1906,3 +2064,52 @@ def test_history_media_reuses_cached_window_materialization_after_realtime_ttl_a
         )
 
     assert materialize_profile_calls == len(HISTORY_MEDIA_PROFILES)
+
+
+def test_history_media_primary_profile_survives_tile_profile_materialization_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+    original_materialize_profile = provider._materialize_profile
+
+    def fail_tile_profile(*args: object, **kwargs: object):
+        if kwargs["profile"] == "tile":
+            raise RuntimeError("forced tile profile failure")
+        return original_materialize_profile(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "_materialize_profile", fail_tile_profile)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+
+        assert state.profiles["primary"].status == "ready"
+        assert state.profiles["tile"].status == "degraded"
+
+        playlist_path = provider.resolve_asset_path(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            profile="primary",
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+            asset_name="index.m3u8",
+        )
+
+    assert playlist_path.exists()

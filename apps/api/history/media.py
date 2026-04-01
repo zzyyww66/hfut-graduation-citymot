@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +18,8 @@ from apps.api.realtime.media import (
     _OutputSegment,
     _SourceSegment,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
@@ -104,14 +107,32 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
             existing_asset_sequences=prior_asset_sequences,
             next_sequence_number=next_sequence_number,
         )
-        profiles = {
-            profile: self._materialize_profile(
-                profile_root=stream_root / profile,
-                profile=profile,
-                output_segments=output_segments,
-            )
-            for profile in HISTORY_MEDIA_PROFILES
-        }
+        profiles: dict[str, RealtimeHlsProfileState] = {}
+        errors: list[str] = []
+        for profile in HISTORY_MEDIA_PROFILES:
+            profile_root = stream_root / profile
+            try:
+                profiles[profile] = self._materialize_profile(
+                    profile_root=profile_root,
+                    profile=profile,
+                    output_segments=output_segments,
+                )
+            except (OSError, RuntimeError) as error:
+                LOGGER.exception(
+                    "Failed to materialize history %s HLS for camera %s window %s - %s",
+                    profile,
+                    camera_id,
+                    normalized_start,
+                    normalized_end,
+                )
+                profiles[profile] = RealtimeHlsProfileState(
+                    profile=profile,
+                    status="degraded",
+                    playlist_path=profile_root / "index.m3u8",
+                    asset_names=(),
+                    error=str(error),
+                )
+                errors.append(str(error))
         latest_segment_end = max(
             (self._normalize_utc(segment.row.end_timestamp) for segment in source_segments),
             default=None,
@@ -123,7 +144,7 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
             stream_root=stream_root,
             profiles=profiles,
             latest_segment_end=latest_segment_end,
-            error=None,
+            error="; ".join(errors) if errors else None,
         )
         self._state_cache[cache_key] = _CachedMaterialization(
             signature=source_signature,
