@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from fastapi import HTTPException, status
@@ -14,6 +15,8 @@ from apps.api.history.export_rendering import (
 )
 from apps.api.history.schemas import HistoryExportAssetRead, HistoryExportJobCreate, HistoryExportJobRead
 from apps.api.settings import get_settings
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _get_owned_job(db: Session, *, export_job_id: int, user_id: int) -> HistoryExportJob:
@@ -81,6 +84,20 @@ def create_history_export_job(
     return _job_to_read(job)
 
 
+def _mark_job_failed(
+    db: Session,
+    *,
+    job: HistoryExportJob,
+    reason: str,
+) -> HistoryExportJob:
+    job.status = "failed"
+    job.failure_reason = reason
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
+
+
 def process_history_export_job(
     db: Session,
     *,
@@ -89,6 +106,8 @@ def process_history_export_job(
 ) -> HistoryExportJob:
     job = _get_owned_job(db, export_job_id=export_job_id, user_id=user_id)
     if job.status in {"ready", "failed"}:
+        return job
+    if job.status == "processing":
         return job
 
     if job.status == "pending":
@@ -108,12 +127,10 @@ def process_history_export_job(
             else materialize_clip_export(db, job=job, export_root=export_root)
         )
     except HistoryExportRenderError as error:
-        job.status = "failed"
-        job.failure_reason = str(error)
-        db.add(job)
-        db.commit()
-        db.refresh(job)
-        return job
+        return _mark_job_failed(db, job=job, reason=str(error))
+    except Exception as error:
+        LOGGER.exception("Unexpected history export renderer failure for job %s", job.id)
+        return _mark_job_failed(db, job=job, reason=str(error) or error.__class__.__name__)
 
     existing_asset = _get_asset(db, export_job_id=job.id)
     if existing_asset is None:
@@ -154,4 +171,3 @@ def resolve_history_export_asset(
     if not asset_path.exists() or not asset_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export asset not found")
     return asset_path, asset.content_type
-

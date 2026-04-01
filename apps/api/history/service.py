@@ -184,11 +184,15 @@ def query_history_timeline(
     items: list[HistoryTimelineItemRead] = []
     for segment in segments:
         if segment.status == "finalized" and segment.integrity_flag == "ok":
+            segment_start = max(_normalize_utc(segment.start_timestamp), normalized_start)
+            segment_end = min(_normalize_utc(segment.end_timestamp), normalized_end)
+            if segment_start >= segment_end:
+                continue
             items.append(
                 HistoryTimelineItemRead(
                     kind="recording_segment",
-                    start_timestamp=_normalize_utc(segment.start_timestamp),
-                    end_timestamp=_normalize_utc(segment.end_timestamp),
+                    start_timestamp=segment_start,
+                    end_timestamp=segment_end,
                     label="Recording coverage",
                 )
             )

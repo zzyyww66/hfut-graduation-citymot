@@ -16,6 +16,8 @@ from sqlalchemy import create_engine, inspect, select
 
 from apps.api.db.models import Camera, HistoryExportAsset, HistoryExportJob, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal
+from apps.api.history import HISTORY_MEDIA_PROFILES
+from apps.api.history import export_service as history_export_service
 from apps.api.history.media import HistorySegmentHlsProvider
 from apps.api.settings import get_settings
 from apps.api.history.tickets import decode_history_media_ticket
@@ -121,6 +123,20 @@ def _write_segment_frames(
     (segment_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
 
+def _read_video_duration_seconds(video_path: Path) -> float:
+    capture = cv2.VideoCapture(str(video_path))
+    try:
+        assert capture.isOpened()
+        frame_count = int(round(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
+    finally:
+        capture.release()
+
+    assert frame_count > 0
+    assert fps > 0
+    return frame_count / fps
+
+
 def _replace_camera_recordings(
     tmp_path: Path,
     *,
@@ -197,6 +213,62 @@ def _replace_camera_recordings_with_specs(
                     fps=1.0,
                     frame_count=frame_count,
                     duration_seconds=max((end_timestamp - start_timestamp).total_seconds(), 1.0),
+                    status="finalized",
+                    integrity_flag="ok",
+                )
+            )
+
+        session.commit()
+
+
+def _replace_camera_recordings_with_render_specs(
+    tmp_path: Path,
+    *,
+    camera_id: int,
+    segment_specs: list[tuple[int, int, datetime, datetime, int, float]],
+) -> None:
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        existing_segments = session.scalars(
+            select(RecordingSegment).where(RecordingSegment.camera_id == camera_id)
+        ).all()
+        for segment in existing_segments:
+            session.delete(segment)
+        session.flush()
+
+        for stream_session_id, segment_index, start_timestamp, end_timestamp, frame_count, fps in segment_specs:
+            segment_dir = (
+                tmp_path
+                / "history-recordings"
+                / camera.slug
+                / str(stream_session_id)
+                / f"segment-{segment_index:06d}"
+            )
+            _write_segment_frames(
+                segment_dir,
+                camera_id=camera_id,
+                stream_session_id=stream_session_id,
+                segment_index=segment_index,
+                start_timestamp=start_timestamp,
+                end_timestamp=end_timestamp,
+                frame_count=frame_count,
+                fps=fps,
+            )
+            session.add(
+                RecordingSegment(
+                    camera_id=camera_id,
+                    stream_session_id=stream_session_id,
+                    segment_index=segment_index,
+                    start_timestamp=start_timestamp,
+                    end_timestamp=end_timestamp,
+                    local_path=str(segment_dir),
+                    container="jpeg_sequence",
+                    codec="jpeg",
+                    fps=fps,
+                    frame_count=frame_count,
+                    duration_seconds=max((end_timestamp - start_timestamp).total_seconds(), 0.001),
                     status="finalized",
                     integrity_flag="ok",
                 )
@@ -546,6 +618,33 @@ def test_history_workspace_defaults_when_handoff_params_are_missing(
     assert body["selection"]["anchor_at"].endswith("Z")
 
 
+def test_history_timeline_clips_recording_items_to_requested_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+    window_start = HISTORY_BASE + timedelta(seconds=10)
+    window_end = HISTORY_BASE + timedelta(seconds=12)
+
+    response = client.get(
+        f"/api/v1/history/cameras/{camera_id}/timeline",
+        headers=headers,
+        params={
+            "start": _format_api_datetime(window_start),
+            "end": _format_api_datetime(window_end),
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "result_version_id": str(result_version_id),
+        },
+    )
+
+    assert response.status_code == 200
+    recording_items = [item for item in response.json()["items"] if item["kind"] == "recording_segment"]
+    assert len(recording_items) == 1
+    assert recording_items[0]["start_timestamp"] == _format_api_datetime(window_start)
+    assert recording_items[0]["end_timestamp"] == _format_api_datetime(window_end)
+
+
 def test_history_media_playlist_requires_scoped_ticket(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -750,6 +849,142 @@ def test_history_clip_export_job_reads_ready_with_protected_clip_download(
     assert asset_response.content
 
 
+def test_history_clip_export_preserves_source_fps_for_duration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    clip_start = HISTORY_BASE + timedelta(seconds=10)
+    clip_end = HISTORY_BASE + timedelta(seconds=11)
+    _replace_camera_recordings_with_render_specs(
+        tmp_path,
+        camera_id=camera_id,
+        segment_specs=[(stream_session_id, 0, clip_start, clip_end, 10, 10.0)],
+    )
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "clip",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(clip_start + timedelta(milliseconds=500)),
+            "window_start": _format_api_datetime(clip_start),
+            "window_end": _format_api_datetime(clip_end),
+            "include_overlays": False,
+        },
+    )
+
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+    status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "ready"
+
+    with SessionLocal() as session:
+        asset = session.scalar(select(HistoryExportAsset).where(HistoryExportAsset.export_job_id == export_id))
+        assert asset is not None
+        duration_seconds = _read_video_duration_seconds(Path(asset.storage_path))
+
+    assert duration_seconds == pytest.approx(1.0, abs=0.25)
+
+
+def test_history_export_status_poll_is_idempotent_while_processing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    with SessionLocal() as session:
+        job = session.get(HistoryExportJob, export_id)
+        assert job is not None
+        job.status = "processing"
+        session.add(job)
+        session.commit()
+
+    render_calls = 0
+
+    def fail_if_rendered(*args: object, **kwargs: object) -> HistoryExportAsset:
+        nonlocal render_calls
+        render_calls += 1
+        raise AssertionError("renderer should not be called while a job is already processing")
+
+    monkeypatch.setattr(history_export_service, "materialize_snapshot_export", fail_if_rendered)
+
+    status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "processing"
+    assert render_calls == 0
+
+
+def test_history_export_status_poll_marks_unexpected_renderer_errors_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    def raise_unexpected_renderer_error(*args: object, **kwargs: object) -> HistoryExportAsset:
+        raise RuntimeError("unexpected renderer failure")
+
+    monkeypatch.setattr(
+        history_export_service,
+        "materialize_snapshot_export",
+        raise_unexpected_renderer_error,
+    )
+
+    status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+
+    assert status_response.status_code == 200
+    body = status_response.json()
+    assert body["status"] == "failed"
+    assert "unexpected renderer failure" in str(body["failure_reason"])
+
+    with SessionLocal() as session:
+        job = session.get(HistoryExportJob, export_id)
+        assert job is not None
+        assert job.status == "failed"
+        assert "unexpected renderer failure" in str(job.failure_reason)
+
+
 def test_history_export_job_records_failure_reason_for_partial_gap_clip_window(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -807,6 +1042,41 @@ def test_history_snapshot_export_fails_when_anchor_is_inside_playback_gap(
     assert status_response.status_code == 200
     assert status_response.json()["status"] == "failed"
     assert "gap" in status_response.json()["failure_reason"].lower()
+
+
+def test_history_snapshot_export_requires_anchor_frame_within_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    sparse_start = HISTORY_BASE + timedelta(seconds=10)
+    sparse_end = HISTORY_BASE + timedelta(seconds=18)
+    _replace_camera_recordings_with_render_specs(
+        tmp_path,
+        camera_id=camera_id,
+        segment_specs=[(stream_session_id, 0, sparse_start, sparse_end, 2, 0.25)],
+    )
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(sparse_start + timedelta(seconds=2)),
+            "window_start": _format_api_datetime(sparse_start),
+            "window_end": _format_api_datetime(sparse_end),
+            "include_overlays": False,
+        },
+    )
+
+    assert response.status_code == 202
+    status_response = client.get(f"/api/v1/history/exports/{response.json()['id']}", headers=headers)
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "failed"
+    assert "anchor frame" in status_response.json()["failure_reason"].lower()
 
 
 def test_history_media_playlist_includes_segments_across_stream_restart_boundary(
@@ -988,3 +1258,73 @@ def test_history_media_materializes_distinct_subsecond_windows_to_distinct_roots
     assert first_playlist_path.read_text(encoding="utf-8") == first_playlist_body
     assert _playlist_total_duration_seconds(first_playlist_body) == pytest.approx(0.3)
     assert _playlist_total_duration_seconds(second_playlist_body) == pytest.approx(0.4)
+
+
+def test_history_media_resolve_asset_path_reuses_cached_window_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+    materialize_profile_calls = 0
+    original_materialize_profile = provider._materialize_profile
+
+    def counting_materialize_profile(*args: object, **kwargs: object):
+        nonlocal materialize_profile_calls
+        materialize_profile_calls += 1
+        return original_materialize_profile(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "_materialize_profile", counting_materialize_profile)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        assert state.profiles["primary"].status == "ready"
+        assert state.profiles["primary"].asset_names
+        first_asset_name = state.profiles["primary"].asset_names[0]
+
+        provider.resolve_asset_path(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            profile="primary",
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+            asset_name="index.m3u8",
+        )
+        provider.resolve_asset_path(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            profile="primary",
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+            asset_name=first_asset_name,
+        )
+        provider.resolve_asset_path(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            profile="primary",
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+            asset_name="index.m3u8",
+        )
+
+    assert materialize_profile_calls == len(HISTORY_MEDIA_PROFILES)

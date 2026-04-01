@@ -16,6 +16,7 @@ from apps.api.results.service import query_camera_result_overlay
 from apps.api.settings import get_settings
 
 OVERLAY_FRAME_TOLERANCE = timedelta(milliseconds=500)
+SNAPSHOT_ANCHOR_FRAME_TOLERANCE = timedelta(milliseconds=500)
 
 
 class HistoryExportRenderError(RuntimeError):
@@ -59,7 +60,7 @@ def _segment_history_frames(
     normalized_start = _normalize_utc(window_start)
     normalized_end = _normalize_utc(window_end)
     segment_start = _normalize_utc(segment.start_timestamp)
-    frame_interval_seconds = 1.0 / max(float(segment.fps), 1.0)
+    frame_interval_seconds = 1.0 / max(float(segment.fps), 1e-6)
 
     frame_sources: list[HistoryFrameSource] = []
     for frame_index, frame_path in enumerate(frame_paths):
@@ -102,6 +103,7 @@ def select_nearest_history_frame(
     anchor_at: datetime,
     window_start: datetime,
     window_end: datetime,
+    tolerance: timedelta = SNAPSHOT_ANCHOR_FRAME_TOLERANCE,
 ) -> HistoryFrameSource | None:
     normalized_anchor = _normalize_utc(anchor_at)
     normalized_start = _normalize_utc(window_start)
@@ -126,10 +128,49 @@ def select_nearest_history_frame(
         )
     if not frame_sources:
         return None
-    return min(
+    nearest_frame_source = min(
         frame_sources,
         key=lambda frame_source: abs((frame_source.timestamp - normalized_anchor).total_seconds()),
     )
+    delta_seconds = abs((nearest_frame_source.timestamp - normalized_anchor).total_seconds())
+    if delta_seconds > tolerance.total_seconds():
+        return None
+    return nearest_frame_source
+
+
+def anchor_has_recording_coverage(
+    db: Session,
+    *,
+    camera_id: int,
+    anchor_at: datetime,
+) -> bool:
+    normalized_anchor = _normalize_utc(anchor_at)
+    epsilon = timedelta(microseconds=1)
+    for segment in list_recording_segments(
+        db,
+        camera_id=camera_id,
+        start=normalized_anchor - epsilon,
+        end=normalized_anchor + epsilon,
+    ):
+        if segment.status != "finalized" or segment.integrity_flag != "ok":
+            continue
+        if _timestamp_in_range(
+            normalized_anchor,
+            start=_normalize_utc(segment.start_timestamp),
+            end=_normalize_utc(segment.end_timestamp),
+        ):
+            return True
+    return False
+
+
+def _clip_export_framerate(
+    *,
+    frame_count: int,
+    window_start: datetime,
+    window_end: datetime,
+) -> float:
+    window_duration_seconds = max((_normalize_utc(window_end) - _normalize_utc(window_start)).total_seconds(), 0.001)
+    return max(frame_count / window_duration_seconds, 1e-6)
 
 
 def clip_window_overlaps_gap(
@@ -231,6 +272,10 @@ def materialize_snapshot_export(
         window_end=job.window_end,
     )
     if frame_source is None:
+        if anchor_has_recording_coverage(db, camera_id=job.primary_camera_id, anchor_at=job.anchor_at):
+            raise HistoryExportRenderError(
+                "No recorded anchor frame exists within 0.5s of the requested snapshot time."
+            )
         raise HistoryExportRenderError("Requested snapshot range falls inside a playback gap.")
 
     overlay_frame = None
@@ -307,6 +352,11 @@ def materialize_clip_export(
         )
 
     asset_path = export_root / f"history-export-{job.id}-clip.mp4"
+    export_framerate = _clip_export_framerate(
+        frame_count=len(frame_sources),
+        window_start=job.window_start,
+        window_end=job.window_end,
+    )
     command = [
         "ffmpeg",
         "-hide_banner",
@@ -314,7 +364,7 @@ def materialize_clip_export(
         "error",
         "-y",
         "-framerate",
-        "1",
+        f"{export_framerate:.6f}",
         "-i",
         str(frame_root / "frame-%06d.jpg"),
         "-an",
