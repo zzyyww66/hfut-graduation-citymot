@@ -4,9 +4,9 @@
 
 **Goal:** Build the Phase 7 `/history` workspace with time-aligned single-camera playback, synchronized multi-camera replay, explicit gap/result timeline semantics, and platform-managed snapshot/clip export.
 
-**Architecture:** Extend the Phase 6 cumulative codebase with a dedicated `apps/api/history` backend boundary and a dedicated `apps/web/src/history` frontend boundary. Reuse Phase 4 recording coverage, Phase 5 results/overlays, and Phase 6 ticketed HLS delivery; add only the minimum new persistence required for export jobs/assets.
+**Architecture:** Extend the Phase 6 cumulative codebase with a dedicated `apps/api/history` backend boundary and a dedicated `apps/web/src/history` frontend boundary. Reuse Phase 4 recording coverage, Phase 5 results/overlays, and Phase 6 ticketed HLS delivery; add only the minimum new persistence required for export jobs/assets. Keep exports behind a real create/status/asset contract, render real snapshot/clip files from recorded frames, and make timeline + channel state derivation anchor-aware instead of window-global.
 
-**Tech Stack:** FastAPI, SQLAlchemy, Alembic, Pydantic, React 18, TypeScript, Vite/Vitest, pytest
+**Tech Stack:** FastAPI, SQLAlchemy, Alembic, Pydantic, React 18, TypeScript, Vite/Vitest, pytest, OpenCV, ffmpeg
 
 ---
 
@@ -15,6 +15,12 @@
 **Source spec:** `docs/superpowers/specs/2026-04-01-phase-7-historical-playback-synchronized-replay-design.md`
 
 **Target slice:** `Phase 7 Historical Playback and Synchronized Replay`
+
+**Implementation baseline:** Start from `.worktrees/phase-6-realtime-monitoring-dashboard` or an explicitly equivalent cumulative Phase 1-6 branch/worktree that already contains the approved Phase 6 code and documents. This execution worktree is expected to be branched from that cumulative baseline, not from the top-level workspace branch.
+
+**RBAC reuse note:** Reuse the existing cumulative `history:view` permission and `history` shell section already present in the cumulative baseline (`apps/api/bootstrap/seed_rbac.py`, `apps/api/auth/service.py`, existing Phase 6 auth/runtime tests). Phase 7 does not introduce a new permission name; it applies the existing one to the new history routes and export boundary.
+
+**Recording storage prerequisite:** Reuse the Phase 4 recording-segment storage locator already persisted in the cumulative baseline (`recording_segments.local_path`). Phase 7 export rendering may read recorded frames only through that persisted segment contract and the existing recording/media boundaries; it must not invent a second raw-file discovery path.
 
 **Locked requirements:**
 
@@ -63,9 +69,9 @@
 ### Backend create
 
 - `apps/api/history/__init__.py`
-  - Phase 7 constants for export kinds/statuses, media profiles, and timeline item kinds.
+  - Phase 7 constants for export kinds/statuses, media profiles, channel states, overlay states, and timeline item kinds.
 - `apps/api/history/schemas.py`
-  - Pydantic request/response models for workspace bootstrap, timeline items, media descriptors, overlay reads, and export jobs/assets.
+  - Pydantic request/response models for workspace bootstrap, primary/secondary channels, detail summaries, timeline items, media descriptors, overlays, and export jobs/assets.
 - `apps/api/history/tickets.py`
   - Signed ticket issue/decode helpers for history HLS media access.
 - `apps/api/history/media.py`
@@ -73,40 +79,47 @@
 - `apps/api/history/provider.py`
   - `get_history_media_provider()` accessor and `HistoryMediaProvider` protocol.
 - `apps/api/history/service.py`
-  - History workspace composition, timeline assembly, overlay window wrapping, and media descriptor generation.
+  - History workspace composition, anchor-aware channel-state derivation, timeline assembly, detail-summary creation, overlay reads, and media descriptor generation.
+- `apps/api/history/export_rendering.py`
+  - Real snapshot and clip materialization from recording frames plus optional overlay drawing.
 - `apps/api/history/export_service.py`
-  - Export job lifecycle, snapshot/clip asset creation, and protected asset resolution.
+  - Export job lifecycle, pending/processing/ready/failed transitions, status polling, and protected asset resolution.
 - `apps/api/routes/history.py`
-  - FastAPI routes for workspace, timeline, overlay, media, export status, and export download.
+  - FastAPI routes for workspace, timeline, overlay, media, export creation, export status, and export download.
 - `apps/api/db/models/history.py`
   - `HistoryExportJob` and `HistoryExportAsset` ORM models.
 - `alembic/versions/20260401_0011_phase7_history_exports.py`
   - Migration for Phase 7 export persistence.
 - `tests/system/test_history_api.py`
-  - Backend/system tests for workspace bootstrapping, gaps, ticketed media, exports, and protected asset access.
+  - Backend/system tests for workspace bootstrapping, anchor-aware states, ticketed media, export success/failure, and protected asset access.
+
+### Frontend create
+
 - `apps/web/src/history/types.ts`
-  - TypeScript types for history workspace, timeline, media, overlays, and export jobs.
+  - TypeScript types for history workspace, channels, detail summary, timelines, media, overlays, and export jobs/assets.
 - `apps/web/src/history/historyApi.ts`
-  - Frontend fetch helpers for Phase 7 history endpoints.
+  - Frontend fetch helpers for Phase 7 history endpoints and export download.
 - `apps/web/src/history/HistoryTimeline.tsx`
-  - Layered timeline renderer for recording coverage, gaps, and result coverage.
+  - Layered timeline renderer for recording coverage, playback gaps, result coverage, and the current anchor marker.
 - `apps/web/src/history/HistorySelectionBar.tsx`
-  - Camera-selection and anchor controls that keep synchronized replay centered on one shared time anchor.
+  - Camera-selection, single-vs-synchronized mode, and anchor controls that keep synchronized replay centered on one shared time anchor.
 - `apps/web/src/history/HistoryPlaybackPanel.tsx`
   - Primary/secondary history playback card using existing `HlsVideo` and `RealtimeOverlayLayer`.
+- `apps/web/src/history/HistoryDetailSummary.tsx`
+  - Selected-window and selected-primary summary region for local states and anchor context.
 - `apps/web/src/history/HistoryExportPanel.tsx`
-  - Basic export controls and last-job status display.
+  - Basic export controls and last-job status display for polling-based platform jobs.
 - `apps/web/src/pages/HistoryPage.tsx`
   - `/history` page implementation.
 - `apps/web/src/pages/HistoryPage.test.tsx`
-  - Frontend tests for handoff bootstrap, shared-anchor behavior, gap states, and export UX.
+  - Frontend tests for handoff bootstrap, timeline layers, shared-anchor behavior, local replay states, detail summaries, and export UX.
 
 ### Backend modify
 
 - `apps/api/db/models/__init__.py`
   - Export the new history ORM models.
 - `apps/api/settings.py`
-  - Add Phase 7 defaults for history exports and replay window bounds.
+  - Add Phase 7 defaults for history exports, replay window bounds, and export asset TTL.
 - `apps/api/main.py`
   - Register the history router.
 - `tests/system/test_settings.py`
@@ -119,7 +132,7 @@
 - `apps/web/src/layout/AppShell.tsx`
   - Update the history section copy so it describes the real Phase 7 workspace and preserves Phase 8 as future work.
 - `apps/web/src/styles.css`
-  - Add Phase 7 history layout, timeline, playback, and export styles.
+  - Add Phase 7 history layout, timeline, anchor marker, playback, detail, and export styles.
 - `apps/web/src/App.test.tsx`
   - Update any route-level expectations that still assume `/history` is only a placeholder.
 
@@ -143,6 +156,7 @@ def test_phase_seven_history_settings_defaults(monkeypatch, tmp_path) -> None:
     monkeypatch.delenv("CITYMOT_HISTORY_EXPORTS_ROOT", raising=False)
     monkeypatch.delenv("CITYMOT_HISTORY_DEFAULT_WINDOW_SECONDS", raising=False)
     monkeypatch.delenv("CITYMOT_HISTORY_MAX_WINDOW_SECONDS", raising=False)
+    monkeypatch.delenv("CITYMOT_HISTORY_EXPORT_ASSET_TTL_SECONDS", raising=False)
     monkeypatch.chdir(tmp_path)
 
     settings = Settings(_env_file=None)
@@ -150,6 +164,7 @@ def test_phase_seven_history_settings_defaults(monkeypatch, tmp_path) -> None:
     assert settings.history_exports_root == Path("runtime/history/exports")
     assert settings.history_default_window_seconds == 30
     assert settings.history_max_window_seconds == 300
+    assert settings.history_export_asset_ttl_seconds == 3600
 
 
 # tests/system/test_history_api.py
@@ -172,7 +187,7 @@ uv run pytest tests/system/test_history_api.py -k history_export_models_are_regi
 
 Expected:
 
-- `tests/system/test_settings.py` fails with `AttributeError: 'Settings' object has no attribute 'history_exports_root'`
+- `tests/system/test_settings.py` fails with `AttributeError: 'Settings' object has no attribute 'history_export_asset_ttl_seconds'`
 - `tests/system/test_history_api.py` fails with `ImportError` for `HistoryExportJob` / `HistoryExportAsset`
 
 - [ ] **Step 3: Add Phase 7 constants, settings, ORM models, and the migration**
@@ -182,6 +197,8 @@ Expected:
 HISTORY_EXPORT_KINDS = ("snapshot", "clip")
 HISTORY_EXPORT_STATUSES = ("pending", "processing", "ready", "failed")
 HISTORY_MEDIA_PROFILES = ("primary", "tile")
+HISTORY_CHANNEL_STATES = ("ready", "gap", "no_overlay", "degraded")
+HISTORY_OVERLAY_STATES = ("ready", "no_overlay", "unaligned", "degraded")
 HISTORY_TIMELINE_ITEM_KINDS = (
     "recording_segment",
     "playback_gap",
@@ -196,6 +213,7 @@ HISTORY_TIMELINE_ITEM_KINDS = (
 history_exports_root: Path = Field(default_factory=lambda: Path("runtime/history/exports"))
 history_default_window_seconds: int = Field(default=30, gt=0)
 history_max_window_seconds: int = Field(default=300, gt=0)
+history_export_asset_ttl_seconds: int = Field(default=3600, gt=0)
 ```
 
 ```python
@@ -265,13 +283,13 @@ class HistoryExportAsset(Base):
     file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     checksum: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 ```
 
 ```python
 # apps/api/db/models/__init__.py
 from apps.api.db.models.history import HistoryExportAsset, HistoryExportJob
 
-# append to the existing __all__ list
 __all__.extend([
     "HistoryExportAsset",
     "HistoryExportJob",
@@ -316,6 +334,7 @@ def upgrade() -> None:
         sa.Column("file_size_bytes", sa.Integer(), nullable=False),
         sa.Column("checksum", sa.String(length=64), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
         sa.ForeignKeyConstraint(["export_job_id"], ["history_export_jobs.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
     )
@@ -348,7 +367,7 @@ git add \
 git commit -m "feat: add phase7 history export persistence"
 ```
 
-## Task 2: Add History Backend Services, Media Ticketing, and Routes
+## Task 2: Add History Backend Services, Timeline Semantics, Media Ticketing, and Platform Export Jobs
 
 **Files:**
 - Create: `apps/api/history/schemas.py`
@@ -356,21 +375,29 @@ git commit -m "feat: add phase7 history export persistence"
 - Create: `apps/api/history/media.py`
 - Create: `apps/api/history/provider.py`
 - Create: `apps/api/history/service.py`
+- Create: `apps/api/history/export_rendering.py`
 - Create: `apps/api/history/export_service.py`
 - Create: `apps/api/routes/history.py`
 - Modify: `apps/api/main.py`
 - Test: `tests/system/test_history_api.py`
 
-- [ ] **Step 1: Write failing backend/system tests for workspace bootstrap, ticketed media, and protected export downloads**
+- [ ] **Step 1: Write failing backend/system tests for workspace bootstrap, anchor-aware states, ticketed media, pending export jobs, and export failure handling**
 
 ```python
 # tests/system/test_history_api.py
-def test_history_workspace_returns_timelines_media_and_selected_channels(
+def test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     client, headers, camera_id, stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
-    seed_history_window(client, camera_id=camera_id, stream_session_id=stream_session_id)
+    result_version_id = seed_history_window(
+        client,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        include_secondary_camera=True,
+        secondary_camera_id=camera_ids[1],
+        secondary_overlay_state="no_overlay",
+    )
 
     response = client.get(
         "/api/v1/history/workspace",
@@ -379,6 +406,7 @@ def test_history_workspace_returns_timelines_media_and_selected_channels(
             ("camera_ids", str(camera_id)),
             ("camera_ids", str(camera_ids[1])),
             ("anchor_at", "2026-03-30T08:00:12Z"),
+            ("result_version_id", str(result_version_id)),
         ],
     )
 
@@ -386,8 +414,32 @@ def test_history_workspace_returns_timelines_media_and_selected_channels(
     body = response.json()
     assert body["selection"]["primary_camera_id"] == camera_id
     assert body["selection"]["camera_ids"] == [camera_id, camera_ids[1]]
+    assert body["selection"]["result_version_id"] == result_version_id
+    assert body["primary_channel"]["camera_id"] == camera_id
+    assert body["secondary_channels"][0]["camera_id"] == camera_ids[1]
+    assert body["timelines"][0]["anchor_at"] == "2026-03-30T08:00:12Z"
+    assert any(item["kind"] == "recording_segment" for item in body["timelines"][0]["items"])
     assert any(item["kind"] == "playback_gap" for item in body["timelines"][0]["items"])
+    assert any(item["kind"] == "result_coverage" for item in body["timelines"][0]["items"])
+    assert body["secondary_channels"][0]["channel_state"] == "no_overlay"
+    assert body["detail_summary"]["primary_camera_id"] == camera_id
     assert any(media["playlist_url"].startswith("/api/v1/history/media/cameras/") for media in body["media"])
+
+
+def test_history_workspace_defaults_when_handoff_params_are_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.get("/api/v1/history/workspace", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["selection"]["primary_camera_id"] == camera_id
+    assert body["selection"]["camera_ids"] == [camera_id]
+    assert body["selection"]["anchor_at"].endswith("Z")
 
 
 def test_history_media_playlist_requires_scoped_ticket(
@@ -402,7 +454,7 @@ def test_history_media_playlist_requires_scoped_ticket(
         headers=headers,
         params=[("camera_ids", str(camera_id)), ("anchor_at", "2026-03-30T08:00:12Z")],
     ).json()
-    playlist_url = next(item["playlist_url"] for item in workspace["media"] if item["camera_id"] == camera_id)
+    playlist_url = workspace["primary_channel"]["media"]["playlist_url"]
 
     playlist_response = client.get(playlist_url)
     assert playlist_response.status_code == 200
@@ -411,7 +463,55 @@ def test_history_media_playlist_requires_scoped_ticket(
     assert forbidden.status_code == 403
 
 
-def test_history_export_job_creates_ready_snapshot_asset_and_protected_download(
+def test_history_media_playlist_rejects_expired_ticket_and_workspace_refresh_returns_fresh_ticket(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    first_workspace = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", "2026-03-30T08:00:12Z")],
+    ).json()
+    expired_ticket = issue_expired_history_media_ticket(
+        camera_id=camera_id,
+        profile="primary",
+        window_start="2026-03-30T08:00:07Z",
+        window_end="2026-03-30T08:00:17Z",
+    )
+
+    expired_response = client.get(
+        f"/api/v1/history/media/cameras/{camera_id}/primary/index.m3u8?ticket={expired_ticket}"
+    )
+    assert expired_response.status_code == 403
+
+    refreshed_workspace = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", "2026-03-30T08:00:12Z")],
+    ).json()
+    assert refreshed_workspace["primary_channel"]["media"]["playlist_url"] != first_workspace["primary_channel"]["media"]["playlist_url"]
+
+
+def test_history_workspace_handoff_params_do_not_bypass_history_view_permission(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_no_history_permission_client(monkeypatch, tmp_path)
+    seed_history_window(client, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", "2026-03-30T08:00:12Z")],
+    )
+
+    assert response.status_code == 403
+
+
+def test_history_export_job_is_created_pending_then_reads_ready_with_protected_asset_download(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -434,14 +534,121 @@ def test_history_export_job_creates_ready_snapshot_asset_and_protected_download(
 
     assert response.status_code == 202
     body = response.json()
-    assert body["status"] == "ready"
+    assert body["status"] == "pending"
+    assert body["asset"] is None
+
+    status_response = client.get(
+        f"/api/v1/history/exports/{body['id']}",
+        headers=headers,
+    )
+    assert status_response.status_code == 200
+    status_body = status_response.json()
+    assert status_body["status"] == "ready"
+    assert status_body["asset"]["content_type"].startswith("image/")
 
     asset_response = client.get(
-        f"/api/v1/history/exports/{body['id']}/asset",
+        f"/api/v1/history/exports/{status_body['id']}/asset",
         headers=headers,
     )
     assert asset_response.status_code == 200
     assert asset_response.headers["content-type"].startswith("image/")
+
+
+def test_history_export_asset_rejects_non_owner_download(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    owner_client, owner_headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    intruder_client, intruder_headers = build_second_history_user_client(monkeypatch, tmp_path)
+    seed_history_window(owner_client, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = owner_client.post(
+        "/api/v1/history/exports",
+        headers=owner_headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": "2026-03-30T08:00:12Z",
+            "window_start": "2026-03-30T08:00:10Z",
+            "window_end": "2026-03-30T08:00:14Z",
+            "include_overlays": True,
+        },
+    )
+
+    export_id = response.json()["id"]
+    owner_client.get(f"/api/v1/history/exports/{export_id}", headers=owner_headers)
+
+    intruder_response = intruder_client.get(
+        f"/api/v1/history/exports/{export_id}/asset",
+        headers=intruder_headers,
+    )
+    assert intruder_response.status_code == 404
+
+
+def test_history_clip_export_job_reads_ready_with_protected_clip_download(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "clip",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": "2026-03-30T08:00:12Z",
+            "window_start": "2026-03-30T08:00:10Z",
+            "window_end": "2026-03-30T08:00:14Z",
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 202
+    status_response = client.get(f"/api/v1/history/exports/{response.json()['id']}", headers=headers)
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "ready"
+    assert status_response.json()["asset"]["content_type"] == "video/mp4"
+
+    asset_response = client.get(
+        f"/api/v1/history/exports/{status_response.json()['id']}/asset",
+        headers=headers,
+    )
+    assert asset_response.status_code == 200
+    assert asset_response.headers["content-type"] == "video/mp4"
+
+
+def test_history_export_job_records_failure_reason_for_partial_gap_clip_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "clip",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": "2026-03-30T08:00:12Z",
+            "window_start": "2026-03-30T08:00:07Z",
+            "window_end": "2026-03-30T08:00:17Z",
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 202
+    job_id = response.json()["id"]
+
+    status_response = client.get(f"/api/v1/history/exports/{job_id}", headers=headers)
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "failed"
+    assert "gap" in status_response.json()["failure_reason"].lower()
 ```
 
 - [ ] **Step 2: Run the backend tests to verify the endpoints fail before implementation**
@@ -449,14 +656,14 @@ def test_history_export_job_creates_ready_snapshot_asset_and_protected_download(
 Run:
 
 ```bash
-uv run pytest tests/system/test_history_api.py -k "history_workspace_returns_timelines_media_and_selected_channels or history_media_playlist_requires_scoped_ticket or history_export_job_creates_ready_snapshot_asset_and_protected_download" -v
+uv run pytest tests/system/test_history_api.py -k "history_workspace_returns_primary_secondary_timelines_and_anchor_marker or history_workspace_defaults_when_handoff_params_are_missing or history_media_playlist_requires_scoped_ticket or history_media_playlist_rejects_expired_ticket_and_workspace_refresh_returns_fresh_ticket or history_workspace_handoff_params_do_not_bypass_history_view_permission or history_export_job_is_created_pending_then_reads_ready_with_protected_asset_download or history_export_asset_rejects_non_owner_download or history_clip_export_job_reads_ready_with_protected_clip_download or history_export_job_records_failure_reason_for_partial_gap_clip_window" -v
 ```
 
 Expected:
 
 - `404 Not Found` for `/api/v1/history/*` endpoints
 
-- [ ] **Step 3: Implement history schemas, ticketed media, workspace/timeline composition, export service, and the history router**
+- [ ] **Step 3: Implement history schemas, ticketed media, anchor-aware workspace composition, real export rendering, export polling semantics, and the history router**
 
 ```python
 # apps/api/history/schemas.py
@@ -486,6 +693,7 @@ class HistoryTimelineItemRead(BaseModel):
 
 class HistoryTimelineRead(BaseModel):
     camera_id: int
+    anchor_at: datetime
     items: list[HistoryTimelineItemRead]
     alignment_warning_count_total: int
 
@@ -496,15 +704,6 @@ class HistoryCameraOptionRead(BaseModel):
     display_name: str
 
 
-class HistoryWorkspaceChannelRead(BaseModel):
-    camera_id: int
-    camera_slug: str
-    display_name: str
-    overlay_status: Literal["ready", "gap", "no_overlay", "degraded"]
-    recording_state: Literal["ready", "gap", "degraded"]
-    focused: bool
-
-
 class HistoryMediaDescriptorRead(BaseModel):
     camera_id: int
     profile: Literal["primary", "tile"]
@@ -513,10 +712,36 @@ class HistoryMediaDescriptorRead(BaseModel):
     status: str
 
 
+class HistoryWorkspaceChannelRead(BaseModel):
+    camera_id: int
+    camera_slug: str
+    display_name: str
+    channel_state: Literal["ready", "gap", "no_overlay", "degraded"]
+    recording_state: Literal["ready", "gap", "degraded"]
+    overlay_state: Literal["ready", "no_overlay", "unaligned", "degraded"]
+    anchor_label: str
+    focused: bool
+    media: HistoryMediaDescriptorRead
+
+
+class HistoryWorkspaceDetailSummaryRead(BaseModel):
+    anchor_at: datetime
+    window_start: datetime
+    window_end: datetime
+    primary_camera_id: int
+    primary_camera_name: str
+    result_version_id: int | None
+    result_version_slug: str | None
+    alignment_warning_count_total: int
+    notes: list[str]
+
+
 class HistoryWorkspaceSnapshotRead(BaseModel):
     selection: HistorySelectionRead
     available_cameras: list[HistoryCameraOptionRead]
-    channels: list[HistoryWorkspaceChannelRead]
+    primary_channel: HistoryWorkspaceChannelRead
+    secondary_channels: list[HistoryWorkspaceChannelRead]
+    detail_summary: HistoryWorkspaceDetailSummaryRead
     timelines: list[HistoryTimelineRead]
     overlays: list[ResultOverlayRead]
     media: list[HistoryMediaDescriptorRead]
@@ -537,14 +762,21 @@ class HistoryExportJobCreate(BaseModel):
     result_version_id: int | None = None
 
 
+class HistoryExportAssetRead(BaseModel):
+    file_name: str
+    content_type: str
+    file_size_bytes: int
+    expires_at: datetime | None
+
+
 class HistoryExportJobRead(BaseModel):
     id: int
     export_kind: str
     status: str
     failure_reason: str | None
-    file_name: str | None = None
-    asset_content_type: str | None = None
+    asset: HistoryExportAssetRead | None = None
     created_at: datetime
+    updated_at: datetime
 ```
 
 ```python
@@ -688,29 +920,41 @@ from datetime import UTC, datetime, timedelta
 from apps.api.devices.service import list_cameras
 from apps.api.history.schemas import (
     HistoryCameraOptionRead,
-    HistoryExportJobRead,
     HistoryMediaDescriptorRead,
     HistorySelectionRead,
     HistoryTimelineItemRead,
     HistoryTimelineRead,
     HistoryWorkspaceChannelRead,
+    HistoryWorkspaceDetailSummaryRead,
     HistoryWorkspaceSnapshotRead,
 )
+from apps.api.history.tickets import issue_history_media_ticket
 from apps.api.recordings.service import build_recording_gaps, list_recording_segments
+from apps.api.results.schemas import ResultOverlayRead
 from apps.api.results.service import query_camera_result_coverage, query_camera_result_overlay
+from apps.api.settings import get_settings
 
 
-def query_history_timeline(db: Session, *, camera_id: int, start: datetime, end: datetime, result_version_id: int | None = None) -> HistoryTimelineRead:
+def query_history_timeline(
+    db: Session,
+    *,
+    camera_id: int,
+    anchor_at: datetime,
+    start: datetime,
+    end: datetime,
+    result_version_id: int | None = None,
+) -> HistoryTimelineRead:
     segments = list_recording_segments(db, camera_id=camera_id, start=start, end=end)
     gaps = build_recording_gaps(start=start, end=end, segments=segments)
     coverage = query_camera_result_coverage(db, camera_id, start=start, end=end, result_version_id=result_version_id)
+    overlay = query_camera_result_overlay(db, camera_id, start=start, end=end, result_version_id=result_version_id)
 
     items = [
         HistoryTimelineItemRead(
             kind="degraded_segment" if segment.integrity_flag != "ok" or segment.status != "finalized" else "recording_segment",
             start_timestamp=segment.start_timestamp,
             end_timestamp=segment.end_timestamp,
-            label=f"segment:{segment.segment_index}",
+            label="degraded_segment" if segment.integrity_flag != "ok" or segment.status != "finalized" else "recording_segment",
         )
         for segment in segments
     ]
@@ -719,102 +963,177 @@ def query_history_timeline(db: Session, *, camera_id: int, start: datetime, end:
             kind="playback_gap",
             start_timestamp=gap["start_timestamp"],
             end_timestamp=gap["end_timestamp"],
-            label=gap["reason"],
+            label="playback_gap",
         )
         for gap in gaps
     )
-    if coverage.frame_count == 0:
+    frame_timestamps = sorted(frame.absolute_timestamp for frame in overlay.frames)
+    cursor = start
+    for frame_timestamp in frame_timestamps:
+        if frame_timestamp > cursor:
+            items.append(
+                HistoryTimelineItemRead(
+                    kind="result_gap",
+                    start_timestamp=cursor,
+                    end_timestamp=frame_timestamp,
+                    label="result_gap",
+                )
+            )
+        interval_end = min(frame_timestamp + timedelta(milliseconds=250), end)
+        items.append(
+            HistoryTimelineItemRead(
+                kind="result_coverage",
+                start_timestamp=frame_timestamp,
+                end_timestamp=interval_end,
+                label="result_coverage",
+            )
+        )
+        cursor = interval_end
+    if cursor < end:
         items.append(
             HistoryTimelineItemRead(
                 kind="result_gap",
-                start_timestamp=start,
+                start_timestamp=cursor,
                 end_timestamp=end,
                 label="result_gap",
             )
         )
-    elif coverage.first_frame_timestamp is not None and coverage.last_frame_timestamp is not None:
-        if coverage.first_frame_timestamp > start:
-            items.append(
-                HistoryTimelineItemRead(
-                    kind="result_gap",
-                    start_timestamp=start,
-                    end_timestamp=coverage.first_frame_timestamp,
-                    label="result_gap",
-                )
-            )
-        items.append(
-            HistoryTimelineItemRead(
-                kind="result_coverage",
-                start_timestamp=coverage.first_frame_timestamp,
-                end_timestamp=coverage.last_frame_timestamp,
-                label="result_coverage",
-            )
-        )
-        if coverage.last_frame_timestamp < end:
-            items.append(
-                HistoryTimelineItemRead(
-                    kind="result_gap",
-                    start_timestamp=coverage.last_frame_timestamp,
-                    end_timestamp=end,
-                    label="result_gap",
-                )
-            )
-    return HistoryTimelineRead(camera_id=camera_id, items=sorted(items, key=lambda item: item.start_timestamp), alignment_warning_count_total=coverage.unaligned_frame_count)
+    return HistoryTimelineRead(
+        camera_id=camera_id,
+        anchor_at=anchor_at,
+        items=sorted(items, key=lambda item: item.start_timestamp),
+        alignment_warning_count_total=coverage.unaligned_frame_count,
+    )
+
+
+def _recording_state_at_anchor(anchor_at: datetime, timeline: HistoryTimelineRead) -> str:
+    for item in timeline.items:
+        if item.start_timestamp <= anchor_at <= item.end_timestamp:
+            if item.kind == "playback_gap":
+                return "gap"
+            if item.kind == "degraded_segment":
+                return "degraded"
+    return "ready"
+
+
+def _overlay_state_at_anchor(anchor_at: datetime, overlay: ResultOverlayRead) -> tuple[str, str]:
+    anchor_frames = [
+        frame
+        for frame in overlay.frames
+        if abs((frame.absolute_timestamp - anchor_at).total_seconds()) <= 0.25
+    ]
+    if not anchor_frames:
+        return "no_overlay", "No overlay coverage"
+    if not any(frame.alignment_status == "aligned" for frame in anchor_frames):
+        return "unaligned", "Unaligned overlay"
+    return "ready", "Aligned overlays ready"
 
 
 def build_history_workspace(
     db: Session,
     *,
-    camera_ids: list[int],
-    anchor_at: datetime,
+    camera_ids: list[int] | None,
+    anchor_at: datetime | None,
     primary_camera_id: int | None = None,
     result_version_id: int | None = None,
 ) -> HistoryWorkspaceSnapshotRead:
     settings = get_settings()
-    window_end = anchor_at + timedelta(seconds=settings.history_default_window_seconds // 2)
-    window_start = anchor_at - timedelta(seconds=settings.history_default_window_seconds // 2)
-    cameras = [camera for camera in list_cameras(db) if camera.id in set(camera_ids)]
-    effective_primary = primary_camera_id or camera_ids[0]
-    timelines = [query_history_timeline(db, camera_id=camera.id, start=window_start, end=window_end, result_version_id=result_version_id) for camera in cameras]
-    channels = []
-    overlays = []
-    media = []
-    for camera, timeline in zip(cameras, timelines):
-        overlay = query_camera_result_overlay(db, camera.id, start=window_start, end=window_end, result_version_id=result_version_id)
-        overlays.append(overlay)
-        recording_state = "gap" if any(item.kind == "playback_gap" for item in timeline.items) else "ready"
-        overlay_state = "no_overlay" if not overlay.frames else "ready"
-        ticket = issue_history_media_ticket(camera_id=camera.id, profile="primary" if camera.id == effective_primary else "tile", window_start=window_start, window_end=window_end)
-        media.append(
-            HistoryMediaDescriptorRead(
-                camera_id=camera.id,
-                profile="primary" if camera.id == effective_primary else "tile",
-                playlist_url=f"/api/v1/history/media/cameras/{camera.id}/{'primary' if camera.id == effective_primary else 'tile'}/index.m3u8?ticket={ticket}",
-                expires_at=datetime.now(UTC) + timedelta(seconds=get_settings().realtime_media_ticket_ttl_seconds),
-                status="ready",
-            )
+    available_cameras = list_cameras(db)
+    resolved_camera_ids = camera_ids or [available_cameras[0].id]
+    resolved_anchor_at = anchor_at or datetime.now(UTC)
+    window_end = resolved_anchor_at + timedelta(seconds=settings.history_default_window_seconds // 2)
+    window_start = resolved_anchor_at - timedelta(seconds=settings.history_default_window_seconds // 2)
+    cameras = [camera for camera in available_cameras if camera.id in set(resolved_camera_ids)]
+    effective_primary = primary_camera_id or resolved_camera_ids[0]
+    timelines = [
+        query_history_timeline(
+            db,
+            camera_id=camera.id,
+            anchor_at=resolved_anchor_at,
+            start=window_start,
+            end=window_end,
+            result_version_id=result_version_id,
         )
+        for camera in cameras
+    ]
+
+    channels: list[HistoryWorkspaceChannelRead] = []
+    overlays: list[ResultOverlayRead] = []
+    media: list[HistoryMediaDescriptorRead] = []
+
+    for camera, timeline in zip(cameras, timelines):
+        overlay = query_camera_result_overlay(
+            db,
+            camera.id,
+            start=window_start,
+            end=window_end,
+            result_version_id=result_version_id,
+        )
+        overlays.append(overlay)
+        recording_state = _recording_state_at_anchor(resolved_anchor_at, timeline)
+        overlay_state, anchor_label = _overlay_state_at_anchor(resolved_anchor_at, overlay)
+        channel_state = (
+            "gap"
+            if recording_state == "gap"
+            else "degraded"
+            if recording_state == "degraded" or overlay_state == "unaligned"
+            else "no_overlay"
+            if overlay_state == "no_overlay"
+            else "ready"
+        )
+        ticket = issue_history_media_ticket(
+            camera_id=camera.id,
+            profile="primary" if camera.id == effective_primary else "tile",
+            window_start=window_start,
+            window_end=window_end,
+        )
+        descriptor = HistoryMediaDescriptorRead(
+            camera_id=camera.id,
+            profile="primary" if camera.id == effective_primary else "tile",
+            playlist_url=f"/api/v1/history/media/cameras/{camera.id}/{'primary' if camera.id == effective_primary else 'tile'}/index.m3u8?ticket={ticket}",
+            expires_at=datetime.now(UTC) + timedelta(seconds=get_settings().realtime_media_ticket_ttl_seconds),
+            status="ready",
+        )
+        media.append(descriptor)
         channels.append(
             HistoryWorkspaceChannelRead(
                 camera_id=camera.id,
                 camera_slug=camera.slug,
                 display_name=camera.name,
-                overlay_status=overlay_state if recording_state == "ready" else "gap",
-                recording_state="gap" if recording_state == "gap" else "ready",
+                channel_state=channel_state,
+                recording_state=recording_state,
+                overlay_state=overlay_state,
+                anchor_label="Playback gap" if recording_state == "gap" else anchor_label,
                 focused=camera.id == effective_primary,
+                media=descriptor,
             )
         )
+
+    primary_channel = next(channel for channel in channels if channel.camera_id == effective_primary)
+    secondary_channels = [channel for channel in channels if channel.camera_id != effective_primary]
     return HistoryWorkspaceSnapshotRead(
         selection=HistorySelectionRead(
-            anchor_at=anchor_at,
+            anchor_at=resolved_anchor_at,
             window_start=window_start,
             window_end=window_end,
             primary_camera_id=effective_primary,
-            camera_ids=camera_ids,
+            camera_ids=resolved_camera_ids,
             result_version_id=result_version_id,
         ),
-        available_cameras=[HistoryCameraOptionRead(camera_id=camera.id, camera_slug=camera.slug, display_name=camera.name) for camera in list_cameras(db)],
-        channels=channels,
+        available_cameras=[HistoryCameraOptionRead(camera_id=camera.id, camera_slug=camera.slug, display_name=camera.name) for camera in available_cameras],
+        primary_channel=primary_channel,
+        secondary_channels=secondary_channels,
+        detail_summary=HistoryWorkspaceDetailSummaryRead(
+            anchor_at=resolved_anchor_at,
+            window_start=window_start,
+            window_end=window_end,
+            primary_camera_id=primary_channel.camera_id,
+            primary_camera_name=primary_channel.display_name,
+            result_version_id=result_version_id,
+            result_version_slug=overlays[0].result_version_slug if overlays else None,
+            alignment_warning_count_total=sum(timeline.alignment_warning_count_total for timeline in timelines),
+            notes=[channel.anchor_label for channel in channels if channel.channel_state != "ready"],
+        ),
         timelines=timelines,
         overlays=overlays,
         media=media,
@@ -824,11 +1143,204 @@ def build_history_workspace(
 ```
 
 ```python
-# apps/api/history/export_service.py
+# apps/api/history/export_rendering.py
+from __future__ import annotations
+
+from datetime import datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
+import subprocess
+
+import cv2
+from sqlalchemy.orm import Session
+
+from apps.api.db.models import HistoryExportAsset, HistoryExportJob
+from apps.api.results.schemas import ResultOverlayFrameRead
+from apps.api.recordings.service import build_recording_gaps, list_recording_segments
+from apps.api.results.service import query_camera_result_overlay
+from apps.api.settings import get_settings
+
+
+class HistoryExportRenderError(RuntimeError):
+    """Raised when a history export cannot be materialized from the requested window."""
+
+
+def list_history_frame_paths(
+    db: Session,
+    *,
+    camera_id: int,
+    window_start: datetime,
+    window_end: datetime,
+) -> list[Path]:
+    # Reuse the persisted Phase 4 recording-segment storage locator (`RecordingSegment.local_path`).
+    # This is the existing recording boundary in the cumulative baseline, not a new raw-file discovery path.
+    paths: list[Path] = []
+    for segment in list_recording_segments(db, camera_id=camera_id, start=window_start, end=window_end):
+        segment_dir = Path(segment.local_path)
+        paths.extend(sorted(segment_dir.glob("frame-*.jpg")))
+    return paths
+
+
+def select_nearest_history_frame_path(
+    db: Session,
+    *,
+    camera_id: int,
+    anchor_at: datetime,
+    window_start: datetime,
+    window_end: datetime,
+) -> Path | None:
+    frame_paths = list_history_frame_paths(
+        db,
+        camera_id=camera_id,
+        window_start=window_start,
+        window_end=window_end,
+    )
+    return frame_paths[0] if frame_paths else None
+
+
+def clip_window_overlaps_gap(
+    db: Session,
+    *,
+    camera_id: int,
+    window_start: datetime,
+    window_end: datetime,
+) -> bool:
+    segments = list_recording_segments(db, camera_id=camera_id, start=window_start, end=window_end)
+    gaps = build_recording_gaps(start=window_start, end=window_end, segments=segments)
+    return len(gaps) > 0
+
+
+def _draw_overlay(frame_path: Path, *, overlay_frame: ResultOverlayFrameRead | None) -> Path:
+    image = cv2.imread(str(frame_path))
+    if image is None:
+        raise HistoryExportRenderError(f"Failed to read source frame {frame_path}")
+    if overlay_frame is not None:
+        for track in overlay_frame.tracks:
+            x1, y1, x2, y2 = [int(value) for value in track.bbox]
+            cv2.rectangle(image, (x1, y1), (x2, y2), (0, 220, 255), 2)
+            cv2.putText(image, f"#{track.track_id}", (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 220, 255), 1)
+    rendered_path = frame_path.parent / f"rendered-{frame_path.name}"
+    written = cv2.imwrite(str(rendered_path), image)
+    if written is not True:
+        raise HistoryExportRenderError(f"Failed to write rendered frame {rendered_path}")
+    return rendered_path
+
+
+def materialize_snapshot_export(db: Session, *, job: HistoryExportJob, export_root: Path) -> HistoryExportAsset:
+    # Phase 7 policy: snapshot export is point-in-time. If the anchor frame exists, the export succeeds
+    # even when the surrounding window has playback gaps.
+    frame_path = select_nearest_history_frame_path(
+        db,
+        camera_id=job.primary_camera_id,
+        anchor_at=job.anchor_at,
+        window_start=job.window_start,
+        window_end=job.window_end,
+    )
+    if frame_path is None:
+        raise HistoryExportRenderError("Requested snapshot range falls inside a playback gap.")
+    overlay = query_camera_result_overlay(
+        db,
+        job.primary_camera_id,
+        start=job.window_start,
+        end=job.window_end,
+        result_version_id=job.result_version_id,
+    )
+    overlay_frame = overlay.frames[0] if job.include_overlays and overlay.frames else None
+    rendered_frame_path = _draw_overlay(frame_path, overlay_frame=overlay_frame)
+    asset_bytes = rendered_frame_path.read_bytes()
+    asset_path = export_root / "snapshot.jpg"
+    asset_path.write_bytes(asset_bytes)
+    settings = get_settings()
+    return HistoryExportAsset(
+        export_job_id=job.id,
+        storage_path=str(asset_path),
+        file_name=asset_path.name,
+        content_type="image/jpeg",
+        file_size_bytes=len(asset_bytes),
+        checksum=sha256(asset_bytes).hexdigest(),
+        expires_at=job.created_at + timedelta(seconds=settings.history_export_asset_ttl_seconds),
+    )
+
+
+def materialize_clip_export(db: Session, *, job: HistoryExportJob, export_root: Path) -> HistoryExportAsset:
+    # Phase 7 policy: clip export requires continuous coverage for the full requested window and never shrinks silently.
+    frame_paths = list_history_frame_paths(
+        db,
+        camera_id=job.primary_camera_id,
+        window_start=job.window_start,
+        window_end=job.window_end,
+    )
+    if not frame_paths or clip_window_overlaps_gap(db, camera_id=job.primary_camera_id, window_start=job.window_start, window_end=job.window_end):
+        raise HistoryExportRenderError("Clip export requires continuous playback coverage across the full requested window.")
+    frame_dir = export_root / "frames"
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    for frame_index, frame_path in enumerate(frame_paths):
+        rendered_path = _draw_overlay(frame_path, overlay_frame=None)
+        target_path = frame_dir / f"frame-{frame_index:06d}.jpg"
+        target_path.write_bytes(rendered_path.read_bytes())
+    asset_path = export_root / "clip.mp4"
+    command = [
+        "ffmpeg",
+        "-y",
+        "-framerate",
+        "4",
+        "-i",
+        str(frame_dir / "frame-%06d.jpg"),
+        "-pix_fmt",
+        "yuv420p",
+        str(asset_path),
+    ]
+    completed = subprocess.run(command, capture_output=True, text=True, check=False)
+    if completed.returncode != 0:
+        raise HistoryExportRenderError(completed.stderr.strip() or "ffmpeg failed while building the clip export.")
+    asset_bytes = asset_path.read_bytes()
+    settings = get_settings()
+    return HistoryExportAsset(
+        export_job_id=job.id,
+        storage_path=str(asset_path),
+        file_name=asset_path.name,
+        content_type="video/mp4",
+        file_size_bytes=len(asset_bytes),
+        checksum=sha256(asset_bytes).hexdigest(),
+        expires_at=job.created_at + timedelta(seconds=settings.history_export_asset_ttl_seconds),
+    )
+```
+
+```python
+# apps/api/history/export_service.py
 from pathlib import Path
 
 from fastapi import HTTPException, status
+from sqlalchemy import select
+
+from apps.api.db.models import HistoryExportAsset, HistoryExportJob
+from apps.api.history.export_rendering import (
+    HistoryExportRenderError,
+    materialize_clip_export,
+    materialize_snapshot_export,
+)
+from apps.api.history.schemas import HistoryExportAssetRead, HistoryExportJobCreate, HistoryExportJobRead
+from apps.api.settings import get_settings
+
+
+def _job_to_read(job: HistoryExportJob, asset: HistoryExportAsset | None = None) -> HistoryExportJobRead:
+    effective_asset = asset
+    return HistoryExportJobRead(
+        id=job.id,
+        export_kind=job.export_kind,
+        status=job.status,
+        failure_reason=job.failure_reason,
+        asset=None
+        if effective_asset is None
+        else HistoryExportAssetRead(
+            file_name=effective_asset.file_name,
+            content_type=effective_asset.content_type,
+            file_size_bytes=effective_asset.file_size_bytes,
+            expires_at=effective_asset.expires_at,
+        ),
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+    )
 
 
 def create_history_export_job(db: Session, *, user_id: int, payload: HistoryExportJobCreate) -> HistoryExportJobRead:
@@ -842,38 +1354,74 @@ def create_history_export_job(db: Session, *, user_id: int, payload: HistoryExpo
         window_end=payload.window_end,
         include_overlays=payload.include_overlays,
         result_version_id=payload.result_version_id,
-        status="processing",
+        status="pending",
     )
     db.add(job)
-    db.flush()
+    db.commit()
+    db.refresh(job)
+    return _job_to_read(job)
+
+
+def process_history_export_job(db: Session, *, export_job_id: int, user_id: int) -> HistoryExportJob:
+    job = db.get(HistoryExportJob, export_job_id)
+    if job is None or job.requested_by_user_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export job not found")
+    if job.status in {"ready", "failed"}:
+        return job
+
+    job.status = "processing"
+    db.add(job)
+    db.commit()
+    db.refresh(job)
 
     export_root = get_settings().history_exports_root / str(job.id)
     export_root.mkdir(parents=True, exist_ok=True)
-    asset_path = export_root / ("snapshot.jpg" if payload.export_kind == "snapshot" else "clip.mp4")
-    asset_bytes = b"citymot-phase7-export"
-    asset_path.write_bytes(asset_bytes)
-    asset = HistoryExportAsset(
-        export_job_id=job.id,
-        storage_path=str(asset_path),
-        file_name=asset_path.name,
-        content_type="image/jpeg" if payload.export_kind == "snapshot" else "video/mp4",
-        file_size_bytes=len(asset_bytes),
-        checksum=sha256(asset_bytes).hexdigest(),
-    )
+    try:
+        asset = (
+            materialize_snapshot_export(db, job=job, export_root=export_root)
+            if job.export_kind == "snapshot"
+            else materialize_clip_export(db, job=job, export_root=export_root)
+        )
+    except HistoryExportRenderError as error:
+        job.status = "failed"
+        job.failure_reason = str(error)
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+        return job
+
     db.add(asset)
     job.status = "ready"
     db.add(job)
     db.commit()
     db.refresh(job)
-    return HistoryExportJobRead(
-        id=job.id,
-        export_kind=job.export_kind,
-        status=job.status,
-        failure_reason=job.failure_reason,
-        file_name=asset.file_name,
-        asset_content_type=asset.content_type,
-        created_at=job.created_at,
+    return job
+
+
+def get_history_export_job(db: Session, *, export_job_id: int, user_id: int) -> HistoryExportJobRead:
+    job = process_history_export_job(db, export_job_id=export_job_id, user_id=user_id)
+    asset = db.scalar(
+        select(HistoryExportAsset)
+        .where(HistoryExportAsset.export_job_id == job.id)
+        .order_by(HistoryExportAsset.id.asc())
     )
+    return _job_to_read(job, asset)
+
+
+def resolve_history_export_asset(db: Session, *, export_job_id: int, user_id: int) -> tuple[Path, str]:
+    job = db.get(HistoryExportJob, export_job_id)
+    if job is None or job.requested_by_user_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export job not found")
+    if job.status != "ready":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="History export asset is not ready")
+    asset = db.scalar(
+        select(HistoryExportAsset)
+        .where(HistoryExportAsset.export_job_id == export_job_id)
+        .order_by(HistoryExportAsset.id.asc())
+    )
+    if asset is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export asset not found")
+    return Path(asset.storage_path), asset.content_type
 ```
 
 ```python
@@ -883,8 +1431,8 @@ router = APIRouter(prefix="/history", tags=["history"])
 
 @router.get("/workspace", response_model=HistoryWorkspaceSnapshotRead)
 def get_history_workspace(
-    camera_ids: list[int] = Query(...),
-    anchor_at: datetime = Query(...),
+    camera_ids: list[int] | None = Query(default=None),
+    anchor_at: datetime | None = Query(default=None),
     primary_camera_id: int | None = Query(default=None),
     result_version_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
@@ -904,11 +1452,19 @@ def get_history_timeline(
     camera_id: int,
     start: datetime,
     end: datetime,
+    anchor_at: datetime = Query(...),
     result_version_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
     _: User = Depends(require_permission("history:view")),
 ) -> HistoryTimelineRead:
-    return query_history_timeline(db, camera_id=camera_id, start=start, end=end, result_version_id=result_version_id)
+    return query_history_timeline(
+        db,
+        camera_id=camera_id,
+        anchor_at=anchor_at,
+        start=start,
+        end=end,
+        result_version_id=result_version_id,
+    )
 
 
 @router.get("/cameras/{camera_id}/overlay", response_model=ResultOverlayRead)
@@ -999,6 +1555,7 @@ def get_history_export_asset(
 # apps/api/main.py
 from apps.api.routes.history import router as history_router
 
+# inside create_app(), after the existing realtime router registration:
 app.include_router(history_router, prefix=settings.api_prefix)
 ```
 
@@ -1007,7 +1564,7 @@ app.include_router(history_router, prefix=settings.api_prefix)
 Run:
 
 ```bash
-uv run pytest tests/system/test_history_api.py -k "history_workspace_returns_timelines_media_and_selected_channels or history_media_playlist_requires_scoped_ticket or history_export_job_creates_ready_snapshot_asset_and_protected_download" -v
+uv run pytest tests/system/test_history_api.py -k "history_workspace_returns_primary_secondary_timelines_and_anchor_marker or history_workspace_defaults_when_handoff_params_are_missing or history_media_playlist_requires_scoped_ticket or history_media_playlist_rejects_expired_ticket_and_workspace_refresh_returns_fresh_ticket or history_workspace_handoff_params_do_not_bypass_history_view_permission or history_export_job_is_created_pending_then_reads_ready_with_protected_asset_download or history_export_asset_rejects_non_owner_download or history_clip_export_job_reads_ready_with_protected_clip_download or history_export_job_records_failure_reason_for_partial_gap_clip_window" -v
 ```
 
 Expected:
@@ -1023,6 +1580,7 @@ git add \
   apps/api/history/media.py \
   apps/api/history/provider.py \
   apps/api/history/service.py \
+  apps/api/history/export_rendering.py \
   apps/api/history/export_service.py \
   apps/api/routes/history.py \
   apps/api/main.py \
@@ -1065,6 +1623,22 @@ test("loads the history workspace from realtime handoff query params", async () 
     expect.any(Object),
   );
 });
+
+
+test("loads a default history workspace when /history is opened directly", async () => {
+  window.history.pushState({}, "", "/history");
+
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()));
+
+  render(<HistoryPage accessToken="phase7-token" />);
+
+  expect(await screen.findByRole("heading", { name: "Historical Analysis" })).toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledWith(
+    expect.stringContaining("/history/workspace"),
+    expect.any(Object),
+  );
+});
 ```
 
 - [ ] **Step 2: Run the frontend test to verify it fails**
@@ -1083,6 +1657,24 @@ Expected:
 
 ```ts
 // apps/web/src/history/types.ts
+export type HistoryWorkspaceChannel = {
+  camera_id: number;
+  camera_slug: string;
+  display_name: string;
+  channel_state: "ready" | "gap" | "no_overlay" | "degraded";
+  recording_state: "ready" | "gap" | "degraded";
+  overlay_state: "ready" | "no_overlay" | "unaligned" | "degraded";
+  anchor_label: string;
+  focused: boolean;
+  media: {
+    camera_id: number;
+    profile: "primary" | "tile";
+    playlist_url: string;
+    expires_at: string;
+    status: string;
+  };
+};
+
 export type HistoryWorkspaceSnapshot = {
   selection: {
     anchor_at: string;
@@ -1097,16 +1689,22 @@ export type HistoryWorkspaceSnapshot = {
     camera_slug: string;
     display_name: string;
   }>;
-  channels: Array<{
-    camera_id: number;
-    camera_slug: string;
-    display_name: string;
-    overlay_status: "ready" | "gap" | "no_overlay" | "degraded";
-    recording_state: "ready" | "gap" | "degraded";
-    focused: boolean;
-  }>;
+  primary_channel: HistoryWorkspaceChannel;
+  secondary_channels: HistoryWorkspaceChannel[];
+  detail_summary: {
+    anchor_at: string;
+    window_start: string;
+    window_end: string;
+    primary_camera_id: number;
+    primary_camera_name: string;
+    result_version_id: number | null;
+    result_version_slug: string | null;
+    alignment_warning_count_total: number;
+    notes: string[];
+  };
   timelines: Array<{
     camera_id: number;
+    anchor_at: string;
     alignment_warning_count_total: number;
     items: Array<{
       kind: "recording_segment" | "playback_gap" | "degraded_segment" | "result_coverage" | "result_gap";
@@ -1158,14 +1756,17 @@ export function getHistoryWorkspace(
     primaryCameraId,
     resultVersionId,
   }: {
-    cameraIds: number[];
-    anchorAt: string;
+    cameraIds?: number[];
+    anchorAt?: string;
     primaryCameraId?: number | null;
     resultVersionId?: number | null;
   },
 ) {
-  const params = new URLSearchParams({ anchor_at: anchorAt });
-  for (const cameraId of cameraIds) {
+  const params = new URLSearchParams();
+  if (anchorAt !== undefined) {
+    params.set("anchor_at", anchorAt);
+  }
+  for (const cameraId of cameraIds ?? []) {
     params.append("camera_ids", String(cameraId));
   }
   if (primaryCameraId !== undefined && primaryCameraId !== null) {
@@ -1196,21 +1797,32 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
   const [searchParams] = useSearchParams();
   const [workspace, setWorkspace] = useState<HistoryWorkspaceSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [selectedCameraIds, setSelectedCameraIds] = useState<number[]>([]);
+  const [primaryCameraId, setPrimaryCameraId] = useState<number | null>(null);
+  const [anchorAt, setAnchorAt] = useState(searchParams.get("anchor_at") ?? new Date().toISOString());
 
   const requestedCameraId = Number(searchParams.get("camera_id") ?? "0");
-  const anchorAt = searchParams.get("anchor_at") ?? new Date().toISOString();
-  const cameraIds = useMemo(() => [requestedCameraId].filter((value) => value > 0), [requestedCameraId]);
+  const initialCameraIds = useMemo(() => [requestedCameraId].filter((value) => value > 0), [requestedCameraId]);
+
+  useEffect(() => {
+    if (initialCameraIds.length > 0 && selectedCameraIds.length === 0) {
+      setSelectedCameraIds(initialCameraIds);
+      setPrimaryCameraId(initialCameraIds[0]);
+    }
+  }, [initialCameraIds, selectedCameraIds.length]);
 
   useEffect(() => {
     let cancelled = false;
-    if (cameraIds.length === 0) {
-      setError("A camera_id query parameter is required.");
-      return;
-    }
-    getHistoryWorkspace(accessToken, { cameraIds, anchorAt })
+    getHistoryWorkspace(accessToken, {
+      cameraIds: selectedCameraIds,
+      anchorAt,
+      primaryCameraId,
+    })
       .then((nextWorkspace) => {
         if (!cancelled) {
           setWorkspace(nextWorkspace);
+          setPrimaryCameraId(nextWorkspace.selection.primary_camera_id);
+          setSelectedCameraIds(nextWorkspace.selection.camera_ids);
           setError(null);
         }
       })
@@ -1222,7 +1834,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, anchorAt, cameraIds]);
+  }, [accessToken, anchorAt, primaryCameraId, selectedCameraIds]);
 
   if (error !== null) {
     return <section className="page"><h2 className="page__title">Historical Analysis</h2><p>{error}</p></section>;
@@ -1232,7 +1844,12 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
     return <section className="page"><h2 className="page__title">Historical Analysis</h2><p>Loading replay workspace…</p></section>;
   }
 
-  return <section className="page"><h2 className="page__title">Historical Analysis</h2><p>{workspace.selection.anchor_at}</p></section>;
+  return (
+    <section className="page">
+      <h2 className="page__title">Historical Analysis</h2>
+      <p data-testid="history-anchor">{workspace.selection.anchor_at}</p>
+    </section>
+  );
 }
 ```
 
@@ -1295,14 +1912,46 @@ git commit -m "feat: add phase7 history route bootstrap"
 - Create: `apps/web/src/history/HistoryTimeline.tsx`
 - Create: `apps/web/src/history/HistorySelectionBar.tsx`
 - Create: `apps/web/src/history/HistoryPlaybackPanel.tsx`
+- Create: `apps/web/src/history/HistoryDetailSummary.tsx`
 - Modify: `apps/web/src/pages/HistoryPage.tsx`
 - Modify: `apps/web/src/styles.css`
 - Modify: `apps/web/src/pages/HistoryPage.test.tsx`
 
-- [ ] **Step 1: Write the failing UI tests for shared-anchor promotion and per-camera degradation states**
+- [ ] **Step 1: Write the failing UI tests for timeline layers, shared-anchor promotion, aligned overlays, and local per-camera degradation states**
 
 ```tsx
 // apps/web/src/pages/HistoryPage.test.tsx
+test("renders recording coverage, result coverage, and the current anchor distinctly", async () => {
+  window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()));
+
+  render(<HistoryPage accessToken="phase7-token" />);
+
+  await screen.findByRole("heading", { name: "Historical Analysis" });
+  expect(screen.getByTestId("history-timeline-anchor")).toHaveTextContent("2026-03-30T08:00:12Z");
+  expect(screen.getAllByText("recording_segment").length).toBeGreaterThan(0);
+  expect(screen.getAllByText("result_coverage").length).toBeGreaterThan(0);
+  expect(screen.getAllByText("playback_gap").length).toBeGreaterThan(0);
+});
+
+
+test("scrubbing the timeline updates the shared anchor and refetches aligned workspace", async () => {
+  window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+  fetchMock
+    .mockResolvedValueOnce(jsonResponse(runtimeConfig))
+    .mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()))
+    .mockResolvedValueOnce(jsonResponse(createHistoryWorkspace({ anchorAt: "2026-03-30T08:00:14Z" })));
+
+  render(<HistoryPage accessToken="phase7-token" />);
+
+  await screen.findByRole("heading", { name: "Historical Analysis" });
+  fireEvent.change(screen.getByLabelText("Replay position"), { target: { value: "7" } });
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent("2026-03-30T08:00:14Z");
+});
+
+
 test("promoting a secondary camera keeps the shared anchor unchanged", async () => {
   window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
   fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
@@ -1317,19 +1966,32 @@ test("promoting a secondary camera keeps the shared anchor unchanged", async () 
 
   expect(screen.getByTestId("history-anchor")).toHaveTextContent("2026-03-30T08:00:12Z");
   expect(screen.getByRole("heading", { name: "Demo Camera 02" })).toBeInTheDocument();
+  expect(screen.getByText("Primary camera: Demo Camera 02")).toBeInTheDocument();
 });
 
 
-test("adding a second camera keeps replay centered on the same anchor", async () => {
+test("single-camera replay surfaces aligned overlays when available", async () => {
+  window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()));
+
+  render(<HistoryPage accessToken="phase7-token" />);
+
+  expect(await screen.findByText("Aligned overlays ready")).toBeInTheDocument();
+});
+
+
+test("synchronized replay keeps secondary cameras around the same anchor", async () => {
   window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
   fetchMock
     .mockResolvedValueOnce(jsonResponse(runtimeConfig))
     .mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()))
-    .mockResolvedValueOnce(jsonResponse(createHistoryWorkspace({ cameraIds: [101, 102] })));
+    .mockResolvedValueOnce(jsonResponse(createHistoryWorkspace({ replayMode: "synchronized", cameraIds: [101, 102] })));
 
   render(<HistoryPage accessToken="phase7-token" />);
 
   await screen.findByRole("heading", { name: "Historical Analysis" });
+  fireEvent.click(screen.getByLabelText("Synchronized"));
   fireEvent.click(screen.getByLabelText("Demo Camera 02"));
 
   expect(await screen.findByText("Demo Camera 02")).toBeInTheDocument();
@@ -1337,17 +1999,46 @@ test("adding a second camera keeps replay centered on the same anchor", async ()
 });
 
 
-test("renders gap and no-overlay states per channel without hiding other channels", async () => {
+test("renders gap, no-overlay, and unaligned states per channel without hiding other channels", async () => {
   window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
   fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
-  fetchMock.mockResolvedValueOnce(jsonResponse(createHistoryWorkspace({ secondaryOverlayStatus: "no_overlay" })));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        secondaryOverlayState: "no_overlay",
+        secondaryChannelState: "no_overlay",
+        tertiaryOverlayState: "unaligned",
+        tertiaryChannelState: "degraded",
+      }),
+    ),
+  );
 
   render(<HistoryPage accessToken="phase7-token" />);
 
   expect(await screen.findByText("Playback gap")).toBeInTheDocument();
   expect(await screen.findByText("No overlay coverage")).toBeInTheDocument();
+  expect(await screen.findByText("Unaligned overlay")).toBeInTheDocument();
+  expect(screen.getByText("Selected window summary")).toBeInTheDocument();
   expect(screen.getByText("Demo Camera 01")).toBeInTheDocument();
   expect(screen.getByText("Demo Camera 02")).toBeInTheDocument();
+});
+
+
+test("renders degraded recording separately from unaligned overlay", async () => {
+  window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        secondaryRecordingState: "degraded",
+        secondaryOverlayState: "ready",
+      }),
+    ),
+  );
+
+  render(<HistoryPage accessToken="phase7-token" />);
+
+  expect(await screen.findByText("Recording degraded")).toBeInTheDocument();
 });
 ```
 
@@ -1361,29 +2052,53 @@ npm --prefix apps/web test -- --run src/pages/HistoryPage.test.tsx
 
 Expected:
 
-- The tests fail because the page only renders bootstrap text and does not yet support playback promotion or channel-state badges
+- The tests fail because the page only renders bootstrap text and does not yet support timeline layers, promotion, detail summary, or channel-state badges
 
-- [ ] **Step 3: Implement timeline rendering, shared-anchor primary/secondary playback, and local degradation states**
+- [ ] **Step 3: Implement timeline rendering, shared-anchor primary/secondary playback, local degradation states, and the detail-summary region**
 
 ```tsx
 // apps/web/src/history/HistorySelectionBar.tsx
 type HistorySelectionBarProps = {
   anchorAt: string;
+  replayMode: "single" | "synchronized";
   availableCameras: HistoryWorkspaceSnapshot["available_cameras"];
   selectedCameraIds: number[];
   onAnchorChange: (nextAnchorAt: string) => void;
+  onReplayModeChange: (nextMode: "single" | "synchronized") => void;
   onToggleCamera: (cameraId: number) => void;
 };
 
 export function HistorySelectionBar({
   anchorAt,
+  replayMode,
   availableCameras,
   selectedCameraIds,
   onAnchorChange,
+  onReplayModeChange,
   onToggleCamera,
 }: HistorySelectionBarProps) {
   return (
     <section className="history-selection-bar">
+      <fieldset className="history-selection-bar__mode">
+        <label>
+          <input
+            type="radio"
+            name="history-replay-mode"
+            checked={replayMode === "single"}
+            onChange={() => onReplayModeChange("single")}
+          />
+          Single camera
+        </label>
+        <label>
+          <input
+            type="radio"
+            name="history-replay-mode"
+            checked={replayMode === "synchronized"}
+            onChange={() => onReplayModeChange("synchronized")}
+          />
+          Synchronized
+        </label>
+      </fieldset>
       <label className="history-selection-bar__anchor">
         Replay anchor
         <input
@@ -1414,12 +2129,38 @@ export function HistorySelectionBar({
 import type { HistoryWorkspaceSnapshot } from "./types";
 
 type HistoryTimelineProps = {
+  anchorAt: string;
+  windowStart: string;
+  windowEnd: string;
   timelines: HistoryWorkspaceSnapshot["timelines"];
+  onScrub: (nextAnchorAt: string) => void;
 };
 
-export function HistoryTimeline({ timelines }: HistoryTimelineProps) {
+export function HistoryTimeline({ anchorAt, windowStart, windowEnd, timelines, onScrub }: HistoryTimelineProps) {
+  const startMillis = Date.parse(windowStart);
+  const endMillis = Date.parse(windowEnd);
+  const anchorMillis = Date.parse(anchorAt);
+  const durationMillis = Math.max(endMillis - startMillis, 1);
+  const scrubValue = String(Math.round((anchorMillis - startMillis) / 1000));
   return (
     <div className="history-timeline">
+      <div className="history-timeline__anchor" data-testid="history-timeline-anchor">
+        {anchorAt}
+      </div>
+      <label className="history-timeline__scrubber">
+        Replay position
+        <input
+          aria-label="Replay position"
+          type="range"
+          min="0"
+          max={String(Math.round(durationMillis / 1000))}
+          value={scrubValue}
+          onChange={(event) => {
+            const nextAnchorAt = new Date(startMillis + Number(event.target.value) * 1000).toISOString();
+            onScrub(nextAnchorAt);
+          }}
+        />
+      </label>
       {timelines.map((timeline) => (
         <section key={timeline.camera_id} className="history-timeline__lane">
           <h3 className="history-timeline__lane-title">Camera {timeline.camera_id}</h3>
@@ -1445,7 +2186,7 @@ export function HistoryTimeline({ timelines }: HistoryTimelineProps) {
 import { HlsVideo } from "../realtime/HlsVideo";
 import { RealtimeOverlayLayer } from "../realtime/RealtimeOverlayLayer";
 
-import type { HistoryWorkspaceSnapshot, HistoryWorkspaceChannel } from "./types";
+import type { HistoryWorkspaceChannel, HistoryWorkspaceSnapshot } from "./types";
 
 type HistoryPlaybackPanelProps = {
   channel: HistoryWorkspaceChannel;
@@ -1473,7 +2214,10 @@ export function HistoryPlaybackPanel({
         ) : null}
       </header>
       {channel.recording_state === "gap" ? <p>Playback gap</p> : null}
-      {channel.overlay_status === "no_overlay" ? <p>No overlay coverage</p> : null}
+      {channel.recording_state === "degraded" ? <p>Recording degraded</p> : null}
+      {channel.overlay_state === "no_overlay" ? <p>No overlay coverage</p> : null}
+      {channel.overlay_state === "unaligned" ? <p>Unaligned overlay</p> : null}
+      {channel.overlay_state === "ready" ? <p>Aligned overlays ready</p> : null}
       <div className="history-playback__surface">
         <HlsVideo media={media} muted={!isPrimary} />
         {overlay !== null ? <RealtimeOverlayLayer overlay={overlay} /> : null}
@@ -1484,11 +2228,34 @@ export function HistoryPlaybackPanel({
 ```
 
 ```tsx
+// apps/web/src/history/HistoryDetailSummary.tsx
+import type { HistoryWorkspaceSnapshot } from "./types";
+
+type HistoryDetailSummaryProps = {
+  detailSummary: HistoryWorkspaceSnapshot["detail_summary"];
+};
+
+export function HistoryDetailSummary({ detailSummary }: HistoryDetailSummaryProps) {
+  return (
+    <aside className="history-detail-summary">
+      <h3>Selected window summary</h3>
+      <p>Primary camera: {detailSummary.primary_camera_name}</p>
+      <p>Window: {detailSummary.window_start} to {detailSummary.window_end}</p>
+      <p>Alignment warnings: {detailSummary.alignment_warning_count_total}</p>
+      {detailSummary.notes.map((note) => (
+        <p key={note}>{note}</p>
+      ))}
+    </aside>
+  );
+}
+```
+
+```tsx
 // apps/web/src/pages/HistoryPage.tsx
-// Replace the Task 3 bootstrap effect with this stateful selection/anchor version.
 const [primaryCameraId, setPrimaryCameraId] = useState<number | null>(null);
-const [selectedCameraIds, setSelectedCameraIds] = useState<number[]>(cameraIds);
+const [selectedCameraIds, setSelectedCameraIds] = useState<number[]>(initialCameraIds);
 const [anchorState, setAnchorState] = useState(anchorAt);
+const [replayMode, setReplayMode] = useState<"single" | "synchronized">("single");
 
 useEffect(() => {
   if (workspace !== null) {
@@ -1496,26 +2263,6 @@ useEffect(() => {
     setSelectedCameraIds(workspace.selection.camera_ids);
   }
 }, [workspace]);
-
-useEffect(() => {
-  let cancelled = false;
-  if (selectedCameraIds.length === 0) {
-    return;
-  }
-  getHistoryWorkspace(accessToken, {
-    cameraIds: selectedCameraIds,
-    anchorAt: anchorState,
-    primaryCameraId,
-  }).then((nextWorkspace) => {
-    if (!cancelled) {
-      setWorkspace(nextWorkspace);
-      setError(null);
-    }
-  });
-  return () => {
-    cancelled = true;
-  };
-}, [accessToken, anchorState, primaryCameraId, selectedCameraIds]);
 
 function toggleCamera(cameraId: number) {
   setSelectedCameraIds((current) =>
@@ -1531,9 +2278,8 @@ if (workspace === null) {
   // unchanged bootstrap branch
 }
 
-const effectivePrimaryCameraId = primaryCameraId ?? workspace.selection.primary_camera_id;
-const primaryChannel = workspace.channels.find((channel) => channel.camera_id === effectivePrimaryCameraId) ?? workspace.channels[0];
-const secondaryChannels = workspace.channels.filter((channel) => channel.camera_id !== primaryChannel.camera_id);
+const primaryChannel = workspace.primary_channel;
+const secondaryChannels = workspace.secondary_channels;
 
 return (
   <section className="history-page">
@@ -1547,13 +2293,21 @@ return (
 
     <HistorySelectionBar
       anchorAt={anchorState}
+      replayMode={replayMode}
       availableCameras={workspace.available_cameras}
       selectedCameraIds={selectedCameraIds}
       onAnchorChange={setAnchorState}
+      onReplayModeChange={setReplayMode}
       onToggleCamera={toggleCamera}
     />
 
-    <HistoryTimeline timelines={workspace.timelines} />
+    <HistoryTimeline
+      anchorAt={workspace.selection.anchor_at}
+      windowStart={workspace.selection.window_start}
+      windowEnd={workspace.selection.window_end}
+      timelines={workspace.timelines}
+      onScrub={setAnchorState}
+    />
 
     <div className="history-page__workspace">
       <HistoryPlaybackPanel
@@ -1563,18 +2317,21 @@ return (
         isPrimary
         onPromote={setPrimaryCameraId}
       />
-      <div className="history-page__secondary-grid">
-        {secondaryChannels.map((channel) => (
-          <HistoryPlaybackPanel
-            key={channel.camera_id}
-            channel={channel}
-            media={workspace.media.find((item) => item.camera_id === channel.camera_id && item.profile === "tile") ?? null}
-            overlay={workspace.overlays.find((item) => item.camera_id === channel.camera_id) ?? null}
-            isPrimary={false}
-            onPromote={setPrimaryCameraId}
-          />
-        ))}
-      </div>
+      {replayMode === "synchronized" ? (
+        <div className="history-page__secondary-grid">
+          {secondaryChannels.map((channel) => (
+            <HistoryPlaybackPanel
+              key={channel.camera_id}
+              channel={channel}
+              media={workspace.media.find((item) => item.camera_id === channel.camera_id && item.profile === "tile") ?? null}
+              overlay={workspace.overlays.find((item) => item.camera_id === channel.camera_id) ?? null}
+              isPrimary={false}
+              onPromote={setPrimaryCameraId}
+            />
+          ))}
+        </div>
+      ) : null}
+      <HistoryDetailSummary detailSummary={workspace.detail_summary} />
     </div>
   </section>
 );
@@ -1590,6 +2347,7 @@ return (
 .history-page__workspace {
   display: grid;
   gap: 1rem;
+  grid-template-columns: minmax(0, 2fr) minmax(18rem, 1fr);
 }
 
 .history-selection-bar {
@@ -1601,6 +2359,11 @@ return (
   display: flex;
   flex-wrap: wrap;
   gap: 0.75rem;
+}
+
+.history-timeline__anchor {
+  font-size: 0.875rem;
+  color: rgba(255, 255, 255, 0.72);
 }
 
 .history-playback {
@@ -1617,6 +2380,12 @@ return (
   display: grid;
   gap: 1rem;
   grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+}
+
+.history-detail-summary {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 1rem;
+  padding: 1rem;
 }
 
 .history-timeline__item--playback_gap {
@@ -1638,8 +2407,13 @@ npm --prefix apps/web test -- --run src/pages/HistoryPage.test.tsx
 
 Expected:
 
+- The timeline-layer test `PASS`es
+- The timeline-scrub test `PASS`es
 - The shared-anchor promotion test `PASS`es
-- The per-camera gap/no-overlay state test `PASS`es
+- The aligned-overlay happy-path test `PASS`es
+- The synchronized-mode test `PASS`es
+- The per-camera gap/no-overlay/unaligned state test `PASS`es
+- The degraded-recording distinction test `PASS`es
 
 - [ ] **Step 5: Commit the replay workspace UI**
 
@@ -1648,6 +2422,7 @@ git add \
   apps/web/src/history/HistoryTimeline.tsx \
   apps/web/src/history/HistorySelectionBar.tsx \
   apps/web/src/history/HistoryPlaybackPanel.tsx \
+  apps/web/src/history/HistoryDetailSummary.tsx \
   apps/web/src/pages/HistoryPage.tsx \
   apps/web/src/pages/HistoryPage.test.tsx \
   apps/web/src/styles.css
@@ -1664,11 +2439,11 @@ git commit -m "feat: add phase7 synchronized history workspace"
 - Modify: `apps/web/src/pages/HistoryPage.test.tsx`
 - Modify: `apps/web/src/layout/AppShell.tsx`
 
-- [ ] **Step 1: Write the failing frontend tests for snapshot download and clip failure handling**
+- [ ] **Step 1: Write the failing frontend tests for snapshot polling/download and clip failure handling**
 
 ```tsx
 // apps/web/src/pages/HistoryPage.test.tsx
-test("downloads a snapshot asset when the export job is ready", async () => {
+test("downloads a snapshot asset when the export job settles ready", async () => {
   window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
   fetchMock
     .mockResolvedValueOnce(jsonResponse(runtimeConfig))
@@ -1677,11 +2452,27 @@ test("downloads a snapshot asset when the export job is ready", async () => {
       jsonResponse({
         id: 77,
         export_kind: "snapshot",
+        status: "pending",
+        failure_reason: null,
+        created_at: "2026-03-30T08:00:12Z",
+        updated_at: "2026-03-30T08:00:12Z",
+        asset: null,
+      }),
+    )
+    .mockResolvedValueOnce(
+      jsonResponse({
+        id: 77,
+        export_kind: "snapshot",
         status: "ready",
         failure_reason: null,
-        file_name: "snapshot.jpg",
-        asset_content_type: "image/jpeg",
         created_at: "2026-03-30T08:00:12Z",
+        updated_at: "2026-03-30T08:00:13Z",
+        asset: {
+          file_name: "snapshot.jpg",
+          content_type: "image/jpeg",
+          file_size_bytes: 6,
+          expires_at: "2026-03-30T09:00:12Z",
+        },
       }),
     )
     .mockResolvedValueOnce(new Response(new Blob(["phase7"], { type: "image/jpeg" })));
@@ -1698,6 +2489,84 @@ test("downloads a snapshot asset when the export job is ready", async () => {
 });
 
 
+test("downloads a clip asset when the export job settles ready", async () => {
+  window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+  fetchMock
+    .mockResolvedValueOnce(jsonResponse(runtimeConfig))
+    .mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()))
+    .mockResolvedValueOnce(
+      jsonResponse({
+        id: 79,
+        export_kind: "clip",
+        status: "pending",
+        failure_reason: null,
+        created_at: "2026-03-30T08:00:12Z",
+        updated_at: "2026-03-30T08:00:12Z",
+        asset: null,
+      }),
+    )
+    .mockResolvedValueOnce(
+      jsonResponse({
+        id: 79,
+        export_kind: "clip",
+        status: "ready",
+        failure_reason: null,
+        created_at: "2026-03-30T08:00:12Z",
+        updated_at: "2026-03-30T08:00:13Z",
+        asset: {
+          file_name: "clip.mp4",
+          content_type: "video/mp4",
+          file_size_bytes: 12,
+          expires_at: "2026-03-30T09:00:12Z",
+        },
+      }),
+    )
+    .mockResolvedValueOnce(new Response(new Blob(["phase7-clip"], { type: "video/mp4" })));
+
+  const createObjectURL = vi.fn(() => "blob:phase7-clip");
+  window.URL.createObjectURL = createObjectURL;
+
+  render(<HistoryPage accessToken="phase7-token" />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Export clip" }));
+
+  await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
+  expect(await screen.findByText("clip.mp4 ready")).toBeInTheDocument();
+});
+
+
+test("promoting a secondary camera changes the default export target", async () => {
+  window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+  fetchMock
+    .mockResolvedValueOnce(jsonResponse(runtimeConfig))
+    .mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()))
+    .mockResolvedValueOnce(jsonResponse(createHistoryWorkspace({ primaryCameraId: 102 })))
+    .mockResolvedValueOnce(
+      jsonResponse({
+        id: 80,
+        export_kind: "snapshot",
+        status: "failed",
+        failure_reason: "phase7-test-stop",
+        created_at: "2026-03-30T08:00:12Z",
+        updated_at: "2026-03-30T08:00:13Z",
+        asset: null,
+      }),
+    );
+
+  render(<HistoryPage accessToken="phase7-token" />);
+
+  await screen.findByRole("heading", { name: "Historical Analysis" });
+  fireEvent.click(screen.getByRole("button", { name: "Promote Demo Camera 02" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Export snapshot" }));
+
+  const exportCall = fetchMock.mock.calls.find(([url]) => String(url).includes("/history/exports"));
+  expect(exportCall).toBeDefined();
+  expect(JSON.parse(String(exportCall?.[1]?.body))).toMatchObject({
+    primary_camera_id: 102,
+  });
+});
+
+
 test("shows a clip export failure reason without clearing the workspace", async () => {
   window.history.pushState({}, "", "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
   fetchMock
@@ -1707,11 +2576,22 @@ test("shows a clip export failure reason without clearing the workspace", async 
       jsonResponse({
         id: 78,
         export_kind: "clip",
+        status: "pending",
+        failure_reason: null,
+        created_at: "2026-03-30T08:00:12Z",
+        updated_at: "2026-03-30T08:00:12Z",
+        asset: null,
+      }),
+    )
+    .mockResolvedValueOnce(
+      jsonResponse({
+        id: 78,
+        export_kind: "clip",
         status: "failed",
         failure_reason: "Requested range is entirely inside a playback gap.",
-        file_name: null,
-        asset_content_type: null,
         created_at: "2026-03-30T08:00:12Z",
+        updated_at: "2026-03-30T08:00:13Z",
+        asset: null,
       }),
     );
 
@@ -1740,14 +2620,21 @@ Expected:
 
 ```ts
 // apps/web/src/history/types.ts
+export type HistoryExportAsset = {
+  file_name: string;
+  content_type: string;
+  file_size_bytes: number;
+  expires_at: string | null;
+};
+
 export type HistoryExportJob = {
   id: number;
   export_kind: "snapshot" | "clip";
   status: "pending" | "processing" | "ready" | "failed";
   failure_reason: string | null;
-  file_name: string | null;
-  asset_content_type: string | null;
+  asset: HistoryExportAsset | null;
   created_at: string;
+  updated_at: string;
 };
 
 export type HistoryExportRequest = {
@@ -1831,7 +2718,9 @@ export function HistoryExportPanel({
       </div>
       {lastJob !== null ? (
         <p className="history-export-panel__status">
-          {lastJob.file_name ? `${lastJob.file_name} ready` : lastJob.failure_reason ?? `${lastJob.export_kind} ${lastJob.status}`}
+          {lastJob.asset !== null
+            ? `${lastJob.asset.file_name} ready`
+            : lastJob.failure_reason ?? `${lastJob.export_kind} ${lastJob.status}`}
         </p>
       ) : null}
     </section>
@@ -1843,6 +2732,17 @@ export function HistoryExportPanel({
 // apps/web/src/pages/HistoryPage.tsx
 const [lastExportJob, setLastExportJob] = useState<HistoryExportJob | null>(null);
 const [exportBusy, setExportBusy] = useState(false);
+
+async function pollHistoryExportUntilSettled(exportJobId: number): Promise<HistoryExportJob> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const job = await getHistoryExport(accessToken, exportJobId);
+    if (job.status === "ready" || job.status === "failed") {
+      return job;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return getHistoryExport(accessToken, exportJobId);
+}
 
 async function runExport(exportKind: "snapshot" | "clip") {
   if (workspace === null) {
@@ -1861,13 +2761,17 @@ async function runExport(exportKind: "snapshot" | "clip") {
       include_overlays: true,
       result_version_id: workspace.selection.result_version_id,
     });
-    setLastExportJob(job);
-    if (job.status === "ready") {
-      const { blob } = await downloadHistoryExportAsset(accessToken, job.id);
+    const settledJob =
+      job.status === "ready" || job.status === "failed"
+        ? job
+        : await pollHistoryExportUntilSettled(job.id);
+    setLastExportJob(settledJob);
+    if (settledJob.status === "ready") {
+      const { blob } = await downloadHistoryExportAsset(accessToken, settledJob.id);
       const blobUrl = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = blobUrl;
-      link.download = job.file_name ?? `${job.export_kind}-export`;
+      link.download = settledJob.asset?.file_name ?? `${settledJob.export_kind}-export`;
       link.click();
       URL.revokeObjectURL(blobUrl);
     }
@@ -1894,7 +2798,9 @@ npm --prefix apps/web test -- --run src/pages/HistoryPage.test.tsx
 
 Expected:
 
-- The snapshot download test `PASS`es
+- The snapshot polling/download test `PASS`es
+- The clip polling/download test `PASS`es
+- The promoted-primary export-target test `PASS`es
 - The clip failure-state test `PASS`es
 
 - [ ] **Step 5: Commit the export UX slice**
@@ -1939,6 +2845,7 @@ uv run pytest \
 Expected:
 
 - All listed backend/system tests `PASS`
+- This suite explicitly reuses `/realtime` handoff coverage from `tests/system/test_realtime_api.py::test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_handoffs` and `tests/system/test_realtime_runtime.py`
 
 - [ ] **Step 2: Run the frontend regression suite covering the new history page and affected shell/realtime flows**
 
@@ -1954,20 +2861,27 @@ npm --prefix apps/web test -- --run \
 Expected:
 
 - All listed frontend tests `PASS`
+- This suite explicitly reuses `/realtime` handoff coverage from `src/pages/RealtimePage.test.tsx` including the `"surfaces a history handoff link and a return-to-manual affordance from the active channel context"` case
 
-- [ ] **Step 3: Smoke-check the history route through the app shell in a local dev session**
+- [ ] **Step 3: Smoke-check the history route through the app shell with both replay and export flows**
 
 Run:
 
 ```bash
-uv run pytest tests/system/test_history_api.py -k "history_workspace_returns_timelines_media_and_selected_channels" -v
-npm --prefix apps/web test -- --run src/pages/HistoryPage.test.tsx -t "loads the history workspace from realtime handoff query params"
+uv run pytest tests/system/test_history_api.py -k "history_workspace_returns_primary_secondary_timelines_and_anchor_marker" -v
+uv run pytest tests/system/test_realtime_api.py -k "unified_events_focus_media_and_handoffs" -v
+uv run pytest tests/system/test_history_api.py -k "history_export_job_is_created_pending_then_reads_ready_with_protected_asset_download or history_clip_export_job_reads_ready_with_protected_clip_download or history_export_job_records_failure_reason_for_partial_gap_clip_window" -v
+npm --prefix apps/web test -- --run src/pages/RealtimePage.test.tsx -t "surfaces a history handoff link and a return-to-manual affordance from the active channel context"
+npm --prefix apps/web test -- --run src/pages/HistoryPage.test.tsx -t "loads the history workspace from realtime handoff query params|loads a default history workspace when /history is opened directly|scrubbing the timeline updates the shared anchor and refetches aligned workspace|synchronized replay keeps secondary cameras around the same anchor|renders gap, no-overlay, and unaligned states per channel without hiding other channels|downloads a snapshot asset when the export job settles ready|downloads a clip asset when the export job settles ready|shows a clip export failure reason without clearing the workspace"
 ```
 
 Expected:
 
 - The backend handoff/bootstrap test `PASS`es
-- The frontend handoff/bootstrap test `PASS`es
+- The reused realtime-to-history handoff backend contract test `PASS`es
+- The backend export success/failure smoke tests `PASS`
+- The reused realtime-to-history handoff frontend test `PASS`es
+- The frontend default-bootstrap, scrub, shared-anchor, visible-gap, and snapshot/clip export smoke tests `PASS`
 
 - [ ] **Step 4: Record the final Phase 7 feature commit**
 
