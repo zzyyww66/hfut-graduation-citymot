@@ -68,6 +68,7 @@ class HistoryExportAsset(Base):
         ForeignKey("history_export_jobs.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
+        unique=True,
     )
     storage_path: Mapped[str] = mapped_column(Text, nullable=False)
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)

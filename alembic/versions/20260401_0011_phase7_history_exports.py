@@ -88,7 +88,12 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["export_job_id"], ["history_export_jobs.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
     )
-    op.create_index("ix_history_export_assets_export_job_id", "history_export_assets", ["export_job_id"])
+    op.create_index(
+        "ix_history_export_assets_export_job_id",
+        "history_export_assets",
+        ["export_job_id"],
+        unique=True,
+    )
 
 
 def downgrade() -> None:

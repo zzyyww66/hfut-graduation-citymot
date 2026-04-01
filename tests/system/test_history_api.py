@@ -6,6 +6,14 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect
 
 from apps.api.db.models import HistoryExportAsset, HistoryExportJob
+from apps.api.settings import get_settings
+
+
+@pytest.fixture(autouse=True)
+def clear_settings_cache() -> None:
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 def build_alembic_config() -> Config:
@@ -15,6 +23,7 @@ def build_alembic_config() -> Config:
 def test_history_export_models_are_registered() -> None:
     assert HistoryExportJob.__tablename__ == "history_export_jobs"
     assert HistoryExportAsset.__tablename__ == "history_export_assets"
+    assert HistoryExportAsset.__table__.c.export_job_id.unique is True
 
 
 def test_phase_seven_migration_creates_history_export_constraints_and_indexes(
@@ -38,7 +47,7 @@ def test_phase_seven_migration_creates_history_export_constraints_and_indexes(
             for index in inspector.get_indexes("history_export_jobs")
         }
         asset_indexes = {
-            tuple(index["column_names"])
+            tuple(index["column_names"]): bool(index["unique"])
             for index in inspector.get_indexes("history_export_assets")
         }
     finally:
@@ -53,3 +62,4 @@ def test_phase_seven_migration_creates_history_export_constraints_and_indexes(
     assert ("result_version_id",) in job_indexes
     assert ("status",) in job_indexes
     assert ("export_job_id",) in asset_indexes
+    assert asset_indexes[("export_job_id",)] is True
