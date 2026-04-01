@@ -964,6 +964,33 @@ def test_history_export_creation_rejects_windows_longer_than_configured_max(
     assert "5" in str(response.json()["detail"])
 
 
+@pytest.mark.parametrize("export_kind", ["snapshot", "clip"])
+def test_history_export_creation_rejects_anchor_outside_requested_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    export_kind: str,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": export_kind,
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_BASE + timedelta(seconds=9)),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 422
+    assert "anchor_at" in str(response.json()["detail"])
+
+
 def test_history_export_creation_rejects_unknown_primary_camera(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
