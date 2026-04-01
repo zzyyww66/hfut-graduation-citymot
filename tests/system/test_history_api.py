@@ -17,6 +17,7 @@ from sqlalchemy import create_engine, inspect, select
 from apps.api.db.models import Camera, HistoryExportAsset, HistoryExportJob, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal
 from apps.api.settings import get_settings
+from apps.api.history.tickets import decode_history_media_ticket
 from tests.system.test_auth_api import bearer_headers, seed_readonly_user, seed_user
 from tests.system.test_realtime_api import build_operator_client, lookup_active_stream_session_id
 from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload
@@ -51,26 +52,27 @@ def _format_api_datetime(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def _issue_expired_history_media_ticket(
+def _issue_history_media_ticket(
     *,
+    user_id: int = 1,
     camera_id: int,
     profile: str,
     window_start: datetime,
     window_end: datetime,
+    expires_at: datetime,
 ) -> str:
     settings = get_settings()
     assert settings.auth_secret_key is not None
-    expired_at = datetime.now(UTC) - timedelta(seconds=30)
     return jwt.encode(
         {
-            "sub": "history-media",
+            "sub": str(user_id),
             "aud": "history-media",
             "camera_id": camera_id,
             "profile": profile,
             "window_start": window_start.isoformat(),
             "window_end": window_end.isoformat(),
-            "iat": expired_at - timedelta(seconds=30),
-            "exp": expired_at,
+            "iat": expires_at - timedelta(seconds=30),
+            "exp": expires_at,
         },
         settings.auth_secret_key.get_secret_value(),
         algorithm=settings.auth_algorithm,
@@ -124,6 +126,34 @@ def _replace_camera_recordings(
     camera_id: int,
     stream_session_id: int,
 ) -> None:
+    _replace_camera_recordings_with_specs(
+        tmp_path,
+        camera_id=camera_id,
+        segment_specs=[
+            (
+                stream_session_id,
+                0,
+                HISTORY_BASE + timedelta(seconds=7),
+                HISTORY_BASE + timedelta(seconds=14),
+                7,
+            ),
+            (
+                stream_session_id,
+                1,
+                HISTORY_BASE + timedelta(seconds=16),
+                HISTORY_BASE + timedelta(seconds=17),
+                2,
+            ),
+        ],
+    )
+
+
+def _replace_camera_recordings_with_specs(
+    tmp_path: Path,
+    *,
+    camera_id: int,
+    segment_specs: list[tuple[int, int, datetime, datetime, int]],
+) -> None:
     with SessionLocal() as session:
         camera = session.get(Camera, camera_id)
         assert camera is not None
@@ -135,21 +165,7 @@ def _replace_camera_recordings(
             session.delete(segment)
         session.flush()
 
-        segment_specs = [
-            (
-                0,
-                HISTORY_BASE + timedelta(seconds=7),
-                HISTORY_BASE + timedelta(seconds=14),
-                7,
-            ),
-            (
-                1,
-                HISTORY_BASE + timedelta(seconds=16),
-                HISTORY_BASE + timedelta(seconds=17),
-                2,
-            ),
-        ]
-        for segment_index, start_timestamp, end_timestamp, frame_count in segment_specs:
+        for stream_session_id, segment_index, start_timestamp, end_timestamp, frame_count in segment_specs:
             segment_dir = (
                 tmp_path
                 / "history-recordings"
@@ -289,6 +305,16 @@ def _playlist_asset_names(playlist_body: str) -> list[str]:
             continue
         asset_names.append(Path(urlparse(stripped).path).name)
     return asset_names
+
+
+def _playlist_total_duration_seconds(playlist_body: str) -> float:
+    total_duration = 0.0
+    for line in playlist_body.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("#EXTINF:"):
+            continue
+        total_duration += float(stripped.removeprefix("#EXTINF:").removesuffix(","))
+    return total_duration
 
 
 def _history_frame(
@@ -557,12 +583,27 @@ def test_history_media_playlist_rejects_expired_ticket_and_workspace_refresh_ret
     assert first_workspace.status_code == 200
     first_playlist_url = first_workspace.json()["primary_channel"]["media"]["playlist_url"]
 
-    expired_ticket = _issue_expired_history_media_ticket(
+    valid_ticket = _issue_history_media_ticket(
         camera_id=camera_id,
         profile="primary",
         window_start=HISTORY_GAP_FAILURE_START,
         window_end=HISTORY_GAP_FAILURE_END,
+        expires_at=datetime.now(UTC) + timedelta(seconds=30),
     )
+    valid_payload = decode_history_media_ticket(valid_ticket)
+    assert valid_payload.camera_id == camera_id
+    assert valid_payload.profile == "primary"
+
+    expired_ticket = _issue_history_media_ticket(
+        camera_id=camera_id,
+        profile="primary",
+        window_start=HISTORY_GAP_FAILURE_START,
+        window_end=HISTORY_GAP_FAILURE_END,
+        expires_at=datetime.now(UTC) - timedelta(seconds=30),
+    )
+    with pytest.raises(jwt.ExpiredSignatureError):
+        decode_history_media_ticket(expired_ticket)
+
     expired_response = client.get(
         f"/api/v1/history/media/cameras/{camera_id}/primary/index.m3u8",
         params={"ticket": expired_ticket},
@@ -771,24 +812,90 @@ def test_history_media_playlist_includes_segments_across_stream_restart_boundary
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
     _replace_camera_recordings_across_stream_restart(
         tmp_path,
         camera_id=camera_id,
         active_stream_session_id=stream_session_id,
     )
 
-    workspace_response = client.get(
-        "/api/v1/history/workspace",
-        headers=headers,
-        params=[("camera_ids", str(camera_id)), ("anchor_at", _format_api_datetime(HISTORY_BASE + timedelta(seconds=13)))],
+    playlist_response = client.get(
+        f"/api/v1/history/media/cameras/{camera_id}/primary/index.m3u8",
+        params={
+            "ticket": _issue_history_media_ticket(
+                camera_id=camera_id,
+                profile="primary",
+                window_start=HISTORY_BASE + timedelta(seconds=11),
+                window_end=HISTORY_BASE + timedelta(seconds=15),
+                expires_at=datetime.now(UTC) + timedelta(seconds=30),
+            )
+        },
     )
-    assert workspace_response.status_code == 200
-    playlist_url = workspace_response.json()["primary_channel"]["media"]["playlist_url"]
-
-    playlist_response = client.get(playlist_url)
     assert playlist_response.status_code == 200
 
     asset_names = _playlist_asset_names(playlist_response.text)
-    assert len(asset_names) == 4
-    assert len(set(asset_names)) == 4
+    assert len(asset_names) == 2
+    assert len(set(asset_names)) == 2
+    assert _playlist_total_duration_seconds(playlist_response.text) == pytest.approx(4.0)
+
+
+def test_history_media_playlist_trims_single_segment_to_requested_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    playlist_response = client.get(
+        f"/api/v1/history/media/cameras/{camera_id}/primary/index.m3u8",
+        params={
+            "ticket": _issue_history_media_ticket(
+                camera_id=camera_id,
+                profile="primary",
+                window_start=HISTORY_BASE + timedelta(seconds=10),
+                window_end=HISTORY_BASE + timedelta(seconds=12),
+                expires_at=datetime.now(UTC) + timedelta(seconds=30),
+            )
+        },
+    )
+
+    assert playlist_response.status_code == 200
+    assert len(_playlist_asset_names(playlist_response.text)) == 1
+    assert _playlist_total_duration_seconds(playlist_response.text) == pytest.approx(2.0)
+
+
+def test_history_media_playlist_returns_full_historical_window_beyond_live_playlist_length(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    _replace_camera_recordings_with_specs(
+        tmp_path,
+        camera_id=camera_id,
+        segment_specs=[
+            (
+                stream_session_id,
+                0,
+                HISTORY_BASE + timedelta(seconds=7),
+                HISTORY_BASE + timedelta(seconds=21),
+                14,
+            ),
+        ],
+    )
+
+    playlist_response = client.get(
+        f"/api/v1/history/media/cameras/{camera_id}/primary/index.m3u8",
+        params={
+            "ticket": _issue_history_media_ticket(
+                camera_id=camera_id,
+                profile="primary",
+                window_start=HISTORY_BASE + timedelta(seconds=7),
+                window_end=HISTORY_BASE + timedelta(seconds=21),
+                expires_at=datetime.now(UTC) + timedelta(seconds=30),
+            )
+        },
+    )
+
+    assert playlist_response.status_code == 200
+    assert len(_playlist_asset_names(playlist_response.text)) == 7
+    assert _playlist_total_duration_seconds(playlist_response.text) == pytest.approx(14.0)

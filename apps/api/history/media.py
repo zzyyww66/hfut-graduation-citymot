@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from sqlalchemy.orm import Session
 from apps.api.db.models import RecordingSegment
 from apps.api.history import HISTORY_MEDIA_PROFILES
 from apps.api.realtime.media import (
+    RealtimeHlsProfileState,
     RealtimeHlsSessionState,
     RecordingSegmentHlsProvider,
     _OutputSegment,
@@ -65,6 +67,8 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
 
         output_segments, _asset_sequences, _next_sequence_number = self._build_output_segments(
             source_segments,
+            window_start=normalized_start,
+            window_end=normalized_end,
             existing_asset_sequences={},
             next_sequence_number=0,
         )
@@ -178,6 +182,8 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         self,
         source_segments: list[_SourceSegment],
         *,
+        window_start: datetime,
+        window_end: datetime,
         existing_asset_sequences: dict[str, int],
         next_sequence_number: int,
     ) -> tuple[list[_OutputSegment], dict[str, int], int]:
@@ -187,11 +193,18 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         for source_segment in source_segments:
             frames_per_segment = max(int(round(source_segment.fps * self._segment_seconds)), 1)
             total_frames = max(source_segment.frame_count, 1)
+            trimmed_frame_start, trimmed_frame_end = self._window_frame_bounds(
+                source_segment,
+                window_start=window_start,
+                window_end=window_end,
+            )
+            if trimmed_frame_start >= trimmed_frame_end:
+                continue
             source_token = f"{int(source_segment.row.id):06d}"
             chunk_index = 0
 
-            for start_frame in range(0, total_frames, frames_per_segment):
-                frame_count = min(frames_per_segment, total_frames - start_frame)
+            for start_frame in range(trimmed_frame_start, trimmed_frame_end, frames_per_segment):
+                frame_count = min(frames_per_segment, trimmed_frame_end - start_frame)
                 output_name = f"segment-{source_token}-part-{chunk_index:06d}.ts"
                 sequence_number = active_asset_sequences.get(output_name)
                 if sequence_number is None:
@@ -210,18 +223,103 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                 )
                 chunk_index += 1
 
-        live_window_asset_names = {
-            output_segment.output_name
-            for output_segment in output_segments[-self._playlist_length :]
-        }
         return (
             output_segments,
             {
                 asset_name: active_asset_sequences[asset_name]
-                for asset_name in live_window_asset_names
+                for asset_name in {output_segment.output_name for output_segment in output_segments}
             },
             next_sequence_number,
         )
+
+    def _materialize_profile(
+        self,
+        *,
+        profile_root: Path,
+        profile: str,
+        output_segments: list[_OutputSegment],
+    ) -> RealtimeHlsProfileState:
+        profile_root.mkdir(parents=True, exist_ok=True)
+        width, height = self._profile_dimensions[profile]
+        if not output_segments:
+            return RealtimeHlsProfileState(
+                profile=profile,
+                status="unavailable",
+                playlist_path=profile_root / "index.m3u8",
+                asset_names=(),
+                error="No finalized recording segments were usable for history media",
+            )
+
+        active_asset_names = {output_segment.output_name for output_segment in output_segments}
+        self._cleanup_profile_assets(profile_root, active_asset_names=active_asset_names)
+        for output_segment in output_segments:
+            output_path = profile_root / output_segment.output_name
+            self._ensure_transport_segment(
+                output_segment=output_segment,
+                output_path=output_path,
+                width=width,
+                height=height,
+            )
+
+        playlist_entries = [
+            (output_segment.output_name, output_segment.duration_seconds)
+            for output_segment in output_segments
+        ]
+        playlist_path = profile_root / "index.m3u8"
+        self._write_history_playlist(
+            playlist_path,
+            playlist_entries=playlist_entries,
+            media_sequence=output_segments[0].sequence_number,
+        )
+        return RealtimeHlsProfileState(
+            profile=profile,
+            status="ready",
+            playlist_path=playlist_path,
+            asset_names=tuple(output_segment.output_name for output_segment in output_segments),
+        )
+
+    def _window_frame_bounds(
+        self,
+        source_segment: _SourceSegment,
+        *,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> tuple[int, int]:
+        segment_start = self._normalize_utc(source_segment.row.start_timestamp)
+        segment_end = self._normalize_utc(source_segment.row.end_timestamp)
+        overlap_start = max(segment_start, window_start)
+        overlap_end = min(segment_end, window_end)
+        if overlap_start >= overlap_end:
+            return 0, 0
+
+        fps = max(source_segment.fps, 1e-6)
+        total_frames = max(source_segment.frame_count, 1)
+        start_frame = min(max(int(math.ceil((overlap_start - segment_start).total_seconds() * fps)), 0), total_frames)
+        end_frame = min(max(int(math.ceil((overlap_end - segment_start).total_seconds() * fps)), 0), total_frames)
+        if end_frame <= start_frame:
+            end_frame = min(start_frame + 1, total_frames)
+        return start_frame, end_frame
+
+    def _write_history_playlist(
+        self,
+        playlist_path: Path,
+        *,
+        playlist_entries: list[tuple[str, float]],
+        media_sequence: int,
+    ) -> None:
+        target_duration = max(math.ceil(max(duration for _name, duration in playlist_entries)), 1)
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            f"#EXT-X-TARGETDURATION:{target_duration}",
+            f"#EXT-X-MEDIA-SEQUENCE:{media_sequence}",
+        ]
+        for asset_name, duration in playlist_entries:
+            lines.append(f"#EXTINF:{duration:.3f},")
+            lines.append(asset_name)
+        lines.append("#EXT-X-ENDLIST")
+        playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def _normalize_utc(self, value: datetime) -> datetime:
         if value.tzinfo is None:
