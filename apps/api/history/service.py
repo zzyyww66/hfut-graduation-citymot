@@ -1,0 +1,468 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session
+
+from apps.api.db.models import AnalysisResultVersion, Camera, FrameResult, RecordingSegment
+from apps.api.devices.service import list_cameras
+from apps.api.history.schemas import (
+    HistoryCameraOptionRead,
+    HistoryMediaDescriptorRead,
+    HistorySelectionRead,
+    HistoryTimelineItemRead,
+    HistoryTimelineRead,
+    HistoryWorkspaceChannelRead,
+    HistoryWorkspaceDetailSummaryRead,
+    HistoryWorkspaceSnapshotRead,
+)
+from apps.api.history.tickets import issue_history_media_ticket
+from apps.api.recordings.service import build_recording_gaps, ensure_camera_exists, list_recording_segments
+from apps.api.results.schemas import ResultOverlayRead
+from apps.api.results.service import query_camera_result_coverage, query_camera_result_overlay
+from apps.api.settings import get_settings
+
+RESULT_INTERVAL_PADDING = timedelta(milliseconds=250)
+ANCHOR_OVERLAY_TOLERANCE = timedelta(milliseconds=500)
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _timestamp_in_range(timestamp: datetime, *, start: datetime, end: datetime) -> bool:
+    if start == end:
+        return timestamp == start
+    return start <= timestamp < end
+
+
+def _resolve_primary_camera(
+    available_cameras: list[Camera],
+    *,
+    camera_ids: list[int] | None,
+    primary_camera_id: int | None,
+) -> tuple[list[Camera], Camera]:
+    if not available_cameras:
+        raise ValueError("No cameras are available for history playback")
+
+    camera_by_id = {camera.id: camera for camera in available_cameras}
+    requested_ids = list(camera_ids or [])
+    resolved_ids: list[int] = []
+
+    if primary_camera_id is not None and primary_camera_id in camera_by_id:
+        resolved_ids.append(primary_camera_id)
+    for camera_id in requested_ids:
+        if camera_id in camera_by_id and camera_id not in resolved_ids:
+            resolved_ids.append(camera_id)
+
+    if not resolved_ids:
+        resolved_ids.append(available_cameras[0].id)
+
+    selected_cameras = [camera_by_id[camera_id] for camera_id in resolved_ids]
+    primary_camera = selected_cameras[0]
+    return selected_cameras, primary_camera
+
+
+def _default_anchor_at(
+    db: Session,
+    *,
+    camera_id: int,
+    result_version_id: int | None = None,
+) -> datetime:
+    frame_statement = select(FrameResult).where(FrameResult.camera_id == camera_id)
+    if result_version_id is not None:
+        frame_statement = frame_statement.where(FrameResult.analysis_result_version_id == result_version_id)
+    latest_frame = db.scalar(frame_statement.order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id)))
+    if latest_frame is not None:
+        return _normalize_utc(latest_frame.absolute_timestamp)
+
+    latest_segment = db.scalar(
+        select(RecordingSegment)
+        .where(RecordingSegment.camera_id == camera_id, RecordingSegment.status != "expired")
+        .order_by(desc(RecordingSegment.end_timestamp), desc(RecordingSegment.id))
+    )
+    if latest_segment is not None:
+        segment_end = _normalize_utc(latest_segment.end_timestamp)
+        step_seconds = 1.0 / max(float(latest_segment.fps), 1.0)
+        candidate = segment_end - timedelta(seconds=step_seconds)
+        return max(candidate, _normalize_utc(latest_segment.start_timestamp))
+
+    return datetime.now(UTC)
+
+
+def _build_result_timeline_items(
+    *,
+    start: datetime,
+    end: datetime,
+    overlay: ResultOverlayRead,
+) -> list[HistoryTimelineItemRead]:
+    frame_timestamps = sorted(_normalize_utc(frame.absolute_timestamp) for frame in overlay.frames)
+    if not frame_timestamps:
+        return [
+            HistoryTimelineItemRead(
+                kind="result_gap",
+                start_timestamp=start,
+                end_timestamp=end,
+                label="Result gap",
+            )
+        ]
+
+    cursor = start
+    items: list[HistoryTimelineItemRead] = []
+    for frame_timestamp in frame_timestamps:
+        if frame_timestamp > cursor:
+            items.append(
+                HistoryTimelineItemRead(
+                    kind="result_gap",
+                    start_timestamp=cursor,
+                    end_timestamp=frame_timestamp,
+                    label="Result gap",
+                )
+            )
+        coverage_end = min(frame_timestamp + RESULT_INTERVAL_PADDING, end)
+        items.append(
+            HistoryTimelineItemRead(
+                kind="result_coverage",
+                start_timestamp=frame_timestamp,
+                end_timestamp=coverage_end,
+                label="Result coverage",
+            )
+        )
+        cursor = max(cursor, coverage_end)
+    if cursor < end:
+        items.append(
+            HistoryTimelineItemRead(
+                kind="result_gap",
+                start_timestamp=cursor,
+                end_timestamp=end,
+                label="Result gap",
+            )
+        )
+    return items
+
+
+def query_history_timeline(
+    db: Session,
+    *,
+    camera_id: int,
+    anchor_at: datetime,
+    start: datetime,
+    end: datetime,
+    result_version_id: int | None = None,
+) -> HistoryTimelineRead:
+    ensure_camera_exists(db, camera_id)
+    normalized_start = _normalize_utc(start)
+    normalized_end = _normalize_utc(end)
+    normalized_anchor = _normalize_utc(anchor_at)
+
+    segments = list_recording_segments(
+        db,
+        camera_id=camera_id,
+        start=normalized_start,
+        end=normalized_end,
+    )
+    gaps = build_recording_gaps(start=normalized_start, end=normalized_end, segments=segments)
+    coverage = query_camera_result_coverage(
+        db,
+        camera_id,
+        start=normalized_start,
+        end=normalized_end,
+        result_version_id=result_version_id,
+    )
+    overlay = query_camera_result_overlay(
+        db,
+        camera_id,
+        start=normalized_start,
+        end=normalized_end,
+        result_version_id=result_version_id,
+    )
+
+    items: list[HistoryTimelineItemRead] = []
+    for segment in segments:
+        if segment.status == "finalized" and segment.integrity_flag == "ok":
+            items.append(
+                HistoryTimelineItemRead(
+                    kind="recording_segment",
+                    start_timestamp=_normalize_utc(segment.start_timestamp),
+                    end_timestamp=_normalize_utc(segment.end_timestamp),
+                    label="Recording coverage",
+                )
+            )
+
+    for gap in gaps:
+        reason = str(gap["reason"])
+        items.append(
+            HistoryTimelineItemRead(
+                kind="degraded_segment" if reason == "degraded_segment" else "playback_gap",
+                start_timestamp=_normalize_utc(gap["start_timestamp"]),
+                end_timestamp=_normalize_utc(gap["end_timestamp"]),
+                label="Degraded recording" if reason == "degraded_segment" else "Playback gap",
+            )
+        )
+
+    items.extend(
+        _build_result_timeline_items(
+            start=normalized_start,
+            end=normalized_end,
+            overlay=overlay,
+        )
+    )
+    items.sort(key=lambda item: (item.start_timestamp, item.end_timestamp, item.kind))
+
+    return HistoryTimelineRead(
+        camera_id=camera_id,
+        anchor_at=normalized_anchor,
+        items=items,
+        alignment_warning_count_total=coverage.unaligned_frame_count,
+    )
+
+
+def _recording_state_at_anchor(anchor_at: datetime, *, timeline: HistoryTimelineRead) -> str:
+    normalized_anchor = _normalize_utc(anchor_at)
+    for item in timeline.items:
+        if item.kind not in {"recording_segment", "playback_gap", "degraded_segment"}:
+            continue
+        if _timestamp_in_range(
+            normalized_anchor,
+            start=item.start_timestamp,
+            end=item.end_timestamp,
+        ):
+            if item.kind == "playback_gap":
+                return "gap"
+            if item.kind == "degraded_segment":
+                return "degraded"
+            return "ready"
+    return "gap"
+
+
+def _overlay_state_at_anchor(anchor_at: datetime, *, overlay: ResultOverlayRead) -> tuple[str, str]:
+    normalized_anchor = _normalize_utc(anchor_at)
+    anchor_frames = [
+        frame
+        for frame in overlay.frames
+        if abs((_normalize_utc(frame.absolute_timestamp) - normalized_anchor).total_seconds())
+        <= ANCHOR_OVERLAY_TOLERANCE.total_seconds()
+    ]
+    if not anchor_frames:
+        return "no_overlay", "No overlay coverage at anchor"
+    if any(frame.alignment_status == "aligned" for frame in anchor_frames):
+        return "ready", "Overlay aligned at anchor"
+    if any(frame.alignment_status == "unaligned" for frame in anchor_frames):
+        return "unaligned", "Overlay unaligned at anchor"
+    return "degraded", "Overlay degraded at anchor"
+
+
+def _channel_state(*, recording_state: str, overlay_state: str) -> str:
+    if recording_state == "gap":
+        return "gap"
+    if recording_state == "degraded" or overlay_state in {"unaligned", "degraded"}:
+        return "degraded"
+    if overlay_state == "no_overlay":
+        return "no_overlay"
+    return "ready"
+
+
+def _camera_has_windowed_media(
+    db: Session,
+    *,
+    camera_id: int,
+    start: datetime,
+    end: datetime,
+) -> bool:
+    segments = list_recording_segments(db, camera_id=camera_id, start=start, end=end)
+    return any(segment.status == "finalized" and segment.integrity_flag == "ok" for segment in segments)
+
+
+def _build_media_descriptor(
+    *,
+    user_id: int,
+    camera_id: int,
+    profile: str,
+    window_start: datetime,
+    window_end: datetime,
+    ready: bool,
+) -> HistoryMediaDescriptorRead:
+    settings = get_settings()
+    expires_at = datetime.now(UTC) + timedelta(seconds=settings.realtime_media_ticket_ttl_seconds)
+    ticket = issue_history_media_ticket(
+        user_id=user_id,
+        camera_id=camera_id,
+        profile=profile,
+        window_start=window_start,
+        window_end=window_end,
+    )
+    return HistoryMediaDescriptorRead(
+        camera_id=camera_id,
+        profile=profile,
+        playlist_url=f"/api/v1/history/media/cameras/{camera_id}/{profile}/index.m3u8?ticket={ticket}",
+        expires_at=expires_at,
+        status="ready" if ready else "unavailable",
+    )
+
+
+def build_history_workspace(
+    db: Session,
+    *,
+    user_id: int,
+    camera_ids: list[int] | None,
+    anchor_at: datetime | None,
+    primary_camera_id: int | None = None,
+    result_version_id: int | None = None,
+) -> HistoryWorkspaceSnapshotRead:
+    settings = get_settings()
+    available_cameras = list_cameras(db)
+    selected_cameras, primary_camera = _resolve_primary_camera(
+        available_cameras,
+        camera_ids=camera_ids,
+        primary_camera_id=primary_camera_id,
+    )
+
+    resolved_anchor_at = (
+        _default_anchor_at(db, camera_id=primary_camera.id, result_version_id=result_version_id)
+        if anchor_at is None
+        else _normalize_utc(anchor_at)
+    )
+    window_seconds = min(settings.history_default_window_seconds, settings.history_max_window_seconds)
+    half_window = timedelta(seconds=window_seconds / 2)
+    window_start = resolved_anchor_at - half_window
+    window_end = resolved_anchor_at + half_window
+
+    timelines: list[HistoryTimelineRead] = []
+    overlays: list[ResultOverlayRead] = []
+    media_descriptors: list[HistoryMediaDescriptorRead] = []
+    channels: list[HistoryWorkspaceChannelRead] = []
+
+    for camera in selected_cameras:
+        timeline = query_history_timeline(
+            db,
+            camera_id=camera.id,
+            anchor_at=resolved_anchor_at,
+            start=window_start,
+            end=window_end,
+            result_version_id=result_version_id,
+        )
+        overlay = query_camera_result_overlay(
+            db,
+            camera.id,
+            start=window_start,
+            end=window_end,
+            result_version_id=result_version_id,
+        )
+        profile = "primary" if camera.id == primary_camera.id else "tile"
+        media_descriptor = _build_media_descriptor(
+            user_id=user_id,
+            camera_id=camera.id,
+            profile=profile,
+            window_start=window_start,
+            window_end=window_end,
+            ready=_camera_has_windowed_media(
+                db,
+                camera_id=camera.id,
+                start=window_start,
+                end=window_end,
+            ),
+        )
+
+        recording_state = _recording_state_at_anchor(resolved_anchor_at, timeline=timeline)
+        overlay_state, overlay_label = _overlay_state_at_anchor(resolved_anchor_at, overlay=overlay)
+        channel_state = _channel_state(
+            recording_state=recording_state,
+            overlay_state=overlay_state,
+        )
+        anchor_label = "Playback gap at anchor" if recording_state == "gap" else overlay_label
+
+        timelines.append(timeline)
+        overlays.append(overlay)
+        media_descriptors.append(media_descriptor)
+        channels.append(
+            HistoryWorkspaceChannelRead(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                display_name=camera.name,
+                channel_state=channel_state,
+                recording_state=recording_state,
+                overlay_state=overlay_state,
+                anchor_label=anchor_label,
+                focused=camera.id == primary_camera.id,
+                media=media_descriptor,
+            )
+        )
+
+    primary_channel = next(channel for channel in channels if channel.camera_id == primary_camera.id)
+    primary_overlay = next(
+        (overlay for overlay in overlays if overlay.camera_id == primary_camera.id),
+        None,
+    )
+    detail_notes = [
+        f"{channel.display_name}: {channel.anchor_label}"
+        for channel in channels
+        if channel.channel_state != "ready"
+    ]
+
+    return HistoryWorkspaceSnapshotRead(
+        selection=HistorySelectionRead(
+            anchor_at=resolved_anchor_at,
+            window_start=window_start,
+            window_end=window_end,
+            primary_camera_id=primary_camera.id,
+            camera_ids=[camera.id for camera in selected_cameras],
+            result_version_id=result_version_id,
+        ),
+        available_cameras=[
+            HistoryCameraOptionRead(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                display_name=camera.name,
+            )
+            for camera in available_cameras
+        ],
+        primary_channel=primary_channel,
+        secondary_channels=[channel for channel in channels if channel.camera_id != primary_camera.id],
+        detail_summary=HistoryWorkspaceDetailSummaryRead(
+            anchor_at=resolved_anchor_at,
+            window_start=window_start,
+            window_end=window_end,
+            primary_camera_id=primary_channel.camera_id,
+            primary_camera_name=primary_channel.display_name,
+            result_version_id=primary_overlay.result_version_id if primary_overlay is not None else result_version_id,
+            result_version_slug=None if primary_overlay is None else primary_overlay.result_version_slug,
+            alignment_warning_count_total=sum(timeline.alignment_warning_count_total for timeline in timelines),
+            notes=detail_notes,
+        ),
+        timelines=timelines,
+        overlays=overlays,
+        media=media_descriptors,
+        export_capabilities={"snapshot": True, "clip": True},
+        server_time=datetime.now(UTC),
+    )
+
+
+def resolve_history_media_asset(
+    db: Session,
+    *,
+    camera_id: int,
+    profile: str,
+    window_start: datetime,
+    window_end: datetime,
+    asset_name: str,
+) -> Path:
+    camera = db.get(Camera, camera_id)
+    if camera is None:
+        raise ValueError(f"Camera {camera_id} does not exist")
+
+    from apps.api.history.provider import get_history_media_provider
+
+    return get_history_media_provider().resolve_asset_path(
+        db,
+        camera_id=camera_id,
+        camera_slug=camera.slug,
+        stream_session_id=None,
+        profile=profile,
+        window_start=_normalize_utc(window_start),
+        window_end=_normalize_utc(window_end),
+        asset_name=asset_name,
+    )

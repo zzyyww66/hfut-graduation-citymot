@@ -1,12 +1,32 @@
-from pathlib import Path
+from __future__ import annotations
 
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import cv2
+import jwt
+import numpy as np
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, select
 
-from apps.api.db.models import HistoryExportAsset, HistoryExportJob
+from apps.api.db.models import Camera, HistoryExportAsset, HistoryExportJob, RecordingSegment, StreamSession
+from apps.api.db.session import SessionLocal
 from apps.api.settings import get_settings
+from tests.system.test_auth_api import bearer_headers, seed_readonly_user, seed_user
+from tests.system.test_realtime_api import build_operator_client, lookup_active_stream_session_id
+from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload
+
+HISTORY_BASE = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
+HISTORY_ANCHOR_AT = HISTORY_BASE + timedelta(seconds=12)
+HISTORY_CLIP_READY_START = HISTORY_BASE + timedelta(seconds=10)
+HISTORY_CLIP_READY_END = HISTORY_BASE + timedelta(seconds=14)
+HISTORY_GAP_FAILURE_START = HISTORY_BASE + timedelta(seconds=7)
+HISTORY_GAP_FAILURE_END = HISTORY_BASE + timedelta(seconds=17)
 
 
 @pytest.fixture(autouse=True)
@@ -18,6 +38,382 @@ def clear_settings_cache() -> None:
 
 def build_alembic_config() -> Config:
     return Config("alembic.ini")
+
+
+@pytest.fixture(autouse=True)
+def restore_session_local_bind() -> None:
+    original_bind = SessionLocal.kw.get("bind")
+    yield
+    SessionLocal.configure(bind=original_bind)
+
+
+def _format_api_datetime(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def _issue_expired_history_media_ticket(
+    *,
+    camera_id: int,
+    profile: str,
+    window_start: datetime,
+    window_end: datetime,
+) -> str:
+    settings = get_settings()
+    assert settings.auth_secret_key is not None
+    expired_at = datetime.now(UTC) - timedelta(seconds=30)
+    return jwt.encode(
+        {
+            "sub": "history-media",
+            "aud": "history-media",
+            "camera_id": camera_id,
+            "profile": profile,
+            "window_start": window_start.isoformat(),
+            "window_end": window_end.isoformat(),
+            "iat": expired_at - timedelta(seconds=30),
+            "exp": expired_at,
+        },
+        settings.auth_secret_key.get_secret_value(),
+        algorithm=settings.auth_algorithm,
+    )
+
+
+def _write_segment_frames(
+    segment_dir: Path,
+    *,
+    camera_id: int,
+    stream_session_id: int,
+    segment_index: int,
+    start_timestamp: datetime,
+    end_timestamp: datetime,
+    frame_count: int,
+    fps: float,
+) -> None:
+    segment_dir.mkdir(parents=True, exist_ok=True)
+    for frame_index in range(frame_count):
+        frame = np.full((48, 72, 3), 24 + (frame_index * 18), dtype=np.uint8)
+        cv2.putText(
+            frame,
+            f"C{camera_id}F{frame_index}",
+            (4, 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        written = cv2.imwrite(str(segment_dir / f"frame-{frame_index:06d}.jpg"), frame)
+        assert written is True
+
+    metadata = {
+        "camera_id": camera_id,
+        "stream_session_id": stream_session_id,
+        "segment_index": segment_index,
+        "start_timestamp": start_timestamp.isoformat(),
+        "end_timestamp": end_timestamp.isoformat(),
+        "frame_count": frame_count,
+        "fps": fps,
+        "status": "finalized",
+        "integrity_flag": "ok",
+    }
+    (segment_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
+
+def _replace_camera_recordings(
+    tmp_path: Path,
+    *,
+    camera_id: int,
+    stream_session_id: int,
+) -> None:
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        existing_segments = session.scalars(
+            select(RecordingSegment).where(RecordingSegment.camera_id == camera_id)
+        ).all()
+        for segment in existing_segments:
+            session.delete(segment)
+        session.flush()
+
+        segment_specs = [
+            (
+                0,
+                HISTORY_BASE + timedelta(seconds=7),
+                HISTORY_BASE + timedelta(seconds=14),
+                7,
+            ),
+            (
+                1,
+                HISTORY_BASE + timedelta(seconds=16),
+                HISTORY_BASE + timedelta(seconds=17),
+                2,
+            ),
+        ]
+        for segment_index, start_timestamp, end_timestamp, frame_count in segment_specs:
+            segment_dir = (
+                tmp_path
+                / "history-recordings"
+                / camera.slug
+                / str(stream_session_id)
+                / f"segment-{segment_index:06d}"
+            )
+            _write_segment_frames(
+                segment_dir,
+                camera_id=camera_id,
+                stream_session_id=stream_session_id,
+                segment_index=segment_index,
+                start_timestamp=start_timestamp,
+                end_timestamp=end_timestamp,
+                frame_count=frame_count,
+                fps=1.0,
+            )
+            session.add(
+                RecordingSegment(
+                    camera_id=camera_id,
+                    stream_session_id=stream_session_id,
+                    segment_index=segment_index,
+                    start_timestamp=start_timestamp,
+                    end_timestamp=end_timestamp,
+                    local_path=str(segment_dir),
+                    container="jpeg_sequence",
+                    codec="jpeg",
+                    fps=1.0,
+                    frame_count=frame_count,
+                    duration_seconds=max((end_timestamp - start_timestamp).total_seconds(), 1.0),
+                    status="finalized",
+                    integrity_flag="ok",
+                )
+            )
+
+        session.commit()
+
+
+def _replace_camera_recordings_across_stream_restart(
+    tmp_path: Path,
+    *,
+    camera_id: int,
+    active_stream_session_id: int,
+) -> None:
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        existing_segments = session.scalars(
+            select(RecordingSegment).where(RecordingSegment.camera_id == camera_id)
+        ).all()
+        for segment in existing_segments:
+            session.delete(segment)
+        session.flush()
+
+        active_stream_session = session.get(StreamSession, active_stream_session_id)
+        assert active_stream_session is not None
+
+        restarted_stream_session = StreamSession(
+            camera_id=camera_id,
+            status="stopped",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source=dict(active_stream_session.normalized_source),
+            started_at=HISTORY_BASE + timedelta(seconds=8),
+            last_heartbeat_at=HISTORY_BASE + timedelta(seconds=12),
+            stopped_at=HISTORY_BASE + timedelta(seconds=13),
+        )
+        session.add(restarted_stream_session)
+        session.flush()
+
+        active_stream_session.started_at = HISTORY_BASE + timedelta(seconds=13)
+        active_stream_session.last_heartbeat_at = HISTORY_BASE + timedelta(seconds=16)
+        session.add(active_stream_session)
+
+        segment_specs = [
+            (
+                restarted_stream_session.id,
+                0,
+                HISTORY_BASE + timedelta(seconds=10),
+                HISTORY_BASE + timedelta(seconds=13),
+                3,
+            ),
+            (
+                active_stream_session_id,
+                0,
+                HISTORY_BASE + timedelta(seconds=13),
+                HISTORY_BASE + timedelta(seconds=16),
+                3,
+            ),
+        ]
+        for stream_session_id, segment_index, start_timestamp, end_timestamp, frame_count in segment_specs:
+            segment_dir = (
+                tmp_path
+                / "history-recordings"
+                / camera.slug
+                / str(stream_session_id)
+                / f"segment-{segment_index:06d}"
+            )
+            _write_segment_frames(
+                segment_dir,
+                camera_id=camera_id,
+                stream_session_id=stream_session_id,
+                segment_index=segment_index,
+                start_timestamp=start_timestamp,
+                end_timestamp=end_timestamp,
+                frame_count=frame_count,
+                fps=1.0,
+            )
+            session.add(
+                RecordingSegment(
+                    camera_id=camera_id,
+                    stream_session_id=stream_session_id,
+                    segment_index=segment_index,
+                    start_timestamp=start_timestamp,
+                    end_timestamp=end_timestamp,
+                    local_path=str(segment_dir),
+                    container="jpeg_sequence",
+                    codec="jpeg",
+                    fps=1.0,
+                    frame_count=frame_count,
+                    duration_seconds=max((end_timestamp - start_timestamp).total_seconds(), 1.0),
+                    status="finalized",
+                    integrity_flag="ok",
+                )
+            )
+
+        session.commit()
+
+
+def _playlist_asset_names(playlist_body: str) -> list[str]:
+    asset_names: list[str] = []
+    for line in playlist_body.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        asset_names.append(Path(urlparse(stripped).path).name)
+    return asset_names
+
+
+def _history_frame(
+    *,
+    frame_index: int,
+    frame_timestamp_ms: int,
+    track_id: int,
+) -> dict[str, object]:
+    return {
+        "frame_index": frame_index,
+        "frame_timestamp_ms": frame_timestamp_ms,
+        "detections": [{"bbox": [10, 12, 44, 42], "score": 0.94, "class_id": 0}],
+        "tracks": [{"track_id": track_id, "bbox": [10, 12, 44, 42], "score": 0.91, "class_id": 0}],
+        "track_points": [{"track_id": track_id, "anchor_x": 28.0, "anchor_y": 42.0}],
+        "events": [],
+    }
+
+
+def _ingest_history_results(
+    client: TestClient,
+    *,
+    camera_id: int,
+    stream_session_id: int,
+    camera_slug: str,
+    batch_sequence: int,
+) -> int:
+    payload = build_ingest_payload(
+        camera_id,
+        stream_session_id,
+        batch_sequence=batch_sequence,
+        track_id=100 + batch_sequence,
+    )
+    payload["camera_slug"] = camera_slug
+    payload["dataset_started_at"] = _format_api_datetime(HISTORY_BASE)
+    payload["frames"] = [
+        _history_frame(frame_index=batch_sequence * 10, frame_timestamp_ms=10000, track_id=100 + batch_sequence),
+        _history_frame(frame_index=(batch_sequence * 10) + 1, frame_timestamp_ms=12000, track_id=101 + batch_sequence),
+    ]
+    response = client.post("/api/v1/results/ingest/batches", headers=EDGE_HEADERS, json=payload)
+    assert response.status_code == 202
+    return int(response.json()["result_version_id"])
+
+
+def seed_history_window(
+    client: TestClient,
+    tmp_path: Path,
+    *,
+    camera_id: int,
+    stream_session_id: int,
+    include_secondary_camera: bool = False,
+    secondary_camera_id: int | None = None,
+    secondary_overlay_state: str = "ready",
+) -> int:
+    with SessionLocal() as session:
+        primary_camera = session.get(Camera, camera_id)
+        assert primary_camera is not None
+        primary_slug = primary_camera.slug
+
+    _replace_camera_recordings(
+        tmp_path,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+    )
+    result_version_id = _ingest_history_results(
+        client,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        camera_slug=primary_slug,
+        batch_sequence=1,
+    )
+
+    if include_secondary_camera:
+        assert secondary_camera_id is not None
+        secondary_stream_session_id = lookup_active_stream_session_id(secondary_camera_id)
+        with SessionLocal() as session:
+            secondary_camera = session.get(Camera, secondary_camera_id)
+            assert secondary_camera is not None
+            secondary_slug = secondary_camera.slug
+        _replace_camera_recordings(
+            tmp_path,
+            camera_id=secondary_camera_id,
+            stream_session_id=secondary_stream_session_id,
+        )
+        if secondary_overlay_state == "ready":
+            _ingest_history_results(
+                client,
+                camera_id=secondary_camera_id,
+                stream_session_id=secondary_stream_session_id,
+                camera_slug=secondary_slug,
+                batch_sequence=2,
+            )
+
+    return result_version_id
+
+
+def build_second_history_headers(client: TestClient) -> dict[str, str]:
+    with SessionLocal() as session:
+        seed_user(
+            session,
+            email="history-peer@citymot.io",
+            password="history-peer-pass",
+            display_name="History Peer",
+            permission_slugs=["overview:view", "history:view"],
+            role_slug="history_peer",
+            role_name="History Peer",
+        )
+
+    login_response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "history-peer@citymot.io", "password": "history-peer-pass"},
+    )
+    assert login_response.status_code == 200
+    return bearer_headers(str(login_response.json()["access_token"]))
+
+
+def build_no_history_permission_headers(client: TestClient) -> dict[str, str]:
+    with SessionLocal() as session:
+        seed_readonly_user(session)
+
+    login_response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "viewer@citymot.io", "password": "viewer-pass"},
+    )
+    assert login_response.status_code == 200
+    return bearer_headers(str(login_response.json()["access_token"]))
 
 
 def test_history_export_models_are_registered() -> None:
@@ -63,3 +459,336 @@ def test_phase_seven_migration_creates_history_export_constraints_and_indexes(
     assert ("status",) in job_indexes
     assert ("export_job_id",) in asset_indexes
     assert asset_indexes[("export_job_id",)] is True
+
+
+def test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    result_version_id = seed_history_window(
+        client,
+        tmp_path,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        include_secondary_camera=True,
+        secondary_camera_id=camera_ids[1],
+        secondary_overlay_state="no_overlay",
+    )
+
+    response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[
+            ("camera_ids", str(camera_id)),
+            ("camera_ids", str(camera_ids[1])),
+            ("anchor_at", _format_api_datetime(HISTORY_ANCHOR_AT)),
+            ("result_version_id", str(result_version_id)),
+        ],
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["selection"]["primary_camera_id"] == camera_id
+    assert body["selection"]["camera_ids"] == [camera_id, camera_ids[1]]
+    assert body["selection"]["result_version_id"] == result_version_id
+    assert body["primary_channel"]["camera_id"] == camera_id
+    assert body["secondary_channels"][0]["camera_id"] == camera_ids[1]
+    assert body["timelines"][0]["anchor_at"] == _format_api_datetime(HISTORY_ANCHOR_AT)
+    assert any(item["kind"] == "recording_segment" for item in body["timelines"][0]["items"])
+    assert any(item["kind"] == "playback_gap" for item in body["timelines"][0]["items"])
+    assert any(item["kind"] == "result_coverage" for item in body["timelines"][0]["items"])
+    assert body["secondary_channels"][0]["channel_state"] == "no_overlay"
+    assert body["detail_summary"]["primary_camera_id"] == camera_id
+    assert any(media["playlist_url"].startswith("/api/v1/history/media/cameras/") for media in body["media"])
+
+
+def test_history_workspace_defaults_when_handoff_params_are_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.get("/api/v1/history/workspace", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["selection"]["primary_camera_id"] == camera_id
+    assert body["selection"]["camera_ids"] == [camera_id]
+    assert body["selection"]["anchor_at"].endswith("Z")
+
+
+def test_history_media_playlist_requires_scoped_ticket(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    workspace_response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", _format_api_datetime(HISTORY_ANCHOR_AT))],
+    )
+    assert workspace_response.status_code == 200
+    playlist_url = workspace_response.json()["primary_channel"]["media"]["playlist_url"]
+
+    playlist_response = client.get(playlist_url)
+    assert playlist_response.status_code == 200
+    assert "#EXTM3U" in playlist_response.text
+
+    forbidden = client.get(f"/api/v1/history/media/cameras/{camera_id}/primary/index.m3u8")
+    assert forbidden.status_code == 403
+
+
+def test_history_media_playlist_rejects_expired_ticket_and_workspace_refresh_returns_fresh_ticket(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    first_workspace = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", _format_api_datetime(HISTORY_ANCHOR_AT))],
+    )
+    assert first_workspace.status_code == 200
+    first_playlist_url = first_workspace.json()["primary_channel"]["media"]["playlist_url"]
+
+    expired_ticket = _issue_expired_history_media_ticket(
+        camera_id=camera_id,
+        profile="primary",
+        window_start=HISTORY_GAP_FAILURE_START,
+        window_end=HISTORY_GAP_FAILURE_END,
+    )
+    expired_response = client.get(
+        f"/api/v1/history/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": expired_ticket},
+    )
+    assert expired_response.status_code == 403
+
+    refreshed_workspace = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", _format_api_datetime(HISTORY_ANCHOR_AT))],
+    )
+    assert refreshed_workspace.status_code == 200
+    refreshed_playlist_url = refreshed_workspace.json()["primary_channel"]["media"]["playlist_url"]
+
+    assert refreshed_playlist_url != first_playlist_url
+    assert parse_qs(urlparse(refreshed_playlist_url).query)["ticket"][0]
+
+
+def test_history_workspace_handoff_params_do_not_bypass_history_view_permission(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, _operator_headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    forbidden_headers = build_no_history_permission_headers(client)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.get(
+        "/api/v1/history/workspace",
+        headers=forbidden_headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", _format_api_datetime(HISTORY_ANCHOR_AT))],
+    )
+
+    assert response.status_code == 403
+
+
+def test_history_export_job_is_created_pending_then_reads_ready_with_protected_asset_download(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_GAP_FAILURE_START),
+            "window_end": _format_api_datetime(HISTORY_GAP_FAILURE_END),
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body["status"] == "pending"
+    assert body["asset"] is None
+
+    status_response = client.get(f"/api/v1/history/exports/{body['id']}", headers=headers)
+    assert status_response.status_code == 200
+    status_body = status_response.json()
+    assert status_body["status"] == "ready"
+    assert status_body["asset"]["content_type"].startswith("image/")
+
+    asset_response = client.get(f"/api/v1/history/exports/{status_body['id']}/asset", headers=headers)
+    assert asset_response.status_code == 200
+    assert asset_response.headers["content-type"].startswith("image/")
+    assert asset_response.content
+
+
+def test_history_export_asset_rejects_non_owner_download(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, owner_headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    intruder_headers = build_second_history_headers(client)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=owner_headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    owner_status = client.get(f"/api/v1/history/exports/{export_id}", headers=owner_headers)
+    assert owner_status.status_code == 200
+    assert owner_status.json()["status"] == "ready"
+
+    intruder_response = client.get(
+        f"/api/v1/history/exports/{export_id}/asset",
+        headers=intruder_headers,
+    )
+    assert intruder_response.status_code == 404
+
+
+def test_history_clip_export_job_reads_ready_with_protected_clip_download(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "clip",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 202
+    status_response = client.get(f"/api/v1/history/exports/{response.json()['id']}", headers=headers)
+    assert status_response.status_code == 200
+    status_body = status_response.json()
+    assert status_body["status"] == "ready"
+    assert status_body["asset"]["content_type"] == "video/mp4"
+
+    asset_response = client.get(
+        f"/api/v1/history/exports/{status_body['id']}/asset",
+        headers=headers,
+    )
+    assert asset_response.status_code == 200
+    assert asset_response.headers["content-type"] == "video/mp4"
+    assert asset_response.content
+
+
+def test_history_export_job_records_failure_reason_for_partial_gap_clip_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "clip",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_GAP_FAILURE_START),
+            "window_end": _format_api_datetime(HISTORY_GAP_FAILURE_END),
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 202
+    job_id = int(response.json()["id"])
+
+    status_response = client.get(f"/api/v1/history/exports/{job_id}", headers=headers)
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "failed"
+    assert "gap" in status_response.json()["failure_reason"].lower()
+
+
+def test_history_snapshot_export_fails_when_anchor_is_inside_playback_gap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    anchor_in_gap = HISTORY_BASE + timedelta(seconds=15)
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(anchor_in_gap),
+            "window_start": _format_api_datetime(HISTORY_GAP_FAILURE_START),
+            "window_end": _format_api_datetime(HISTORY_GAP_FAILURE_END),
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 202
+    status_response = client.get(f"/api/v1/history/exports/{response.json()['id']}", headers=headers)
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "failed"
+    assert "gap" in status_response.json()["failure_reason"].lower()
+
+
+def test_history_media_playlist_includes_segments_across_stream_restart_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    _replace_camera_recordings_across_stream_restart(
+        tmp_path,
+        camera_id=camera_id,
+        active_stream_session_id=stream_session_id,
+    )
+
+    workspace_response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", _format_api_datetime(HISTORY_BASE + timedelta(seconds=13)))],
+    )
+    assert workspace_response.status_code == 200
+    playlist_url = workspace_response.json()["primary_channel"]["media"]["playlist_url"]
+
+    playlist_response = client.get(playlist_url)
+    assert playlist_response.status_code == 200
+
+    asset_names = _playlist_asset_names(playlist_response.text)
+    assert len(asset_names) == 4
+    assert len(set(asset_names)) == 4

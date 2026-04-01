@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from apps.api.results.schemas import ResultOverlayRead
+
+HistoryTimelineItemKind = Literal[
+    "recording_segment",
+    "playback_gap",
+    "degraded_segment",
+    "result_coverage",
+    "result_gap",
+]
+HistoryChannelState = Literal["ready", "gap", "no_overlay", "degraded"]
+HistoryRecordingState = Literal["ready", "gap", "degraded"]
+HistoryOverlayState = Literal["ready", "no_overlay", "unaligned", "degraded"]
+HistoryMediaProfile = Literal["primary", "tile"]
+HistoryExportKind = Literal["snapshot", "clip"]
+HistoryExportStatus = Literal["pending", "processing", "ready", "failed"]
+
+
+class HistorySelectionRead(BaseModel):
+    anchor_at: datetime
+    window_start: datetime
+    window_end: datetime
+    primary_camera_id: int
+    camera_ids: list[int]
+    result_version_id: int | None = None
+
+
+class HistoryTimelineItemRead(BaseModel):
+    kind: HistoryTimelineItemKind
+    start_timestamp: datetime
+    end_timestamp: datetime
+    label: str
+
+
+class HistoryTimelineRead(BaseModel):
+    camera_id: int
+    anchor_at: datetime
+    items: list[HistoryTimelineItemRead]
+    alignment_warning_count_total: int
+
+
+class HistoryCameraOptionRead(BaseModel):
+    camera_id: int
+    camera_slug: str
+    display_name: str
+
+
+class HistoryMediaDescriptorRead(BaseModel):
+    camera_id: int
+    profile: HistoryMediaProfile
+    playlist_url: str
+    expires_at: datetime
+    status: str
+
+
+class HistoryWorkspaceChannelRead(BaseModel):
+    camera_id: int
+    camera_slug: str
+    display_name: str
+    channel_state: HistoryChannelState
+    recording_state: HistoryRecordingState
+    overlay_state: HistoryOverlayState
+    anchor_label: str
+    focused: bool
+    media: HistoryMediaDescriptorRead
+
+
+class HistoryWorkspaceDetailSummaryRead(BaseModel):
+    anchor_at: datetime
+    window_start: datetime
+    window_end: datetime
+    primary_camera_id: int
+    primary_camera_name: str
+    result_version_id: int | None
+    result_version_slug: str | None
+    alignment_warning_count_total: int
+    notes: list[str]
+
+
+class HistoryWorkspaceSnapshotRead(BaseModel):
+    selection: HistorySelectionRead
+    available_cameras: list[HistoryCameraOptionRead]
+    primary_channel: HistoryWorkspaceChannelRead
+    secondary_channels: list[HistoryWorkspaceChannelRead]
+    detail_summary: HistoryWorkspaceDetailSummaryRead
+    timelines: list[HistoryTimelineRead]
+    overlays: list[ResultOverlayRead]
+    media: list[HistoryMediaDescriptorRead]
+    export_capabilities: dict[str, bool]
+    server_time: datetime
+
+
+class HistoryExportJobCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    export_kind: HistoryExportKind
+    primary_camera_id: int
+    camera_ids: list[int] = Field(min_length=1)
+    anchor_at: datetime
+    window_start: datetime
+    window_end: datetime
+    include_overlays: bool = True
+    result_version_id: int | None = None
+
+    @model_validator(mode="after")
+    def validate_export_window(self) -> "HistoryExportJobCreate":
+        if self.window_start >= self.window_end:
+            raise ValueError("window_start must be before window_end")
+        if self.primary_camera_id not in self.camera_ids:
+            raise ValueError("primary_camera_id must be included in camera_ids")
+        return self
+
+
+class HistoryExportAssetRead(BaseModel):
+    file_name: str
+    content_type: str
+    file_size_bytes: int
+    expires_at: datetime | None
+
+
+class HistoryExportJobRead(BaseModel):
+    id: int
+    export_kind: HistoryExportKind
+    status: HistoryExportStatus
+    failure_reason: str | None
+    asset: HistoryExportAssetRead | None = None
+    created_at: datetime
+    updated_at: datetime
+

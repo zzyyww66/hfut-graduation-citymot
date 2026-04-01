@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.routes.auth import router as auth_router
 from apps.api.routes.devices import router as devices_router
+from apps.api.routes.history import router as history_router
 from apps.api.routes.recordings import router as recordings_router
 from apps.api.routes.realtime import router as realtime_router
 from apps.api.routes.results import router as results_router
@@ -40,6 +41,7 @@ def create_app() -> FastAPI:
     app.include_router(recordings_router, prefix=settings.api_prefix)
     app.include_router(results_router, prefix=settings.api_prefix)
     app.include_router(realtime_router, prefix=settings.api_prefix)
+    app.include_router(history_router, prefix=settings.api_prefix)
     app.include_router(shell_router, prefix=settings.api_prefix)
     return app
 
