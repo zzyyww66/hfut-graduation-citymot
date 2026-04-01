@@ -124,6 +124,10 @@ def _cleanup_lease_export_root(export_root: Path) -> None:
     _cleanup_export_artifact(export_root)
 
 
+def _cleanup_expired_asset(asset: HistoryExportAsset) -> None:
+    _cleanup_export_artifact(Path(asset.storage_path))
+
+
 def _get_owned_job(db: Session, *, export_job_id: int, user_id: int) -> HistoryExportJob:
     job = db.get(HistoryExportJob, export_job_id)
     if job is None or job.requested_by_user_id != user_id:
@@ -429,7 +433,10 @@ def get_history_export_job(
     user_id: int,
 ) -> HistoryExportJobRead:
     job = process_history_export_job(db, export_job_id=export_job_id, user_id=user_id)
-    return _job_to_read(job, asset=_get_asset(db, export_job_id=job.id))
+    asset = _get_asset(db, export_job_id=job.id)
+    if asset is not None and _asset_is_expired(asset):
+        _cleanup_expired_asset(asset)
+    return _job_to_read(job, asset=asset)
 
 
 def resolve_history_export_asset(
@@ -446,7 +453,7 @@ def resolve_history_export_asset(
     if asset is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export asset not found")
     if _asset_is_expired(asset):
-        _cleanup_export_artifact(Path(asset.storage_path))
+        _cleanup_expired_asset(asset)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History export asset not found")
 
     asset_path = Path(asset.storage_path)

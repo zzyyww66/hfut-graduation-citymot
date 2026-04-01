@@ -300,6 +300,7 @@ def _build_media_descriptor(
     window_end: datetime,
     ready: bool,
 ) -> HistoryMediaDescriptorRead:
+    settings = get_settings()
     issued_at = datetime.now(UTC)
     expires_at = history_media_ticket_expires_at(
         window_start=window_start,
@@ -317,7 +318,9 @@ def _build_media_descriptor(
     return HistoryMediaDescriptorRead(
         camera_id=camera_id,
         profile=profile,
-        playlist_url=f"/api/v1/history/media/cameras/{camera_id}/{profile}/index.m3u8?ticket={ticket}",
+        playlist_url=(
+            f"{settings.api_prefix}/history/media/cameras/{camera_id}/{profile}/index.m3u8?ticket={ticket}"
+        ),
         expires_at=expires_at,
         status="ready" if ready else "unavailable",
     )

@@ -22,10 +22,21 @@ from apps.api.db.session import SessionLocal
 from apps.api.history import HISTORY_MEDIA_PROFILES
 from apps.api.history import export_service as history_export_service
 from apps.api.history.media import HistorySegmentHlsProvider
-from apps.api.settings import get_settings
 from apps.api.history.tickets import decode_history_media_ticket, history_media_ticket_expires_at
-from tests.system.test_auth_api import bearer_headers, seed_readonly_user, seed_user
-from tests.system.test_realtime_api import build_operator_client, lookup_active_stream_session_id
+from apps.api.settings import get_settings
+from tests.system.test_auth_api import (
+    bearer_headers,
+    build_client_with_seeded_canonical_roles,
+    seed_canonical_role_user,
+    seed_readonly_user,
+    seed_user,
+)
+from tests.system.test_realtime_api import (
+    build_operator_client,
+    lookup_active_stream_session_id,
+    seed_additional_realtime_channels,
+    seed_result_targets,
+)
 from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload
 
 HISTORY_BASE = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
@@ -429,7 +440,7 @@ def _ingest_history_results(
         _history_frame(frame_index=batch_sequence * 10, frame_timestamp_ms=10000, track_id=100 + batch_sequence),
         _history_frame(frame_index=(batch_sequence * 10) + 1, frame_timestamp_ms=12000, track_id=101 + batch_sequence),
     ]
-    response = client.post("/api/v1/results/ingest/batches", headers=EDGE_HEADERS, json=payload)
+    response = client.post(f"{get_settings().api_prefix}/results/ingest/batches", headers=EDGE_HEADERS, json=payload)
     assert response.status_code == 202
     return int(response.json()["result_version_id"])
 
@@ -603,6 +614,61 @@ def test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker
     assert body["secondary_channels"][0]["channel_state"] == "no_overlay"
     assert body["detail_summary"]["primary_camera_id"] == camera_id
     assert any(media["playlist_url"].startswith("/api/v1/history/media/cameras/") for media in body["media"])
+
+
+def test_history_workspace_media_urls_use_configured_api_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_API_PREFIX", "/custom")
+    monkeypatch.setenv("CITYMOT_EDGE_INGEST_TOKEN", "phase5-edge-token")
+    client = build_client_with_seeded_canonical_roles(monkeypatch, tmp_path)
+    settings = get_settings()
+    assert settings.api_prefix == "/custom"
+
+    with SessionLocal() as session:
+        seed_canonical_role_user(
+            session,
+            role_slug="monitoring_operator",
+            email="operator@citymot.io",
+            password="operator-pass",
+            display_name="Monitoring Operator",
+        )
+
+    login_response = client.post(
+        f"{settings.api_prefix}/auth/login",
+        json={"email": "operator@citymot.io", "password": "operator-pass"},
+    )
+    assert login_response.status_code == 200
+    headers = bearer_headers(str(login_response.json()["access_token"]))
+
+    camera_id, stream_session_id = seed_result_targets()
+    camera_ids = [camera_id, *seed_additional_realtime_channels()]
+    result_version_id = seed_history_window(
+        client,
+        tmp_path,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        include_secondary_camera=True,
+        secondary_camera_id=camera_ids[1],
+        secondary_overlay_state="no_overlay",
+    )
+
+    response = client.get(
+        f"{settings.api_prefix}/history/workspace",
+        headers=headers,
+        params=[
+            ("camera_ids", str(camera_id)),
+            ("camera_ids", str(camera_ids[1])),
+            ("anchor_at", _format_api_datetime(HISTORY_ANCHOR_AT)),
+            ("result_version_id", str(result_version_id)),
+        ],
+    )
+
+    assert response.status_code == 200
+    playlist_urls = [media["playlist_url"] for media in response.json()["media"]]
+    assert playlist_urls
+    assert all(url.startswith("/custom/history/media/cameras/") for url in playlist_urls)
 
 
 def test_history_workspace_defaults_when_handoff_params_are_missing(
@@ -1684,6 +1750,53 @@ def test_history_export_asset_download_rejects_expired_asset(
     assert expired_response.status_code == 404
     assert not asset_path.exists()
     assert not asset_path.parent.exists()
+
+
+def test_history_export_status_poll_cleans_up_expired_asset(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "ready"
+
+    with SessionLocal() as session:
+        asset = session.scalar(select(HistoryExportAsset).where(HistoryExportAsset.export_job_id == export_id))
+        assert asset is not None
+        asset_path = Path(asset.storage_path)
+        export_root = asset_path.parent
+        assert asset_path.is_file()
+        asset.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        session.add(asset)
+        session.commit()
+
+    expired_status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+
+    assert expired_status_response.status_code == 200
+    assert expired_status_response.json()["status"] == "ready"
+    assert expired_status_response.json()["asset"] is None
+    assert not asset_path.exists()
+    assert not export_root.exists()
 
 
 def test_history_export_status_poll_marks_unexpected_renderer_errors_failed(
