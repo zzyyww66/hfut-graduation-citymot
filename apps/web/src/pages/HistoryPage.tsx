@@ -10,11 +10,12 @@ import {
 import { HistorySelectionBar } from "../history/HistorySelectionBar";
 import {
   createHistoryExport,
-  downloadHistoryExportAsset,
+  fetchHistoryExportAsset,
   getHistoryExport,
   getHistoryWorkspace,
 } from "../history/historyApi";
 import type {
+  HistoryExportAssetPayload,
   HistoryExportJob,
   HistoryExportKind,
   HistoryReplayMode,
@@ -110,6 +111,34 @@ function delayExportPoll(milliseconds: number) {
   });
 }
 
+function getWorkspaceIdentity(workspace: HistoryWorkspaceSnapshot | null) {
+  if (workspace === null) {
+    return null;
+  }
+
+  return [
+    workspace.selection.anchor_at,
+    workspace.selection.primary_camera_id,
+    workspace.selection.result_version_id ?? "live",
+    workspace.selection.camera_ids.join(","),
+  ].join("|");
+}
+
+function triggerHistoryExportDownload(
+  assetPayload: HistoryExportAssetPayload,
+  fileName: string,
+) {
+  const objectUrl = URL.createObjectURL(assetPayload.blob);
+  const link = document.createElement("a");
+
+  link.download = fileName;
+  link.href = objectUrl;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
 export function HistoryPage({ accessToken }: HistoryPageProps) {
   const [searchParams] = useSearchParams();
   const requestedCameraId = parsePositiveInt(searchParams.get("camera_id"));
@@ -127,6 +156,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
     clip: 0,
     snapshot: 0,
   });
+  const workspaceIdentity = getWorkspaceIdentity(workspace);
 
   const updateExportState = useCallback(
     (kind: HistoryExportKind, nextState: Partial<HistoryExportState>) => {
@@ -147,12 +177,21 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
     [],
   );
 
+  const invalidateExportRequests = useCallback(() => {
+    exportSequenceRef.current = {
+      clip: exportSequenceRef.current.clip + 1,
+      snapshot: exportSequenceRef.current.snapshot + 1,
+    };
+  }, []);
+
   const loadWorkspace = useCallback(
     async (request: HistoryWorkspaceRequest, options?: { clearWorkspace?: boolean }) => {
       const clearWorkspace = options?.clearWorkspace ?? false;
       const requestId = requestSequenceRef.current + 1;
 
       requestSequenceRef.current = requestId;
+      invalidateExportRequests();
+      setExportStates(createEmptyExportState());
       setError(null);
       setIsRefreshing(true);
       if (clearWorkspace) {
@@ -185,7 +224,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
         }
       }
     },
-    [accessToken],
+    [accessToken, invalidateExportRequests],
   );
 
   useEffect(() => {
@@ -201,12 +240,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
 
   useEffect(() => {
     setExportStates(createEmptyExportState());
-  }, [
-    workspace?.selection.anchor_at,
-    workspace?.selection.camera_ids,
-    workspace?.selection.primary_camera_id,
-    workspace?.selection.result_version_id,
-  ]);
+  }, [workspaceIdentity]);
 
   const waitForHistoryExport = useCallback(
     async (
@@ -339,11 +373,17 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
           tone: "neutral",
         });
 
-        await downloadHistoryExportAsset(accessToken, settledJob.id, settledJob.asset);
+        const assetPayload = await fetchHistoryExportAsset(
+          accessToken,
+          settledJob.id,
+          settledJob.asset,
+        );
 
         if (!isCurrentExportRequest(kind, requestId)) {
           return;
         }
+
+        triggerHistoryExportDownload(assetPayload, settledJob.asset.file_name);
 
         updateExportState(kind, {
           isBusy: false,
@@ -540,6 +580,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
             serverTime={workspace.server_time}
           />
           <HistoryExportPanel
+            controlsDisabled={isRefreshing}
             exportCapabilities={workspace.export_capabilities}
             exportStates={exportStates}
             onExport={handleExport}

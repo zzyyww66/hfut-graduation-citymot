@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -1055,6 +1055,134 @@ test("shows clip export failure reasons without clearing the workspace", async (
   ).toBeInTheDocument();
   expect(screen.getByTestId("history-anchor")).toHaveTextContent(DEFAULT_ANCHOR);
   expect(screen.getByTestId("history-primary-playback")).toBeInTheDocument();
+});
+
+test("ignores in-flight export completions after the workspace changes", async () => {
+  const firstWorkspace = createHistoryWorkspace({
+    media: [createMedia(101, "primary"), createMedia(202, "tile")],
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [createChannel(202, "tile")],
+    selection: {
+      ...createHistoryWorkspace().selection,
+      camera_ids: [101, 202],
+    },
+    timelines: [
+      createTimeline(101, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(202, createHistoryWorkspace().timelines[0]?.items ?? []),
+    ],
+  });
+  const promotedWorkspace = createHistoryWorkspace({
+    detail_summary: {
+      ...firstWorkspace.detail_summary,
+      primary_camera_id: 202,
+      primary_camera_name: "Camera 202",
+    },
+    media: [createMedia(202, "primary"), createMedia(101, "tile")],
+    overlays: [createOverlay(202), createOverlay(101)],
+    primary_channel: createChannel(202, "primary", { focused: true }),
+    secondary_channels: [createChannel(101, "tile", { focused: false })],
+    selection: {
+      ...firstWorkspace.selection,
+      primary_camera_id: 202,
+    },
+    timelines: [
+      createTimeline(202, firstWorkspace.timelines[0]?.items ?? []),
+      createTimeline(101, firstWorkspace.timelines[0]?.items ?? []),
+    ],
+  });
+  const exportStatusResponse = createDeferredPromise<Response>();
+  const createPayloads: Array<Record<string, unknown>> = [];
+  const downloadStubs = installDownloadStubs();
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+      url.includes("camera_ids=101") &&
+      !url.includes("camera_ids=202")
+    ) {
+      return jsonResponse(firstWorkspace);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+      url.includes("camera_ids=101") &&
+      url.includes("camera_ids=202") &&
+      url.includes("primary_camera_id=202")
+    ) {
+      return jsonResponse(promotedWorkspace);
+    }
+
+    if (url.endsWith("/history/exports") && init?.method === "POST") {
+      createPayloads.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+      return jsonResponse(createExportJob("snapshot", { id: 91 }), { status: 202 });
+    }
+
+    if (url.endsWith("/history/exports/91")) {
+      return exportStatusResponse.promise;
+    }
+
+    if (url.endsWith("/history/exports/91/asset")) {
+      return new Response("stale-snapshot-bytes", {
+        headers: {
+          "Content-Type": "image/jpeg",
+        },
+        status: 200,
+      });
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  await screen.findByTestId("history-anchor");
+
+  fireEvent.click(screen.getByRole("button", { name: "Export snapshot" }));
+
+  await waitFor(() => {
+    expect(createPayloads).toHaveLength(1);
+  });
+
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Promote Camera 202 to primary replay" }),
+  );
+  expect(
+    await within(screen.getByTestId("history-primary-playback")).findByRole("heading", {
+      name: "Camera 202",
+    }),
+  ).toBeInTheDocument();
+
+  await act(async () => {
+    exportStatusResponse.resolve(
+      jsonResponse(
+        createExportJob("snapshot", {
+          asset: createExportAsset("snapshot.jpg", "image/jpeg"),
+          id: 91,
+          status: "ready",
+          updated_at: SHIFTED_ANCHOR,
+        }),
+      ),
+    );
+    await Promise.resolve();
+  });
+
+  expect(screen.queryByText("snapshot.jpg ready")).not.toBeInTheDocument();
+  expect(
+    fetchMock.mock.calls.some(([request]) =>
+      request.toString().endsWith("/history/exports/91/asset"),
+    ),
+  ).toBe(false);
+  expect(downloadStubs.anchorClick).not.toHaveBeenCalled();
+
+  downloadStubs.restore();
 });
 
 test("renders aligned overlays in single-camera replay", async () => {

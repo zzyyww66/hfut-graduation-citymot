@@ -128,6 +128,11 @@ export type HistoryExportAsset = {
   expires_at: string | null;
 };
 
+export type HistoryExportAssetPayload = {
+  blob: Blob;
+  contentType: string;
+};
+
 export type HistoryExportJob = {
   id: number;
   export_kind: HistoryExportKind;

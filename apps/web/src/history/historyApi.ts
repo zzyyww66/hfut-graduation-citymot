@@ -2,6 +2,7 @@ import { ApiError, apiRequest, buildApiUrl } from "../lib/api";
 
 import type {
   HistoryExportAsset,
+  HistoryExportAssetPayload,
   HistoryExportJob,
   HistoryExportRequest,
   HistoryWorkspaceSnapshot,
@@ -76,11 +77,11 @@ function getErrorDetail(rawBody: string, fallback: string) {
   }
 }
 
-export async function downloadHistoryExportAsset(
+export async function fetchHistoryExportAsset(
   accessToken: string,
   exportJobId: number,
   asset: HistoryExportAsset,
-) {
+): Promise<HistoryExportAssetPayload> {
   const response = await fetch(await buildApiUrl(`/history/exports/${exportJobId}/asset`), {
     headers: {
       Accept: asset.content_type,
@@ -96,13 +97,8 @@ export async function downloadHistoryExportAsset(
     );
   }
 
-  const objectUrl = URL.createObjectURL(await response.blob());
-  const link = document.createElement("a");
-
-  link.download = asset.file_name;
-  link.href = objectUrl;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(objectUrl);
+  return {
+    blob: await response.blob(),
+    contentType: response.headers.get("Content-Type") ?? asset.content_type,
+  };
 }

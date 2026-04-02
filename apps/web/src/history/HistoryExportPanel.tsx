@@ -10,6 +10,7 @@ type HistoryExportPanelState = {
 };
 
 type HistoryExportPanelProps = {
+  controlsDisabled?: boolean;
   exportCapabilities: HistoryExportCapabilities;
   exportStates: Record<HistoryExportKind, HistoryExportPanelState>;
   primaryCameraId: number;
@@ -44,6 +45,7 @@ function getStatusClassName(tone: HistoryExportPanelState["tone"]) {
 }
 
 export function HistoryExportPanel({
+  controlsDisabled = false,
   exportCapabilities,
   exportStates,
   primaryCameraId,
@@ -69,7 +71,11 @@ export function HistoryExportPanel({
       <div className="history-detail__notes">
         <button
           className="session-button"
-          disabled={!exportCapabilities.snapshot || exportStates.snapshot.isBusy}
+          disabled={
+            controlsDisabled ||
+            !exportCapabilities.snapshot ||
+            exportStates.snapshot.isBusy
+          }
           onClick={() => {
             onExport("snapshot");
           }}
@@ -92,7 +98,9 @@ export function HistoryExportPanel({
       <div className="history-detail__notes">
         <button
           className="session-button"
-          disabled={!exportCapabilities.clip || exportStates.clip.isBusy}
+          disabled={
+            controlsDisabled || !exportCapabilities.clip || exportStates.clip.isBusy
+          }
           onClick={() => {
             onExport("clip");
           }}
