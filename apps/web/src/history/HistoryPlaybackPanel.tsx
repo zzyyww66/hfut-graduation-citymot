@@ -6,10 +6,19 @@ import type { HistoryMediaDescriptor, HistoryOverlay, HistoryWorkspaceChannel } 
 
 type HistoryPlaybackPanelProps = {
   anchorAt: string;
-  overlays: HistoryOverlay[];
-  onPromote: (cameraId: number) => void;
+  overlay: HistoryOverlay | null;
   primaryChannel: HistoryWorkspaceChannel;
-  secondaryChannels: HistoryWorkspaceChannel[];
+};
+
+type HistoryPlaybackCardProps = {
+  anchorAt: string;
+  channel: HistoryWorkspaceChannel;
+  mediaLabel: string;
+  onPromote?: (() => void) | undefined;
+  overlay: HistoryOverlay | null;
+  playbackTestId: string;
+  promoteLabel?: string | undefined;
+  videoClassName: string;
 };
 
 function toRealtimeMediaDescriptor(media: HistoryMediaDescriptor): RealtimeMediaDescriptor {
@@ -65,18 +74,7 @@ function getChannelStatuses(
   return statuses;
 }
 
-type ChannelCardProps = {
-  anchorAt: string;
-  channel: HistoryWorkspaceChannel;
-  mediaLabel: string;
-  onPromote?: (() => void) | undefined;
-  overlay: HistoryOverlay | null;
-  playbackTestId: string;
-  promoteLabel?: string | undefined;
-  videoClassName: string;
-};
-
-function ChannelCard({
+export function HistoryPlaybackCard({
   anchorAt,
   channel,
   mediaLabel,
@@ -85,7 +83,7 @@ function ChannelCard({
   playbackTestId,
   promoteLabel,
   videoClassName,
-}: ChannelCardProps) {
+}: HistoryPlaybackCardProps) {
   const statuses = getChannelStatuses(channel, overlay);
 
   return (
@@ -93,7 +91,10 @@ function ChannelCard({
       <div className="history-playback__card-header">
         <div>
           <h3 className="history-playback__card-title">{channel.display_name}</h3>
-          <p className="history-playback__card-anchor" data-testid={`history-channel-anchor-${channel.camera_id}`}>
+          <p
+            className="history-playback__card-anchor"
+            data-testid={`history-channel-anchor-${channel.camera_id}`}
+          >
             {anchorAt}
           </p>
         </div>
@@ -152,50 +153,26 @@ function ChannelCard({
 
 export function HistoryPlaybackPanel({
   anchorAt,
-  overlays,
-  onPromote,
+  overlay,
   primaryChannel,
-  secondaryChannels,
 }: HistoryPlaybackPanelProps) {
-  const overlaysByCameraId = new Map(overlays.map((overlay) => [overlay.camera_id, overlay]));
-
   return (
-    <section className="history-playback">
+    <section className="history-playback" data-testid="history-main-region">
       <div className="history-playback__lead">
         <div>
           <p className="page__eyebrow">Playback workspace</p>
-          <h2 className="history-playback__title">Synchronized replay</h2>
+          <h2 className="history-playback__title">Primary replay</h2>
         </div>
       </div>
 
-      <ChannelCard
+      <HistoryPlaybackCard
         anchorAt={anchorAt}
         channel={primaryChannel}
         mediaLabel="Primary history video"
-        overlay={overlaysByCameraId.get(primaryChannel.camera_id) ?? null}
+        overlay={overlay}
         playbackTestId="history-primary-playback"
         videoClassName="history-playback__video history-playback__video--primary"
       />
-
-      {secondaryChannels.length > 0 ? (
-        <div className="history-playback__secondary">
-          {secondaryChannels.map((channel) => (
-            <ChannelCard
-              key={channel.camera_id}
-              anchorAt={anchorAt}
-              channel={channel}
-              mediaLabel={`History video ${channel.display_name}`}
-              onPromote={() => {
-                onPromote(channel.camera_id);
-              }}
-              overlay={overlaysByCameraId.get(channel.camera_id) ?? null}
-              playbackTestId={`history-secondary-playback-${channel.camera_id}`}
-              promoteLabel={`Promote ${channel.display_name} to primary replay`}
-              videoClassName="history-playback__video history-playback__video--secondary"
-            />
-          ))}
-        </div>
-      ) : null}
     </section>
   );
 }

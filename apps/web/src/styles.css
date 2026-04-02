@@ -1279,6 +1279,14 @@ a {
   gap: 12px;
 }
 
+.history-selection__control-grid,
+.history-secondary-detail,
+.history-secondary-detail__channels,
+.history-secondary-detail__list {
+  display: grid;
+  gap: 12px;
+}
+
 .history-selection__slider-label,
 .history-detail__notes-label,
 .history-playback__anchor-label {
@@ -1286,6 +1294,41 @@ a {
   font-size: 0.85rem;
   font-weight: 600;
   color: var(--muted);
+}
+
+.history-selection__control-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.history-selection__fieldset {
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.62);
+}
+
+.history-selection__legend {
+  padding: 0 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.history-selection__choice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  line-height: 1.45;
+}
+
+.history-selection__choice input {
+  margin: 0;
 }
 
 .history-selection__slider {
@@ -1379,7 +1422,7 @@ a {
 
 .history-page__workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(280px, 360px);
+  grid-template-columns: minmax(0, 1.2fr) minmax(320px, 0.9fr);
   gap: 18px;
   align-items: start;
 }
@@ -1487,6 +1530,22 @@ a {
   padding-left: 18px;
 }
 
+.history-secondary-detail {
+  align-content: start;
+}
+
+.history-secondary-detail__lead {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.history-secondary-detail__title {
+  margin: 0;
+  letter-spacing: -0.03em;
+}
+
 @keyframes workspace-enter {
   from {
     opacity: 0;
@@ -1540,6 +1599,10 @@ a {
   }
 
   .history-page__workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .history-selection__control-grid {
     grid-template-columns: 1fr;
   }
 
@@ -1611,6 +1674,7 @@ a {
   .history-page__lead,
   .history-selection__lead,
   .history-playback__lead,
+  .history-secondary-detail__lead,
   .history-playback__card-header,
   .history-selection__meta {
     flex-direction: column;

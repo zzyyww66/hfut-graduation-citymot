@@ -423,6 +423,40 @@ test("renders timeline layers for recording coverage, result coverage, playback 
   expect(screen.getByTestId("history-current-anchor-marker")).toHaveTextContent(DEFAULT_ANCHOR);
 });
 
+test("renders camera selection and replay-mode controls in the selection region", async () => {
+  const workspace = createHistoryWorkspace({
+    available_cameras: [
+      { camera_id: 101, camera_slug: "camera-101", display_name: "Camera 101" },
+      { camera_id: 202, camera_slug: "camera-202", display_name: "Camera 202" },
+      { camera_id: 303, camera_slug: "camera-303", display_name: "Camera 303" },
+    ],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(workspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  const selectionRegion = await screen.findByTestId("history-selection-region");
+
+  expect(
+    within(selectionRegion).getByRole("radio", { name: "Single camera replay" }),
+  ).toBeInTheDocument();
+  expect(
+    within(selectionRegion).getByRole("radio", { name: "Synchronized replay" }),
+  ).toBeInTheDocument();
+  expect(
+    within(selectionRegion).getByRole("radio", { name: "Replay camera Camera 101" }),
+  ).toBeInTheDocument();
+  expect(
+    within(selectionRegion).getByRole("checkbox", { name: "Include camera Camera 202" }),
+  ).toBeInTheDocument();
+  expect(
+    within(selectionRegion).getByRole("checkbox", { name: "Include camera Camera 303" }),
+  ).toBeInTheDocument();
+});
+
 test("scrubbing the timeline updates the shared anchor and refetches aligned workspace", async () => {
   const fetchMock = vi.fn();
   fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
@@ -549,6 +583,52 @@ test("renders aligned overlays in single-camera replay", async () => {
   );
 });
 
+test("changing camera selection in synchronized replay refetches the workspace with updated camera_ids", async () => {
+  const firstWorkspace = createHistoryWorkspace({
+    available_cameras: [
+      { camera_id: 101, camera_slug: "camera-101", display_name: "Camera 101" },
+      { camera_id: 202, camera_slug: "camera-202", display_name: "Camera 202" },
+    ],
+  });
+  const synchronizedWorkspace = createHistoryWorkspace({
+    available_cameras: firstWorkspace.available_cameras,
+    media: [createMedia(101, "primary"), createMedia(202, "tile")],
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [createChannel(202, "tile")],
+    selection: {
+      ...firstWorkspace.selection,
+      camera_ids: [101, 202],
+    },
+    timelines: [
+      createTimeline(101, firstWorkspace.timelines[0]?.items ?? []),
+      createTimeline(202, firstWorkspace.timelines[0]?.items ?? []),
+    ],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(firstWorkspace));
+  fetchMock.mockResolvedValueOnce(jsonResponse(synchronizedWorkspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(
+    await screen.findByRole("radio", { name: "Synchronized replay" }),
+  );
+  fireEvent.click(screen.getByRole("checkbox", { name: "Include camera Camera 202" }));
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "/history/workspace?anchor_at=2026-03-30T08%3A00%3A12Z&camera_ids=101&camera_ids=202&primary_camera_id=101",
+      ),
+      expect.any(Object),
+    );
+  });
+
+  expect(await screen.findByTestId("history-secondary-playback-202")).toBeInTheDocument();
+});
+
 test("renders synchronized replay around the same shared anchor", async () => {
   const workspace = createHistoryWorkspace({
     media: [createMedia(101, "primary"), createMedia(202, "tile")],
@@ -571,7 +651,8 @@ test("renders synchronized replay around the same shared anchor", async () => {
   renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
 
   const primaryPanel = await screen.findByTestId("history-primary-playback");
-  const secondaryPanel = screen.getByTestId("history-secondary-playback-202");
+  const secondaryRegion = screen.getByTestId("history-secondary-detail-region");
+  const secondaryPanel = within(secondaryRegion).getByTestId("history-secondary-playback-202");
 
   expect(within(primaryPanel).getByTestId("history-channel-anchor-101")).toHaveTextContent(
     DEFAULT_ANCHOR,
@@ -587,6 +668,58 @@ test("renders synchronized replay around the same shared anchor", async () => {
     "data-camera-id",
     "202",
   );
+  expect(within(secondaryRegion).getByTestId("history-detail-summary")).toBeInTheDocument();
+});
+
+test("switching to single-camera replay keeps the detail summary but removes secondary playback surfaces", async () => {
+  const synchronizedWorkspace = createHistoryWorkspace({
+    available_cameras: [
+      { camera_id: 101, camera_slug: "camera-101", display_name: "Camera 101" },
+      { camera_id: 202, camera_slug: "camera-202", display_name: "Camera 202" },
+    ],
+    media: [createMedia(101, "primary"), createMedia(202, "tile")],
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [createChannel(202, "tile")],
+    selection: {
+      ...createHistoryWorkspace().selection,
+      camera_ids: [101, 202],
+    },
+    timelines: [
+      createTimeline(101, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(202, createHistoryWorkspace().timelines[0]?.items ?? []),
+    ],
+  });
+  const singleWorkspace = createHistoryWorkspace({
+    available_cameras: synchronizedWorkspace.available_cameras,
+    selection: {
+      ...synchronizedWorkspace.selection,
+      camera_ids: [101],
+    },
+    timelines: [createTimeline(101, synchronizedWorkspace.timelines[0]?.items ?? [])],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(synchronizedWorkspace));
+  fetchMock.mockResolvedValueOnce(jsonResponse(singleWorkspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(await screen.findByRole("radio", { name: "Single camera replay" }));
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "/history/workspace?anchor_at=2026-03-30T08%3A00%3A12Z&camera_ids=101&primary_camera_id=101",
+      ),
+      expect.any(Object),
+    );
+  });
+
+  const secondaryRegion = await screen.findByTestId("history-secondary-detail-region");
+
+  expect(within(secondaryRegion).queryByTestId("history-secondary-playback-202")).not.toBeInTheDocument();
+  expect(within(secondaryRegion).getByTestId("history-detail-summary")).toBeInTheDocument();
 });
 
 test("surfaces per-channel gap, no-overlay, and unaligned states without hiding other channels", async () => {

@@ -2,10 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { HistoryDetailSummary } from "../history/HistoryDetailSummary";
-import { HistoryPlaybackPanel } from "../history/HistoryPlaybackPanel";
+import {
+  HistoryPlaybackCard,
+  HistoryPlaybackPanel,
+} from "../history/HistoryPlaybackPanel";
 import { HistorySelectionBar } from "../history/HistorySelectionBar";
 import { getHistoryWorkspace } from "../history/historyApi";
-import type { HistoryWorkspaceSnapshot } from "../history/types";
+import type {
+  HistoryReplayMode,
+  HistoryWorkspaceSnapshot,
+} from "../history/types";
 
 type HistoryPageProps = {
   accessToken: string;
@@ -31,6 +37,17 @@ function formatErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : "Failed to load history workspace.";
 }
 
+function getReplayMode(cameraIds: number[]): HistoryReplayMode {
+  return cameraIds.length > 1 ? "synchronized" : "single";
+}
+
+function getOverlayByCameraId(
+  workspace: HistoryWorkspaceSnapshot,
+  cameraId: number,
+) {
+  return workspace.overlays.find((overlay) => overlay.camera_id === cameraId) ?? null;
+}
+
 export function HistoryPage({ accessToken }: HistoryPageProps) {
   const [searchParams] = useSearchParams();
   const requestedCameraId = parsePositiveInt(searchParams.get("camera_id"));
@@ -39,6 +56,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
   const [workspace, setWorkspace] = useState<HistoryWorkspaceSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [replayMode, setReplayMode] = useState<HistoryReplayMode>("single");
   const requestSequenceRef = useRef(0);
 
   const loadWorkspace = useCallback(
@@ -66,6 +84,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
         }
 
         setWorkspace(nextWorkspace);
+        setReplayMode(getReplayMode(nextWorkspace.selection.camera_ids));
       } catch (requestError: unknown) {
         if (requestSequenceRef.current !== requestId) {
           return;
@@ -124,6 +143,92 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
     [loadWorkspace, workspace],
   );
 
+  const handleReplayModeChange = useCallback(
+    (mode: HistoryReplayMode) => {
+      if (workspace === null || mode === replayMode) {
+        return;
+      }
+
+      setReplayMode(mode);
+
+      if (mode === "single") {
+        void loadWorkspace({
+          anchorAt: workspace.selection.anchor_at,
+          cameraIds: [workspace.selection.primary_camera_id],
+          primaryCameraId: workspace.selection.primary_camera_id,
+          resultVersionId: workspace.selection.result_version_id,
+        });
+      }
+    },
+    [loadWorkspace, replayMode, workspace],
+  );
+
+  const handleReplayCameraChange = useCallback(
+    (cameraId: number) => {
+      if (workspace === null) {
+        return;
+      }
+
+      const nextCameraIds =
+        replayMode === "single"
+          ? [cameraId]
+          : Array.from(
+              new Set([
+                cameraId,
+                ...workspace.selection.camera_ids.filter(
+                  (selectedCameraId) => selectedCameraId !== workspace.selection.primary_camera_id,
+                ),
+              ]),
+            );
+
+      void loadWorkspace({
+        anchorAt: workspace.selection.anchor_at,
+        cameraIds: nextCameraIds,
+        primaryCameraId: cameraId,
+        resultVersionId: workspace.selection.result_version_id,
+      });
+    },
+    [loadWorkspace, replayMode, workspace],
+  );
+
+  const handleSynchronizedCameraToggle = useCallback(
+    (cameraId: number, included: boolean) => {
+      if (workspace === null) {
+        return;
+      }
+
+      const currentIds = new Set(workspace.selection.camera_ids);
+
+      if (included) {
+        currentIds.add(cameraId);
+      } else {
+        currentIds.delete(cameraId);
+      }
+
+      currentIds.add(workspace.selection.primary_camera_id);
+
+      const nextCameraIds = Array.from(currentIds).sort((left, right) => left - right);
+
+      if (
+        nextCameraIds.length === workspace.selection.camera_ids.length &&
+        nextCameraIds.every(
+          (cameraIdAtIndex, index) =>
+            cameraIdAtIndex === workspace.selection.camera_ids[index],
+        )
+      ) {
+        return;
+      }
+
+      void loadWorkspace({
+        anchorAt: workspace.selection.anchor_at,
+        cameraIds: nextCameraIds,
+        primaryCameraId: workspace.selection.primary_camera_id,
+        resultVersionId: workspace.selection.result_version_id,
+      });
+    },
+    [loadWorkspace, workspace],
+  );
+
   if (error !== null) {
     return (
       <section className="page">
@@ -159,6 +264,12 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
         availableCameras={workspace.available_cameras}
         isRefreshing={isRefreshing}
         onAnchorChange={handleAnchorChange}
+        onReplayCameraChange={handleReplayCameraChange}
+        onReplayModeChange={handleReplayModeChange}
+        onSynchronizedCameraToggle={handleSynchronizedCameraToggle}
+        primaryCameraId={workspace.selection.primary_camera_id}
+        replayMode={replayMode}
+        selectedCameraIds={workspace.selection.camera_ids}
         timelines={workspace.timelines}
         windowEnd={workspace.selection.window_end}
         windowStart={workspace.selection.window_start}
@@ -167,17 +278,49 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
       <div className="history-page__workspace">
         <HistoryPlaybackPanel
           anchorAt={workspace.selection.anchor_at}
-          overlays={workspace.overlays}
-          onPromote={handlePromote}
+          overlay={getOverlayByCameraId(workspace, workspace.primary_channel.camera_id)}
           primaryChannel={workspace.primary_channel}
-          secondaryChannels={workspace.secondary_channels}
         />
 
-        <HistoryDetailSummary
-          detailSummary={workspace.detail_summary}
-          exportCapabilities={workspace.export_capabilities}
-          serverTime={workspace.server_time}
-        />
+        <aside
+          className="history-secondary-detail"
+          data-testid="history-secondary-detail-region"
+        >
+          {replayMode === "synchronized" && workspace.secondary_channels.length > 0 ? (
+            <section className="history-secondary-detail__channels">
+              <div className="history-secondary-detail__lead">
+                <div>
+                  <p className="page__eyebrow">Synchronized channels</p>
+                  <h2 className="history-secondary-detail__title">Secondary replays</h2>
+                </div>
+              </div>
+
+              <div className="history-secondary-detail__list">
+                {workspace.secondary_channels.map((channel) => (
+                  <HistoryPlaybackCard
+                    key={channel.camera_id}
+                    anchorAt={workspace.selection.anchor_at}
+                    channel={channel}
+                    mediaLabel={`History video ${channel.display_name}`}
+                    onPromote={() => {
+                      handlePromote(channel.camera_id);
+                    }}
+                    overlay={getOverlayByCameraId(workspace, channel.camera_id)}
+                    playbackTestId={`history-secondary-playback-${channel.camera_id}`}
+                    promoteLabel={`Promote ${channel.display_name} to primary replay`}
+                    videoClassName="history-playback__video history-playback__video--secondary"
+                  />
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          <HistoryDetailSummary
+            detailSummary={workspace.detail_summary}
+            exportCapabilities={workspace.export_capabilities}
+            serverTime={workspace.server_time}
+          />
+        </aside>
       </div>
     </section>
   );

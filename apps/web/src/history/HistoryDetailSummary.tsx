@@ -23,7 +23,7 @@ export function HistoryDetailSummary({
   serverTime,
 }: HistoryDetailSummaryProps) {
   return (
-    <aside className="history-detail">
+    <section className="history-detail" data-testid="history-detail-summary">
       <div className="history-detail__lead">
         <p className="page__eyebrow">Detail summary</p>
         <h3 className="history-detail__title">Anchor context</h3>
@@ -86,6 +86,6 @@ export function HistoryDetailSummary({
           </ul>
         )}
       </div>
-    </aside>
+    </section>
   );
 }

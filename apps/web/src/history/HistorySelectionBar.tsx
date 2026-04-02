@@ -1,14 +1,21 @@
 import { HistoryTimeline } from "./HistoryTimeline";
-import type { HistoryTimeline as HistoryTimelineModel } from "./types";
+import type {
+  HistoryAvailableCamera,
+  HistoryReplayMode,
+  HistoryTimeline as HistoryTimelineModel,
+} from "./types";
 
 type HistorySelectionBarProps = {
   anchorAt: string;
-  availableCameras: Array<{
-    camera_id: number;
-    display_name: string;
-  }>;
+  availableCameras: HistoryAvailableCamera[];
   isRefreshing: boolean;
   onAnchorChange: (anchorAt: string) => void;
+  onReplayCameraChange: (cameraId: number) => void;
+  onReplayModeChange: (mode: HistoryReplayMode) => void;
+  onSynchronizedCameraToggle: (cameraId: number, included: boolean) => void;
+  primaryCameraId: number;
+  replayMode: HistoryReplayMode;
+  selectedCameraIds: number[];
   timelines: HistoryTimelineModel[];
   windowEnd: string;
   windowStart: string;
@@ -45,6 +52,12 @@ export function HistorySelectionBar({
   availableCameras,
   isRefreshing,
   onAnchorChange,
+  onReplayCameraChange,
+  onReplayModeChange,
+  onSynchronizedCameraToggle,
+  primaryCameraId,
+  replayMode,
+  selectedCameraIds,
   timelines,
   windowEnd,
   windowStart,
@@ -53,7 +66,7 @@ export function HistorySelectionBar({
   const anchorOffsetSeconds = getSecondsOffset(anchorAt, windowStart, windowEnd);
 
   return (
-    <section className="history-selection">
+    <section className="history-selection" data-testid="history-selection-region">
       <div className="history-selection__lead">
         <div>
           <p className="page__eyebrow">Selection and timeline</p>
@@ -65,6 +78,73 @@ export function HistorySelectionBar({
         >
           {anchorAt}
         </p>
+      </div>
+
+      <div className="history-selection__control-grid">
+        <fieldset className="history-selection__fieldset">
+          <legend className="history-selection__legend">Replay mode</legend>
+          <label className="history-selection__choice">
+            <input
+              checked={replayMode === "single"}
+              name="history-replay-mode"
+              onChange={() => {
+                onReplayModeChange("single");
+              }}
+              type="radio"
+            />
+            <span>Single camera replay</span>
+          </label>
+          <label className="history-selection__choice">
+            <input
+              checked={replayMode === "synchronized"}
+              name="history-replay-mode"
+              onChange={() => {
+                onReplayModeChange("synchronized");
+              }}
+              type="radio"
+            />
+            <span>Synchronized replay</span>
+          </label>
+        </fieldset>
+
+        <fieldset className="history-selection__fieldset">
+          <legend className="history-selection__legend">Primary replay camera</legend>
+          {availableCameras.map((camera) => (
+            <label key={`primary-${camera.camera_id}`} className="history-selection__choice">
+              <input
+                checked={primaryCameraId === camera.camera_id}
+                name="history-primary-camera"
+                onChange={() => {
+                  onReplayCameraChange(camera.camera_id);
+                }}
+                type="radio"
+              />
+              <span>{`Replay camera ${camera.display_name}`}</span>
+            </label>
+          ))}
+        </fieldset>
+
+        <fieldset className="history-selection__fieldset">
+          <legend className="history-selection__legend">Synchronized channels</legend>
+          {availableCameras.map((camera) => {
+            const isPrimary = camera.camera_id === primaryCameraId;
+            const isIncluded = selectedCameraIds.includes(camera.camera_id);
+
+            return (
+              <label key={`include-${camera.camera_id}`} className="history-selection__choice">
+                <input
+                  checked={isPrimary || isIncluded}
+                  disabled={replayMode !== "synchronized" || isPrimary}
+                  onChange={(event) => {
+                    onSynchronizedCameraToggle(camera.camera_id, event.target.checked);
+                  }}
+                  type="checkbox"
+                />
+                <span>{`Include camera ${camera.display_name}`}</span>
+              </label>
+            );
+          })}
+        </fieldset>
       </div>
 
       <div className="history-selection__controls">
