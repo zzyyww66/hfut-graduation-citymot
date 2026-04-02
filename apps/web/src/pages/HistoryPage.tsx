@@ -172,14 +172,9 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
       const nextCameraIds =
         replayMode === "single"
           ? [cameraId]
-          : Array.from(
-              new Set([
-                cameraId,
-                ...workspace.selection.camera_ids.filter(
-                  (selectedCameraId) => selectedCameraId !== workspace.selection.primary_camera_id,
-                ),
-              ]),
-            );
+          : workspace.selection.camera_ids.includes(cameraId)
+            ? workspace.selection.camera_ids
+            : [...workspace.selection.camera_ids, cameraId];
 
       void loadWorkspace({
         anchorAt: workspace.selection.anchor_at,
