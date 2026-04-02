@@ -2624,6 +2624,104 @@ def test_history_media_prunes_stale_window_cache_entries_and_roots(
     assert not first_root.exists()
 
 
+def test_history_media_prunes_cross_session_stale_cache_entries_and_roots(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    _client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        current_stream_session = session.get(StreamSession, stream_session_id)
+        assert current_stream_session is not None
+        stale_stream_session = StreamSession(
+            camera_id=camera_id,
+            status="stopped",
+            health_state="healthy",
+            reconnect_backoff_seconds=5,
+            normalized_source=current_stream_session.normalized_source,
+            started_at=HISTORY_BASE - timedelta(minutes=5),
+            stopped_at=HISTORY_BASE - timedelta(minutes=4),
+        )
+        session.add(stale_stream_session)
+        session.commit()
+        stale_stream_session_id = int(stale_stream_session.id)
+
+    _replace_camera_recordings_with_specs(
+        tmp_path,
+        camera_id=camera_id,
+        segment_specs=[
+            (
+                stale_stream_session_id,
+                0,
+                HISTORY_CLIP_READY_START,
+                HISTORY_CLIP_READY_END,
+                4,
+            ),
+            (
+                stream_session_id,
+                0,
+                HISTORY_CLIP_READY_START,
+                HISTORY_CLIP_READY_END,
+                4,
+            ),
+        ],
+    )
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+    stale_at = datetime.now(UTC) - timedelta(minutes=10)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        stale_state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=stale_stream_session_id,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        stale_cache_key = provider._window_cache_key(
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=stale_stream_session_id,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        stale_root = stale_state.stream_root
+        assert stale_root is not None
+        os.utime(stale_root, (stale_at.timestamp(), stale_at.timestamp()))
+        stale_cached = provider._state_cache[stale_cache_key]
+        provider._state_cache[stale_cache_key] = replace(stale_cached, cached_at=stale_at)
+
+        orphan_root = provider._window_root(
+            camera_slug=camera.slug,
+            stream_session_id=stale_stream_session_id,
+            window_start=HISTORY_CLIP_READY_START + timedelta(seconds=10),
+            window_end=HISTORY_CLIP_READY_END + timedelta(seconds=10),
+        )
+        orphan_root.mkdir(parents=True, exist_ok=True)
+        (orphan_root / "orphan.txt").write_text("stale", encoding="utf-8")
+        os.utime(orphan_root, (stale_at.timestamp(), stale_at.timestamp()))
+
+        current_state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session_id,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+
+    assert current_state.profiles["primary"].status == "ready"
+    assert stale_cache_key not in provider._state_cache
+    assert not stale_root.exists()
+    assert not orphan_root.exists()
+
+
 def test_history_media_concurrent_prune_does_not_crash_on_shared_cache_updates(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

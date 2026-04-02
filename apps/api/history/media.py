@@ -57,6 +57,9 @@ class _ResolvedHistoryWindow:
 class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
     _state_cache: ClassVar[dict[tuple[object, ...], _CachedMaterialization]] = {}
     _state_cache_lock: ClassVar[threading.Lock] = threading.Lock()
+    _camera_materialization_locks: ClassVar[tuple[threading.Lock, ...]] = tuple(
+        threading.Lock() for _ in range(16)
+    )
     _session_materialization_locks: ClassVar[tuple[threading.Lock, ...]] = tuple(
         threading.Lock() for _ in range(16)
     )
@@ -98,43 +101,113 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
             with contextlib.suppress(Exception):
                 db.rollback()
 
-        with self._session_lock(
-            camera_slug=camera_slug,
-            stream_session_id=resolved_window.effective_stream_session_id,
-        ):
-            now = datetime.now(UTC)
-            self._prune_stale_window_materializations(
+        with self._camera_lock(camera_slug=camera_slug):
+            with self._session_lock(
                 camera_slug=camera_slug,
                 stream_session_id=resolved_window.effective_stream_session_id,
-                now=now,
-            )
-            with self._state_cache_lock:
-                cached = self._state_cache.get(resolved_window.effective_cache_key)
-                if resolved_window.requested_cache_key != resolved_window.effective_cache_key:
-                    requested_cached = self._state_cache.get(resolved_window.requested_cache_key)
+            ):
+                now = datetime.now(UTC)
+                self._prune_stale_window_materializations(
+                    camera_slug=camera_slug,
+                    stream_session_id=resolved_window.effective_stream_session_id,
+                    now=now,
+                )
+                with self._state_cache_lock:
+                    cached = self._state_cache.get(resolved_window.effective_cache_key)
+                    if resolved_window.requested_cache_key != resolved_window.effective_cache_key:
+                        requested_cached = self._state_cache.get(resolved_window.requested_cache_key)
+                        if (
+                            requested_cached is not None
+                            and requested_cached.state.stream_session_id
+                            == resolved_window.effective_stream_session_id
+                        ):
+                            cached = requested_cached
+                    prior_asset_sequences = {} if cached is None else dict(cached.asset_sequences)
+                    next_sequence_number = 0 if cached is None else cached.next_sequence_number
                     if (
-                        requested_cached is not None
-                        and requested_cached.state.stream_session_id
-                        == resolved_window.effective_stream_session_id
+                        cached is not None
+                        and cached.signature == resolved_window.source_signature
+                        and self._cached_state_usable(cached.state)
                     ):
-                        cached = requested_cached
-                prior_asset_sequences = {} if cached is None else dict(cached.asset_sequences)
-                next_sequence_number = 0 if cached is None else cached.next_sequence_number
-                if (
-                    cached is not None
-                    and cached.signature == resolved_window.source_signature
-                    and self._cached_state_usable(cached.state)
-                ):
-                    return cached.state
+                        return cached.state
 
-            source_segments = self._list_window_source_segments(resolved_window.source_rows)
-            if not source_segments:
-                state = self._empty_state(
+                source_segments = self._list_window_source_segments(resolved_window.source_rows)
+                if not source_segments:
+                    state = self._empty_state(
+                        camera_id=camera_id,
+                        camera_slug=camera_slug,
+                        stream_session_id=resolved_window.effective_stream_session_id,
+                        status="unavailable",
+                        error="No recording segments overlap the requested history window",
+                    )
+                    self._store_cached_materialization(
+                        cache_key=resolved_window.effective_cache_key,
+                        alias_cache_keys=()
+                        if resolved_window.requested_cache_key == resolved_window.effective_cache_key
+                        else (resolved_window.requested_cache_key,),
+                        materialization=_CachedMaterialization(
+                            signature=resolved_window.source_signature,
+                            cached_at=now,
+                            state=state,
+                            asset_sequences={},
+                            next_sequence_number=next_sequence_number,
+                        ),
+                    )
+                    return state
+
+                stream_root = self._window_root(
+                    camera_slug=camera_slug,
+                    stream_session_id=resolved_window.effective_stream_session_id,
+                    window_start=resolved_window.normalized_start,
+                    window_end=resolved_window.normalized_end,
+                )
+                stream_root.mkdir(parents=True, exist_ok=True)
+
+                output_segments, asset_sequences, next_sequence_number = self._build_output_segments(
+                    source_segments,
+                    window_start=resolved_window.normalized_start,
+                    window_end=resolved_window.normalized_end,
+                    existing_asset_sequences=prior_asset_sequences,
+                    next_sequence_number=next_sequence_number,
+                )
+                profiles: dict[str, RealtimeHlsProfileState] = {}
+                errors: list[str] = []
+                for profile in HISTORY_MEDIA_PROFILES:
+                    profile_root = stream_root / profile
+                    try:
+                        profiles[profile] = self._materialize_profile(
+                            profile_root=profile_root,
+                            profile=profile,
+                            output_segments=output_segments,
+                        )
+                    except (OSError, RuntimeError) as error:
+                        LOGGER.exception(
+                            "Failed to materialize history %s HLS for camera %s window %s - %s",
+                            profile,
+                            camera_id,
+                            resolved_window.normalized_start,
+                            resolved_window.normalized_end,
+                        )
+                        profiles[profile] = RealtimeHlsProfileState(
+                            profile=profile,
+                            status="degraded",
+                            playlist_path=profile_root / "index.m3u8",
+                            asset_names=(),
+                            error=str(error),
+                        )
+                        errors.append(str(error))
+                latest_segment_end = max(
+                    (self._normalize_utc(segment.row.end_timestamp) for segment in source_segments),
+                    default=None,
+                )
+                state = RealtimeHlsSessionState(
                     camera_id=camera_id,
                     camera_slug=camera_slug,
                     stream_session_id=resolved_window.effective_stream_session_id,
-                    status="unavailable",
-                    error="No recording segments overlap the requested history window",
+                    stream_root=stream_root,
+                    profiles=profiles,
+                    latest_segment_end=latest_segment_end,
+                    error="; ".join(errors) if errors else None,
                 )
                 self._store_cached_materialization(
                     cache_key=resolved_window.effective_cache_key,
@@ -145,80 +218,11 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                         signature=resolved_window.source_signature,
                         cached_at=now,
                         state=state,
-                        asset_sequences={},
+                        asset_sequences=asset_sequences,
                         next_sequence_number=next_sequence_number,
                     ),
                 )
                 return state
-
-            stream_root = self._window_root(
-                camera_slug=camera_slug,
-                stream_session_id=resolved_window.effective_stream_session_id,
-                window_start=resolved_window.normalized_start,
-                window_end=resolved_window.normalized_end,
-            )
-            stream_root.mkdir(parents=True, exist_ok=True)
-
-            output_segments, asset_sequences, next_sequence_number = self._build_output_segments(
-                source_segments,
-                window_start=resolved_window.normalized_start,
-                window_end=resolved_window.normalized_end,
-                existing_asset_sequences=prior_asset_sequences,
-                next_sequence_number=next_sequence_number,
-            )
-            profiles: dict[str, RealtimeHlsProfileState] = {}
-            errors: list[str] = []
-            for profile in HISTORY_MEDIA_PROFILES:
-                profile_root = stream_root / profile
-                try:
-                    profiles[profile] = self._materialize_profile(
-                        profile_root=profile_root,
-                        profile=profile,
-                        output_segments=output_segments,
-                    )
-                except (OSError, RuntimeError) as error:
-                    LOGGER.exception(
-                        "Failed to materialize history %s HLS for camera %s window %s - %s",
-                        profile,
-                        camera_id,
-                        resolved_window.normalized_start,
-                        resolved_window.normalized_end,
-                    )
-                    profiles[profile] = RealtimeHlsProfileState(
-                        profile=profile,
-                        status="degraded",
-                        playlist_path=profile_root / "index.m3u8",
-                        asset_names=(),
-                        error=str(error),
-                    )
-                    errors.append(str(error))
-            latest_segment_end = max(
-                (self._normalize_utc(segment.row.end_timestamp) for segment in source_segments),
-                default=None,
-            )
-            state = RealtimeHlsSessionState(
-                camera_id=camera_id,
-                camera_slug=camera_slug,
-                stream_session_id=resolved_window.effective_stream_session_id,
-                stream_root=stream_root,
-                profiles=profiles,
-                latest_segment_end=latest_segment_end,
-                error="; ".join(errors) if errors else None,
-            )
-            self._store_cached_materialization(
-                cache_key=resolved_window.effective_cache_key,
-                alias_cache_keys=()
-                if resolved_window.requested_cache_key == resolved_window.effective_cache_key
-                else (resolved_window.requested_cache_key,),
-                materialization=_CachedMaterialization(
-                    signature=resolved_window.source_signature,
-                    cached_at=now,
-                    state=state,
-                    asset_sequences=asset_sequences,
-                    next_sequence_number=next_sequence_number,
-                ),
-            )
-            return state
 
     def resolve_window_stream_session_id(
         self,
@@ -403,9 +407,9 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         stream_session_id: int | None,
         now: datetime,
     ) -> None:
+        del stream_session_id
         ttl = self._history_cache_ttl()
         current_hls_root = str(self._hls_root)
-        session_token = "none" if stream_session_id is None else str(stream_session_id)
         stale_roots: list[Path] = []
         with self._state_cache_lock:
             stale_cache_keys = [
@@ -415,16 +419,6 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                 and cache_key[0] == current_hls_root
                 and cache_key[1] == "history"
                 and cache_key[3] == camera_slug
-                and (
-                    str(cache_key[4]) == session_token
-                    or (
-                        (
-                            cached.state.stream_session_id is None
-                            and stream_session_id is None
-                        )
-                        or str(cached.state.stream_session_id) == session_token
-                    )
-                )
                 and now - cached.cached_at >= ttl
             ]
             for cache_key in stale_cache_keys:
@@ -435,19 +429,22 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         for stale_root in stale_roots:
             self._cleanup_window_root(stale_root)
 
-        session_root = self._hls_root / "history" / camera_slug / session_token
-        if not session_root.exists() or not session_root.is_dir():
+        camera_root = self._hls_root / "history" / camera_slug
+        if not camera_root.exists() or not camera_root.is_dir():
             return
 
-        for candidate in session_root.iterdir():
-            if not candidate.is_dir():
+        for session_root in camera_root.iterdir():
+            if not session_root.is_dir():
                 continue
-            try:
-                modified_at = datetime.fromtimestamp(candidate.stat().st_mtime, tz=UTC)
-            except OSError:
-                continue
-            if now - modified_at >= ttl:
-                self._cleanup_window_root(candidate)
+            for candidate in session_root.iterdir():
+                if not candidate.is_dir():
+                    continue
+                try:
+                    modified_at = datetime.fromtimestamp(candidate.stat().st_mtime, tz=UTC)
+                except OSError:
+                    continue
+                if now - modified_at >= ttl:
+                    self._cleanup_window_root(candidate)
 
     def _cleanup_window_root(self, window_root: Path) -> None:
         with contextlib.suppress(OSError):
@@ -480,6 +477,10 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         session_token = "none" if stream_session_id is None else str(stream_session_id)
         lock_key = (str(self._hls_root), "history", camera_slug, session_token)
         return self._session_materialization_locks[hash(lock_key) % len(self._session_materialization_locks)]
+
+    def _camera_lock(self, *, camera_slug: str) -> threading.Lock:
+        lock_key = (str(self._hls_root), "history", camera_slug)
+        return self._camera_materialization_locks[hash(lock_key) % len(self._camera_materialization_locks)]
 
     def _list_window_source_segment_rows(
         self,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import time
@@ -1091,7 +1092,7 @@ def test_mark_job_terminal_failure_keeps_existing_active_target_version(
 def test_analysis_runtime_loop_recovers_after_worker_exception(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = analysis_runtime.AnalysisRuntimeManager()
     call_count = 0
-    sleeps: list[float] = []
+    waits: list[float] = []
 
     def fake_run_analysis_queue_once(*, worker_id: str) -> int:
         nonlocal call_count
@@ -1108,13 +1109,95 @@ def test_analysis_runtime_loop_recovers_after_worker_exception(monkeypatch: pyte
         "get_settings",
         lambda: SimpleNamespace(analysis_job_lease_seconds=3.0),
     )
-    monkeypatch.setattr(analysis_runtime, "sleep", lambda seconds: sleeps.append(float(seconds)))
+    monkeypatch.setattr(
+        manager._stop_event,
+        "wait",
+        lambda timeout: waits.append(float(timeout)) or False,
+    )
 
     manager._run_loop()
 
     assert call_count == 2
-    assert sleeps
-    assert sleeps[0] >= 1.0
+    assert waits
+    assert waits[0] >= 1.0
+
+
+def test_analysis_runtime_stop_then_start_during_idle_wait_restarts_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = analysis_runtime.AnalysisRuntimeManager()
+    first_call_completed = threading.Event()
+    restarted_call_completed = threading.Event()
+    call_count = 0
+
+    def fake_run_analysis_queue_once(*, worker_id: str) -> int:
+        nonlocal call_count
+        assert worker_id == "phase8-runtime-worker"
+        call_count += 1
+        if call_count == 1:
+            first_call_completed.set()
+            return 0
+        restarted_call_completed.set()
+        manager._stop_event.set()
+        return 1
+
+    monkeypatch.setattr(analysis_runtime, "run_analysis_queue_once", fake_run_analysis_queue_once)
+    monkeypatch.setattr(
+        analysis_runtime,
+        "get_settings",
+        lambda: SimpleNamespace(analysis_job_lease_seconds=6.3),
+    )
+
+    manager.start()
+    try:
+        assert first_call_completed.wait(timeout=2.0)
+        manager.stop()
+        manager.start()
+
+        assert restarted_call_completed.wait(timeout=1.0)
+    finally:
+        manager.stop()
+
+    assert call_count >= 2
+
+
+def test_analysis_runtime_stop_then_start_during_backoff_wait_restarts_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = analysis_runtime.AnalysisRuntimeManager()
+    first_failure_seen = threading.Event()
+    restarted_call_completed = threading.Event()
+    call_count = 0
+
+    def fake_run_analysis_queue_once(*, worker_id: str) -> int:
+        nonlocal call_count
+        assert worker_id == "phase8-runtime-worker"
+        call_count += 1
+        if call_count == 1:
+            first_failure_seen.set()
+            raise RuntimeError("simulated worker crash")
+        restarted_call_completed.set()
+        manager._stop_event.set()
+        return 1
+
+    monkeypatch.setattr(analysis_runtime, "run_analysis_queue_once", fake_run_analysis_queue_once)
+    monkeypatch.setattr(
+        analysis_runtime,
+        "get_settings",
+        lambda: SimpleNamespace(analysis_job_lease_seconds=6.3),
+    )
+
+    manager.start()
+    try:
+        assert first_failure_seen.wait(timeout=2.0)
+        manager.stop()
+        manager.start()
+
+        assert restarted_call_completed.wait(timeout=1.0)
+    finally:
+        manager.stop()
+
+    assert call_count >= 2
 
 
 def test_history_media_materialization_uses_resolved_stream_session_for_cache_and_root(
