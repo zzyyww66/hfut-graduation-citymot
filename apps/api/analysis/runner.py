@@ -118,6 +118,67 @@ def _normalize_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _resolve_recording_frame_timestamps_ms(
+    *,
+    db: Session,
+    camera_id: int,
+    stream_session_id: int | None,
+    window_start: datetime,
+    window_end: datetime,
+) -> list[int]:
+    normalized_window_start = _normalize_utc(window_start)
+    normalized_window_end = _normalize_utc(window_end)
+
+    statement = (
+        select(RecordingSegment)
+        .where(
+            RecordingSegment.camera_id == camera_id,
+            RecordingSegment.status == "finalized",
+            RecordingSegment.integrity_flag == "ok",
+            RecordingSegment.frame_count > 0,
+            RecordingSegment.start_timestamp < normalized_window_end,
+            RecordingSegment.end_timestamp > normalized_window_start,
+        )
+        .order_by(
+            RecordingSegment.start_timestamp.asc(),
+            RecordingSegment.segment_index.asc(),
+            RecordingSegment.id.asc(),
+        )
+    )
+    if stream_session_id is not None:
+        statement = statement.where(RecordingSegment.stream_session_id == stream_session_id)
+
+    frame_timestamps_ms: list[int] = []
+    for segment in db.scalars(statement).all():
+        segment_start = _normalize_utc(segment.start_timestamp)
+        segment_end = _normalize_utc(segment.end_timestamp)
+        overlap_start = max(segment_start, normalized_window_start)
+        overlap_end = min(segment_end, normalized_window_end)
+        if overlap_start >= overlap_end:
+            continue
+
+        fps = max(float(segment.fps), 1e-6)
+        frame_count = max(int(segment.frame_count), 1)
+        start_frame = min(
+            max(int(math.ceil((overlap_start - segment_start).total_seconds() * fps)), 0),
+            frame_count,
+        )
+        end_frame = min(
+            max(int(math.ceil((overlap_end - segment_start).total_seconds() * fps)), 0),
+            frame_count,
+        )
+        if end_frame <= start_frame:
+            end_frame = min(start_frame + 1, frame_count)
+
+        for frame_index in range(start_frame, end_frame):
+            frame_started_at = segment_start + timedelta(seconds=frame_index / fps)
+            frame_timestamps_ms.append(
+                max(int(round((frame_started_at - normalized_window_start).total_seconds() * 1000.0)), 0)
+            )
+
+    return frame_timestamps_ms
+
+
 def _resolve_effective_covered_media_start(
     *,
     db: Session,
@@ -263,6 +324,13 @@ def run_offline_reanalysis_job(
         raise RunnerPreparationError(
             f"History media provider did not resolve a stream session for camera {camera_id}"
         )
+    timeline_frame_timestamps_ms = _resolve_recording_frame_timestamps_ms(
+        db=db,
+        camera_id=camera_id,
+        stream_session_id=int(resolved_stream_session_id),
+        window_start=window_start,
+        window_end=window_end,
+    )
     effective_media_start = _resolve_effective_covered_media_start(
         db=db,
         camera_id=camera_id,
@@ -306,14 +374,22 @@ def run_offline_reanalysis_job(
             raise RunnerPreparationError(
                 "Extracted frame count does not match probed history media timing for offline reanalysis"
             )
-        leading_gap_offset_ms = max(
-            int(round((_normalize_utc(effective_media_start) - _normalize_utc(window_start)).total_seconds() * 1000.0)),
-            0,
-        )
-        frame_timestamps_ms = [
-            leading_gap_offset_ms + frame_timestamp_ms
-            for frame_timestamp_ms in base_frame_timestamps_ms
-        ]
+        if timeline_frame_timestamps_ms and len(timeline_frame_timestamps_ms) == len(base_frame_timestamps_ms):
+            frame_timestamps_ms = timeline_frame_timestamps_ms
+        else:
+            leading_gap_offset_ms = max(
+                int(
+                    round(
+                        (_normalize_utc(effective_media_start) - _normalize_utc(window_start)).total_seconds()
+                        * 1000.0
+                    )
+                ),
+                0,
+            )
+            frame_timestamps_ms = [
+                leading_gap_offset_ms + frame_timestamp_ms
+                for frame_timestamp_ms in base_frame_timestamps_ms
+            ]
 
         with tempfile.TemporaryDirectory(prefix=f"phase8-offline-reanalysis-{camera_id}-") as run_root:
             try:

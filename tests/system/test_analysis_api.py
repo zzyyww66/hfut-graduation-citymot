@@ -945,6 +945,115 @@ def test_runner_offsets_frame_timestamps_when_window_starts_before_history_cover
     assert [frame.frame_timestamp_ms for frame in batches[0].frames] == [2000, 2040]
 
 
+def test_runner_preserves_internal_recording_gaps_in_frame_timestamps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    del client
+    tracker_config = tmp_path / "tracker.yaml"
+    tracker_config.write_text("track_thresh: 0.5\n", encoding="utf-8")
+    playlist_path = tmp_path / "index.m3u8"
+    playlist_path.write_text("#EXTM3U\n", encoding="utf-8")
+
+    with SessionLocal() as session:
+        existing_segments = session.scalars(
+            select(RecordingSegment).where(RecordingSegment.camera_id == camera_id)
+        ).all()
+        for segment in existing_segments:
+            session.delete(segment)
+        session.flush()
+        session.add_all(
+            [
+                RecordingSegment(
+                    camera_id=camera_id,
+                    stream_session_id=stream_session_id,
+                    segment_index=0,
+                    start_timestamp=HISTORY_BASE,
+                    end_timestamp=HISTORY_BASE + timedelta(milliseconds=80),
+                    local_path=str(tmp_path / "segment-000000"),
+                    container="jpeg_sequence",
+                    codec="jpeg",
+                    fps=25.0,
+                    frame_count=2,
+                    duration_seconds=0.08,
+                    status="finalized",
+                    integrity_flag="ok",
+                ),
+                RecordingSegment(
+                    camera_id=camera_id,
+                    stream_session_id=stream_session_id,
+                    segment_index=1,
+                    start_timestamp=HISTORY_BASE + timedelta(milliseconds=200),
+                    end_timestamp=HISTORY_BASE + timedelta(milliseconds=280),
+                    local_path=str(tmp_path / "segment-000001"),
+                    container="jpeg_sequence",
+                    codec="jpeg",
+                    fps=25.0,
+                    frame_count=2,
+                    duration_seconds=0.08,
+                    status="finalized",
+                    integrity_flag="ok",
+                ),
+            ]
+        )
+        session.commit()
+
+    class FakeHistoryProvider:
+        def materialize_window(self, *_args, **_kwargs):
+            return SimpleNamespace(stream_session_id=stream_session_id)
+
+        def resolve_asset_path(self, *_args, **_kwargs):
+            return playlist_path
+
+    def fake_subprocess_run(args, **_kwargs):
+        command = [str(token) for token in args]
+        if command[0] == "ffprobe":
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=0,
+                stdout="0.000000\n0.040000\n0.080000\n0.120000\n",
+                stderr="",
+            )
+        if command[0] == "ffmpeg":
+            frames_root = Path(command[-1]).parent
+            frames_root.mkdir(parents=True, exist_ok=True)
+            for frame_index in range(1, 5):
+                (frames_root / f"{frame_index:06d}.jpg").write_bytes(b"jpeg")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        if command[:5] == ["uv", "run", "python", "-m", "boxmot.engine.cli"]:
+            run_root = Path(command[command.index("--project") + 1])
+            labels_dir = run_root / "offline-reanalysis" / "labels"
+            labels_dir.mkdir(parents=True, exist_ok=True)
+            (labels_dir / "result.txt").write_text("4,7,10,20,30,40,0.95,0\n", encoding="utf-8")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected subprocess command: {command}")
+
+    monkeypatch.setattr(analysis_runner, "get_history_media_provider", lambda: FakeHistoryProvider())
+    monkeypatch.setattr(
+        analysis_runner,
+        "get_settings",
+        lambda: SimpleNamespace(analysis_jobs_root=tmp_path / "analysis-jobs"),
+    )
+    monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "tracker_config", str(tracker_config))
+    monkeypatch.setattr(analysis_runner.subprocess, "run", fake_subprocess_run)
+
+    with SessionLocal() as session:
+        batches = analysis_runner.run_offline_reanalysis_job(
+            db=session,
+            camera_id=camera_id,
+            camera_slug="demo-01",
+            stream_session_id=stream_session_id,
+            window_start=HISTORY_BASE,
+            window_end=HISTORY_BASE + timedelta(milliseconds=280),
+            target_result_version_id=433,
+        )
+
+    assert len(batches) == 1
+    assert [frame.frame_timestamp_ms for frame in batches[0].frames] == [0, 40, 200, 240]
+    assert batches[0].frames[3].tracks[0]["track_id"] == 7
+
+
 def test_runner_returns_covered_empty_batches_when_tracker_emits_no_labels(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1195,6 +1304,74 @@ def test_analysis_runtime_stop_then_start_during_backoff_wait_restarts_worker(
 
         assert restarted_call_completed.wait(timeout=1.0)
     finally:
+        manager.stop()
+
+    assert call_count >= 2
+
+
+def test_analysis_runtime_stop_returns_promptly_for_inflight_worker_and_allows_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = analysis_runtime.AnalysisRuntimeManager()
+    first_call_entered = threading.Event()
+    release_first_call = threading.Event()
+    stop_completed = threading.Event()
+    restarted_call_completed = threading.Event()
+    stop_durations: list[float] = []
+    call_count = 0
+    first_thread: threading.Thread | None = None
+    stop_thread: threading.Thread | None = None
+
+    def fake_run_analysis_queue_once(*, worker_id: str) -> int:
+        nonlocal call_count
+        assert worker_id == "phase8-runtime-worker"
+        call_count += 1
+        if call_count == 1:
+            first_call_entered.set()
+            assert release_first_call.wait(timeout=5.0)
+            return 0
+        restarted_call_completed.set()
+        manager._stop_event.set()
+        return 1
+
+    def call_stop() -> None:
+        started_at = time.perf_counter()
+        manager.stop()
+        stop_durations.append(time.perf_counter() - started_at)
+        stop_completed.set()
+
+    monkeypatch.setattr(analysis_runtime, "run_analysis_queue_once", fake_run_analysis_queue_once)
+    monkeypatch.setattr(
+        analysis_runtime,
+        "get_settings",
+        lambda: SimpleNamespace(analysis_job_lease_seconds=6.3),
+    )
+
+    manager.start()
+    try:
+        assert first_call_entered.wait(timeout=2.0)
+        first_thread = manager._thread
+        assert first_thread is not None
+
+        stop_thread = threading.Thread(target=call_stop, name="test-analysis-runtime-stop")
+        stop_thread.start()
+
+        assert stop_completed.wait(timeout=0.5)
+        assert stop_durations[0] < 0.5
+        assert manager._thread is None
+        assert first_thread.is_alive()
+
+        manager.start()
+        second_thread = manager._thread
+        assert second_thread is not None
+        assert second_thread is not first_thread
+        assert restarted_call_completed.wait(timeout=1.0)
+    finally:
+        release_first_call.set()
+        if stop_thread is not None:
+            stop_thread.join(timeout=1.0)
+        if first_thread is not None:
+            first_thread.join(timeout=1.0)
         manager.stop()
 
     assert call_count >= 2

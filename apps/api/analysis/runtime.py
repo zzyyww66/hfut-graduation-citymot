@@ -7,6 +7,7 @@ from apps.api.analysis.worker import run_analysis_queue_once
 from apps.api.settings import get_settings
 
 LOGGER = logging.getLogger(__name__)
+_STOP_JOIN_TIMEOUT_SECONDS = 0.2
 
 
 class AnalysisRuntimeManager:
@@ -34,9 +35,14 @@ class AnalysisRuntimeManager:
             stop_event = self._stop_event
             stop_event.set()
         if thread is not None:
-            thread.join()
+            thread.join(timeout=_STOP_JOIN_TIMEOUT_SECONDS)
         with self._lifecycle_lock:
-            if self._thread is thread and (thread is None or not thread.is_alive()):
+            if self._thread is thread:
+                if thread is not None and thread.is_alive():
+                    LOGGER.warning(
+                        "Analysis runtime worker did not stop within %.2f seconds; allowing stale-lease recovery on restart",
+                        _STOP_JOIN_TIMEOUT_SECONDS,
+                    )
                 self._thread = None
 
     def _run_loop(self, stop_event: threading.Event | None = None) -> None:
