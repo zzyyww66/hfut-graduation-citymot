@@ -148,6 +148,68 @@ class HistoryWorkspaceSnapshotRead(BaseModel):
     server_time: datetime
 
 
+class HistoryTrackSearchItemRead(BaseModel):
+    track_key: str
+    camera_id: int
+    stream_session_id: int
+    track_id: int
+    result_version_id: int
+    result_version_slug: str | None
+    start_timestamp: datetime
+    end_timestamp: datetime
+    duration_seconds: float
+    observation_count: int
+    state_summary: str
+    max_score: float
+
+
+class HistoryTrackSearchRead(BaseModel):
+    items: list[HistoryTrackSearchItemRead]
+    total: int
+    coverage_state: Literal["covered", "no_coverage", "incomplete", "degraded"]
+
+
+class HistoryTrackRepresentativeFrameRead(BaseModel):
+    frame_index: int
+    absolute_timestamp: datetime
+    bbox: list[float]
+    score: float
+    alignment_status: str
+    preview_image_url: str
+
+
+class HistoryTrackHandoffRead(BaseModel):
+    camera_id: int
+    anchor_at: datetime
+    anchor_state: Literal["exact", "clamped"]
+    result_version_id: int
+    track_key: str
+
+
+class HistoryTrackTrajectorySummaryRead(BaseModel):
+    dominant_state: str
+    start_anchor: list[float]
+    end_anchor: list[float]
+
+
+class HistoryTrackDetailRead(BaseModel):
+    track_key: str
+    camera_id: int
+    camera_display_name: str
+    stream_session_id: int
+    track_id: int
+    result_version_id: int
+    result_version_slug: str | None
+    start_timestamp: datetime
+    end_timestamp: datetime
+    duration_seconds: float
+    observation_count: int
+    state_summary: str
+    trajectory_summary: HistoryTrackTrajectorySummaryRead
+    representative_frames: list[HistoryTrackRepresentativeFrameRead]
+    history_handoff: HistoryTrackHandoffRead
+
+
 class HistoryExportJobCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

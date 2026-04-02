@@ -21,6 +21,8 @@ from apps.api.history.export_service import (
 from apps.api.history.schemas import (
     HistoryExportJobCreate,
     HistoryExportJobRead,
+    HistoryTrackDetailRead,
+    HistoryTrackSearchRead,
     HistoryTimelineRead,
     HistoryWorkspaceSnapshotRead,
     validate_history_window,
@@ -30,6 +32,7 @@ from apps.api.history.service import (
     query_history_timeline,
     resolve_history_media_asset,
 )
+from apps.api.history.tracks import get_history_track_detail, search_history_tracks
 from apps.api.recordings.service import ensure_camera_exists
 from apps.api.history.tickets import HistoryMediaTicketPayload, decode_history_media_ticket
 from apps.api.results.schemas import ResultOverlayRead
@@ -187,6 +190,57 @@ def get_history_overlay(
         end=end,
         result_version_id=result_version_id,
     )
+
+
+@router.get("/tracks/search", response_model=HistoryTrackSearchRead)
+def get_history_track_search(
+    camera_ids: list[int] = Query(...),
+    window_start: datetime = Query(...),
+    window_end: datetime = Query(...),
+    result_version_id: int = Query(...),
+    min_duration_seconds: float = Query(default=0.0, ge=0.0),
+    summary_state: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_permission("history:view")),
+) -> HistoryTrackSearchRead:
+    try:
+        window_start, window_end = validate_history_window(
+            window_start,
+            window_end,
+            start_label="window_start",
+            end_label="window_end",
+        )
+    except ValueError as error:
+        raise _invalid_window(error) from error
+
+    try:
+        return search_history_tracks(
+            db,
+            camera_ids=camera_ids,
+            window_start=window_start,
+            window_end=window_end,
+            result_version_id=result_version_id,
+            min_duration_seconds=min_duration_seconds,
+            summary_state=summary_state,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as error:
+        raise _not_found(error) from error
+
+
+@router.get("/tracks/{track_key}", response_model=HistoryTrackDetailRead)
+def get_history_track_detail_route(
+    track_key: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_permission("history:view")),
+) -> HistoryTrackDetailRead:
+    try:
+        return get_history_track_detail(db, track_key=track_key)
+    except ValueError as error:
+        raise _not_found(error) from error
 
 
 @router.get("/media/cameras/{camera_id}/{profile}/index.m3u8")
