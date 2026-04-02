@@ -275,6 +275,12 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
             window_start=window_start,
             window_end=window_end,
         )
+        if stream_session_id is None and effective_stream_session_id is not None:
+            source_rows = [
+                row
+                for row in source_rows
+                if row.stream_session_id == effective_stream_session_id
+            ]
         return _ResolvedHistoryWindow(
             normalized_start=window_start,
             normalized_end=window_end,

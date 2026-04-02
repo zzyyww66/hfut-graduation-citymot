@@ -2151,10 +2151,11 @@ def test_history_snapshot_export_requires_anchor_frame_within_tolerance(
     assert "anchor frame" in status_response.json()["failure_reason"].lower()
 
 
-def test_history_media_playlist_includes_segments_across_stream_restart_boundary(
+def test_history_media_materialize_window_filters_to_resolved_stream_session_segments(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
     client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
     _replace_camera_recordings_across_stream_restart(
         tmp_path,
@@ -2162,24 +2163,63 @@ def test_history_media_playlist_includes_segments_across_stream_restart_boundary
         active_stream_session_id=stream_session_id,
     )
 
-    playlist_response = client.get(
-        f"/api/v1/history/media/cameras/{camera_id}/primary/index.m3u8",
-        params={
-            "ticket": _issue_history_media_ticket(
-                camera_id=camera_id,
-                profile="primary",
-                window_start=HISTORY_BASE + timedelta(seconds=11),
-                window_end=HISTORY_BASE + timedelta(seconds=15),
-                expires_at=datetime.now(UTC) + timedelta(seconds=30),
-            )
-        },
-    )
-    assert playlist_response.status_code == 200
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+    window_start = HISTORY_BASE + timedelta(seconds=12)
+    window_end = HISTORY_BASE + timedelta(seconds=16)
 
-    asset_names = _playlist_asset_names(playlist_response.text)
-    assert len(asset_names) == 2
-    assert len(set(asset_names)) == 2
-    assert _playlist_total_duration_seconds(playlist_response.text) == pytest.approx(4.0)
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        losing_stream_session_id = session.scalar(
+            select(StreamSession.id).where(
+                StreamSession.camera_id == camera_id,
+                StreamSession.id != stream_session_id,
+            )
+        )
+        assert losing_stream_session_id is not None
+
+        winning_segment_ids = {
+            int(segment_id)
+            for segment_id in session.scalars(
+                select(RecordingSegment.id).where(
+                    RecordingSegment.camera_id == camera_id,
+                    RecordingSegment.stream_session_id == stream_session_id,
+                    RecordingSegment.start_timestamp < window_end,
+                    RecordingSegment.end_timestamp > window_start,
+                )
+            ).all()
+        }
+        losing_segment_ids = {
+            int(segment_id)
+            for segment_id in session.scalars(
+                select(RecordingSegment.id).where(
+                    RecordingSegment.camera_id == camera_id,
+                    RecordingSegment.stream_session_id == int(losing_stream_session_id),
+                    RecordingSegment.start_timestamp < window_end,
+                    RecordingSegment.end_timestamp > window_start,
+                )
+            ).all()
+        }
+
+        state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        playlist_body = state.profiles["primary"].playlist_path.read_text(encoding="utf-8")
+
+    materialized_segment_ids = {
+        int(asset_name.split("-")[1])
+        for asset_name in _playlist_asset_names(playlist_body)
+    }
+
+    assert state.stream_session_id == stream_session_id
+    assert materialized_segment_ids == winning_segment_ids
+    assert materialized_segment_ids.isdisjoint(losing_segment_ids)
 
 
 def test_history_media_playlist_trims_single_segment_to_requested_window(
