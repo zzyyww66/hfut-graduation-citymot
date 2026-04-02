@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
-from apps.api.db.models import Camera
+from apps.api.db.models import AnalysisJob, Camera, User
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
@@ -94,6 +95,40 @@ def _ingest_track_series(
         return int(response.result_version_id)
 
 
+def _create_analysis_job(
+    *,
+    camera_id: int,
+    target_result_version_id: int,
+    status: str,
+    progress_percent: int = 0,
+    failure_reason: str | None = None,
+    failure_stage: str | None = None,
+) -> None:
+    with SessionLocal() as session:
+        operator_user_id = session.scalar(select(User.id).where(User.email == "operator@citymot.io"))
+        assert operator_user_id is not None
+        session.add(
+            AnalysisJob(
+                requested_by_user_id=int(operator_user_id),
+                job_type="offline_reanalysis",
+                status=status,
+                primary_camera_id=camera_id,
+                requested_camera_ids=[camera_id],
+                requested_anchor_at=HISTORY_BASE + timedelta(seconds=12),
+                window_start=HISTORY_BASE,
+                window_end=HISTORY_BASE + timedelta(seconds=30),
+                base_result_version_id=None,
+                target_result_version_id=target_result_version_id,
+                progress_percent=progress_percent,
+                failure_reason=failure_reason,
+                failure_stage=failure_stage,
+                created_at=datetime(2026, 3, 30, 8, 29, 50, tzinfo=UTC),
+                updated_at=datetime(2026, 3, 30, 8, 30, 5, tzinfo=UTC),
+            )
+        )
+        session.commit()
+
+
 def test_history_track_search_filters_by_result_version_and_min_duration(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -135,6 +170,28 @@ def test_history_track_search_filters_by_result_version_and_min_duration(
     assert body["items"][0]["duration_seconds"] >= 4
 
 
+def test_history_track_search_rejects_invalid_summary_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.get(
+        "/api/v1/history/tracks/search",
+        headers=headers,
+        params={
+            "camera_ids": camera_id,
+            "window_start": _format_api_datetime(HISTORY_BASE),
+            "window_end": _format_api_datetime(HISTORY_BASE + timedelta(seconds=30)),
+            "result_version_id": result_version_id,
+            "summary_state": "invalid",
+        },
+    )
+
+    assert response.status_code == 422
+
+
 def test_history_track_detail_returns_representative_frames_and_history_handoff(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -173,13 +230,17 @@ def test_history_track_detail_returns_representative_frames_and_history_handoff(
     assert body["camera_display_name"] == _camera_snapshot(camera_id)[1]
     assert body["start_timestamp"] == _format_api_datetime(HISTORY_BASE + timedelta(seconds=10))
     assert body["end_timestamp"] == _format_api_datetime(HISTORY_BASE + timedelta(seconds=16))
-    assert len(body["representative_frames"]) == 3
-    assert body["representative_frames"][0]["preview_image_url"].endswith("/preview")
+    assert len(body["representative_frames"]) == get_settings().analysis_track_detail_frame_limit
     assert body["trajectory_summary"]["dominant_state"] == "tracked"
     assert body["history_handoff"]["camera_id"] == camera_id
     assert body["history_handoff"]["result_version_id"] == result_version_id
     assert body["history_handoff"]["anchor_state"] == "exact"
     assert body["history_handoff"]["anchor_at"] == _format_api_datetime(HISTORY_BASE + timedelta(seconds=13))
+
+    preview_response = client.get(body["representative_frames"][0]["preview_image_url"], headers=headers)
+    assert preview_response.status_code == 200
+    assert preview_response.headers["content-type"] == "image/jpeg"
+    assert preview_response.content.startswith(b"\xff\xd8")
 
 
 def test_history_track_search_distinguishes_no_coverage_from_no_matches(
@@ -214,6 +275,89 @@ def test_history_track_search_distinguishes_no_coverage_from_no_matches(
     assert response.status_code == 200
     assert response.json()["coverage_state"] == "no_coverage"
     assert response.json()["items"] == []
+
+
+def test_history_track_search_returns_incomplete_for_matching_queued_version(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    with SessionLocal() as session:
+        incomplete = ensure_analysis_result_version(
+            session,
+            source_type="offline_reanalysis",
+            result_version_slug="offline-phase8-incomplete",
+        )
+        session.commit()
+        incomplete_version_id = int(incomplete.id)
+
+    _create_analysis_job(
+        camera_id=camera_id,
+        target_result_version_id=incomplete_version_id,
+        status="queued",
+        progress_percent=15,
+    )
+
+    response = client.get(
+        "/api/v1/history/tracks/search",
+        headers=headers,
+        params={
+            "camera_ids": camera_id,
+            "window_start": _format_api_datetime(HISTORY_BASE),
+            "window_end": _format_api_datetime(HISTORY_BASE + timedelta(seconds=30)),
+            "result_version_id": incomplete_version_id,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["coverage_state"] == "incomplete"
+    assert response.json()["items"] == []
+    assert response.json()["total"] == 0
+
+
+def test_history_track_search_returns_degraded_for_failed_version_with_partial_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    _replace_camera_recordings(tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+    degraded_version_id = _ingest_track_series(
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        result_version_slug="offline-phase8-degraded",
+        track_id=44,
+        frame_specs=[
+            (1, 10_000, [10.0, 12.0, 30.0, 40.0], 0.91, (20.0, 25.0)),
+            (2, 14_000, [12.0, 14.0, 32.0, 42.0], 0.89, (22.0, 27.0)),
+        ],
+    )
+
+    _create_analysis_job(
+        camera_id=camera_id,
+        target_result_version_id=degraded_version_id,
+        status="failed",
+        progress_percent=70,
+        failure_reason="partial ingest failure",
+        failure_stage="result_ingest",
+    )
+
+    response = client.get(
+        "/api/v1/history/tracks/search",
+        headers=headers,
+        params={
+            "camera_ids": camera_id,
+            "window_start": _format_api_datetime(HISTORY_BASE),
+            "window_end": _format_api_datetime(HISTORY_BASE + timedelta(seconds=30)),
+            "result_version_id": degraded_version_id,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["coverage_state"] == "degraded"
+    assert response.json()["items"] == []
+    assert response.json()["total"] == 0
 
 
 def test_history_track_search_returns_covered_empty_when_filters_eliminate_all_matches(
@@ -272,6 +416,17 @@ def test_history_track_detail_clamps_handoff_to_nearest_valid_anchor(
     }
 
 
+def test_history_track_detail_rejects_malformed_track_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    response = client.get("/api/v1/history/tracks/not-a-valid-key", headers=headers)
+
+    assert response.status_code == 422
+
+
 def test_history_track_detail_distinguishes_missing_track_from_missing_version(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -292,3 +447,34 @@ def test_history_track_detail_distinguishes_missing_track_from_missing_version(
     )
     assert missing_version_response.status_code == 404
     assert "result version" in missing_version_response.json()["detail"].lower()
+
+
+def test_history_track_detail_uses_configured_representative_frame_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_ANALYSIS_TRACK_DETAIL_FRAME_LIMIT", "2")
+    get_settings.cache_clear()
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    _replace_camera_recordings(tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+    result_version_id = _ingest_track_series(
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        result_version_slug="offline-phase8-frame-limit",
+        track_id=61,
+        frame_specs=[
+            (1, 10_000, [10.0, 12.0, 30.0, 40.0], 0.92, (20.0, 25.0)),
+            (2, 12_000, [12.0, 14.0, 32.0, 42.0], 0.91, (22.0, 27.0)),
+            (3, 14_000, [14.0, 16.0, 34.0, 44.0], 0.90, (24.0, 29.0)),
+            (4, 16_000, [16.0, 18.0, 36.0, 46.0], 0.89, (26.0, 31.0)),
+            (5, 18_000, [18.0, 20.0, 38.0, 48.0], 0.88, (28.0, 33.0)),
+        ],
+    )
+
+    detail_response = client.get(
+        f"/api/v1/history/tracks/{result_version_id}:{camera_id}:{stream_session_id}:61",
+        headers=headers,
+    )
+
+    assert detail_response.status_code == 200
+    assert len(detail_response.json()["representative_frames"]) == 2

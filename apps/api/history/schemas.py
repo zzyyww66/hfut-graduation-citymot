@@ -21,6 +21,8 @@ HistoryOverlayState = Literal["ready", "no_overlay", "unaligned", "degraded"]
 HistoryMediaProfile = Literal["primary", "tile"]
 HistoryExportKind = Literal["snapshot", "clip"]
 HistoryExportStatus = Literal["pending", "processing", "ready", "failed"]
+HistoryTrackCoverageState = Literal["covered", "no_coverage", "incomplete", "degraded"]
+HistoryTrackSummaryState = Literal["tracked"]
 
 
 def _normalize_utc(value: datetime) -> datetime:
@@ -166,7 +168,7 @@ class HistoryTrackSearchItemRead(BaseModel):
 class HistoryTrackSearchRead(BaseModel):
     items: list[HistoryTrackSearchItemRead]
     total: int
-    coverage_state: Literal["covered", "no_coverage", "incomplete", "degraded"]
+    coverage_state: HistoryTrackCoverageState
 
 
 class HistoryTrackRepresentativeFrameRead(BaseModel):

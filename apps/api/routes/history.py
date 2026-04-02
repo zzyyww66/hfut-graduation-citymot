@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path as FastApiPath, Query, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,7 @@ from apps.api.history.schemas import (
     HistoryExportJobRead,
     HistoryTrackDetailRead,
     HistoryTrackSearchRead,
+    HistoryTrackSummaryState,
     HistoryTimelineRead,
     HistoryWorkspaceSnapshotRead,
     validate_history_window,
@@ -32,7 +33,12 @@ from apps.api.history.service import (
     query_history_timeline,
     resolve_history_media_asset,
 )
-from apps.api.history.tracks import get_history_track_detail, search_history_tracks
+from apps.api.history.tracks import (
+    InvalidTrackKeyError,
+    get_history_track_detail,
+    get_history_track_preview_image,
+    search_history_tracks,
+)
 from apps.api.recordings.service import ensure_camera_exists
 from apps.api.history.tickets import HistoryMediaTicketPayload, decode_history_media_ticket
 from apps.api.results.schemas import ResultOverlayRead
@@ -54,6 +60,10 @@ def _media_service_unavailable(detail: str) -> HTTPException:
 
 
 def _invalid_window(error: ValueError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+
+
+def _invalid_track_key(error: ValueError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
 
 
@@ -199,7 +209,7 @@ def get_history_track_search(
     window_end: datetime = Query(...),
     result_version_id: int = Query(...),
     min_duration_seconds: float = Query(default=0.0, ge=0.0),
-    summary_state: str | None = Query(default=None),
+    summary_state: HistoryTrackSummaryState | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
@@ -227,6 +237,8 @@ def get_history_track_search(
             limit=limit,
             offset=offset,
         )
+    except InvalidTrackKeyError as error:
+        raise _invalid_track_key(error) from error
     except ValueError as error:
         raise _not_found(error) from error
 
@@ -239,8 +251,34 @@ def get_history_track_detail_route(
 ) -> HistoryTrackDetailRead:
     try:
         return get_history_track_detail(db, track_key=track_key)
+    except InvalidTrackKeyError as error:
+        raise _invalid_track_key(error) from error
     except ValueError as error:
         raise _not_found(error) from error
+
+
+@router.get("/tracks/{track_key}/representative-frames/{frame_index}/preview")
+def get_history_track_preview(
+    track_key: str,
+    frame_index: int = FastApiPath(..., ge=0),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_permission("history:view")),
+) -> Response:
+    try:
+        return Response(
+            content=get_history_track_preview_image(
+                db,
+                track_key=track_key,
+                frame_index=frame_index,
+            ),
+            media_type="image/jpeg",
+        )
+    except InvalidTrackKeyError as error:
+        raise _invalid_track_key(error) from error
+    except ValueError as error:
+        raise _not_found(error) from error
+    except RuntimeError as error:
+        raise _media_service_unavailable(str(error)) from error
 
 
 @router.get("/media/cameras/{camera_id}/{profile}/index.m3u8")

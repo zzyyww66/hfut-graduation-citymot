@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import cv2
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, asc, desc, func, select
+from sqlalchemy import Float, and_, asc, cast, desc, func, select
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, FrameResult, TrackObservation, TrackPoint
+from apps.api.history.export_rendering import SNAPSHOT_ANCHOR_FRAME_TOLERANCE, select_nearest_history_frame
 from apps.api.history.schemas import (
     HistoryTrackDetailRead,
     HistoryTrackHandoffRead,
+    HistoryTrackSummaryState,
     HistoryTrackRepresentativeFrameRead,
     HistoryTrackSearchItemRead,
     HistoryTrackSearchRead,
@@ -18,12 +21,29 @@ from apps.api.history.schemas import (
 from apps.api.settings import get_settings
 
 
+class InvalidTrackKeyError(ValueError):
+    """Raised when the stable history-domain track key syntax is malformed."""
+
+
 @dataclass(frozen=True)
 class TrackIdentity:
     result_version_id: int
     camera_id: int
     stream_session_id: int
     track_id: int
+
+
+@dataclass(frozen=True)
+class TrackObservationSnapshot:
+    absolute_timestamp: datetime
+    alignment_status: str
+    bbox_x1: float
+    bbox_y1: float
+    bbox_x2: float
+    bbox_y2: float
+    score: float
+    anchor_x: float | None
+    anchor_y: float | None
 
 
 def encode_track_key(identity: TrackIdentity) -> str:
@@ -37,11 +57,11 @@ def decode_track_key(track_key: str) -> TrackIdentity:
 
     tokens = track_key.split(":")
     if len(tokens) != 4:
-        raise ValueError("Track key is invalid")
+        raise InvalidTrackKeyError("Track key is invalid")
     try:
         result_version_id, camera_id, stream_session_id, track_id = (int(token) for token in tokens)
     except ValueError as error:
-        raise ValueError("Track key is invalid") from error
+        raise InvalidTrackKeyError("Track key is invalid") from error
     return TrackIdentity(
         result_version_id=result_version_id,
         camera_id=camera_id,
@@ -165,123 +185,39 @@ def _anchor_from_row(row: object) -> list[float]:
     ]
 
 
+def _track_duration_seconds_expression(db: Session):
+    max_timestamp = func.max(FrameResult.absolute_timestamp)
+    min_timestamp = func.min(FrameResult.absolute_timestamp)
+    dialect_name = "" if db.bind is None else db.bind.dialect.name
+    if dialect_name == "sqlite":
+        max_epoch_seconds = cast(func.strftime("%s", max_timestamp), Float) + (
+            cast(func.strftime("%f", max_timestamp), Float) - cast(func.strftime("%S", max_timestamp), Float)
+        )
+        min_epoch_seconds = cast(func.strftime("%s", min_timestamp), Float) + (
+            cast(func.strftime("%f", min_timestamp), Float) - cast(func.strftime("%S", min_timestamp), Float)
+        )
+        return (max_epoch_seconds - min_epoch_seconds).label("duration_seconds")
+    return func.extract("epoch", max_timestamp - min_timestamp).label("duration_seconds")
+
+
 def _representative_row_indexes(row_count: int) -> list[int]:
     if row_count <= 0:
         return []
-    indexes = {0, row_count // 2, row_count - 1}
+    frame_limit = min(get_settings().analysis_track_detail_frame_limit, row_count)
+    if frame_limit == 1:
+        return [0]
+    indexes = {
+        int(round(((row_count - 1) * position) / (frame_limit - 1)))
+        for position in range(frame_limit)
+    }
     return sorted(indexes)
 
 
-def search_history_tracks(
+def _load_track_rows(
     db: Session,
     *,
-    camera_ids: list[int],
-    window_start: datetime,
-    window_end: datetime,
-    result_version_id: int,
-    min_duration_seconds: float,
-    summary_state: str | None,
-    limit: int,
-    offset: int,
-) -> HistoryTrackSearchRead:
-    """Search stable historical track identities inside the selected history context."""
-
-    resolved_camera_ids = _require_existing_cameras(db, camera_ids=camera_ids)
-    normalized_window_start = _normalize_utc(window_start)
-    normalized_window_end = _normalize_utc(window_end)
-    version = db.get(AnalysisResultVersion, result_version_id)
-    if version is None:
-        raise ValueError(f"Requested history result version {result_version_id} does not exist")
-
-    coverage_state = _coverage_state_for_version(
-        db,
-        version=version,
-        camera_ids=resolved_camera_ids,
-        window_start=normalized_window_start,
-        window_end=normalized_window_end,
-    )
-    if coverage_state != "covered":
-        return HistoryTrackSearchRead(items=[], total=0, coverage_state=coverage_state)
-    if summary_state is not None and summary_state != "tracked":
-        return HistoryTrackSearchRead(items=[], total=0, coverage_state="covered")
-
-    rows = db.execute(
-        select(
-            FrameResult.analysis_result_version_id.label("result_version_id"),
-            FrameResult.camera_id.label("camera_id"),
-            FrameResult.stream_session_id.label("stream_session_id"),
-            TrackObservation.track_id.label("track_id"),
-            func.min(FrameResult.absolute_timestamp).label("start_timestamp"),
-            func.max(FrameResult.absolute_timestamp).label("end_timestamp"),
-            func.count(TrackObservation.id).label("observation_count"),
-            func.max(TrackObservation.score).label("max_score"),
-        )
-        .join(TrackObservation, TrackObservation.frame_result_id == FrameResult.id)
-        .where(
-            FrameResult.analysis_result_version_id == result_version_id,
-            FrameResult.camera_id.in_(resolved_camera_ids),
-            FrameResult.absolute_timestamp >= normalized_window_start,
-            FrameResult.absolute_timestamp <= normalized_window_end,
-        )
-        .group_by(
-            FrameResult.analysis_result_version_id,
-            FrameResult.camera_id,
-            FrameResult.stream_session_id,
-            TrackObservation.track_id,
-        )
-        .order_by(
-            desc(func.max(FrameResult.absolute_timestamp)),
-            asc(FrameResult.camera_id),
-            asc(FrameResult.stream_session_id),
-            asc(TrackObservation.track_id),
-        )
-    ).all()
-
-    items: list[HistoryTrackSearchItemRead] = []
-    for row in rows:
-        start_timestamp = _normalize_utc(row.start_timestamp)
-        end_timestamp = _normalize_utc(row.end_timestamp)
-        duration_seconds = max((end_timestamp - start_timestamp).total_seconds(), 0.0)
-        if duration_seconds < min_duration_seconds:
-            continue
-        identity = TrackIdentity(
-            result_version_id=int(row.result_version_id),
-            camera_id=int(row.camera_id),
-            stream_session_id=int(row.stream_session_id),
-            track_id=int(row.track_id),
-        )
-        items.append(
-            HistoryTrackSearchItemRead(
-                track_key=encode_track_key(identity),
-                camera_id=identity.camera_id,
-                stream_session_id=identity.stream_session_id,
-                track_id=identity.track_id,
-                result_version_id=identity.result_version_id,
-                result_version_slug=version.slug,
-                start_timestamp=start_timestamp,
-                end_timestamp=end_timestamp,
-                duration_seconds=duration_seconds,
-                observation_count=int(row.observation_count or 0),
-                state_summary="tracked",
-                max_score=float(row.max_score or 0.0),
-            )
-        )
-
-    return HistoryTrackSearchRead(
-        items=items[offset : offset + limit],
-        total=len(items),
-        coverage_state="covered",
-    )
-
-
-def get_history_track_detail(db: Session, *, track_key: str) -> HistoryTrackDetailRead:
-    """Load a lightweight track detail view for a stable history-domain track identity."""
-
-    identity = decode_track_key(track_key)
-    version = db.get(AnalysisResultVersion, identity.result_version_id)
-    if version is None:
-        raise ValueError(f"Requested history result version {identity.result_version_id} does not exist")
-
+    identity: TrackIdentity,
+) -> list[TrackObservationSnapshot]:
     rows = db.execute(
         select(
             FrameResult.absolute_timestamp.label("absolute_timestamp"),
@@ -313,12 +249,157 @@ def get_history_track_detail(db: Session, *, track_key: str) -> HistoryTrackDeta
         )
         .order_by(asc(FrameResult.absolute_timestamp), asc(FrameResult.id), asc(TrackObservation.id))
     ).all()
+    return [
+        TrackObservationSnapshot(
+            absolute_timestamp=row.absolute_timestamp,
+            alignment_status=str(row.alignment_status),
+            bbox_x1=float(row.bbox_x1),
+            bbox_y1=float(row.bbox_y1),
+            bbox_x2=float(row.bbox_x2),
+            bbox_y2=float(row.bbox_y2),
+            score=float(row.score),
+            anchor_x=None if row.anchor_x is None else float(row.anchor_x),
+            anchor_y=None if row.anchor_y is None else float(row.anchor_y),
+        )
+        for row in rows
+    ]
+
+
+def _resolve_track_context(
+    db: Session,
+    *,
+    track_key: str,
+) -> tuple[TrackIdentity, AnalysisResultVersion, Camera, list[TrackObservationSnapshot]]:
+    identity = decode_track_key(track_key)
+    version = db.get(AnalysisResultVersion, identity.result_version_id)
+    if version is None:
+        raise ValueError(f"Requested history result version {identity.result_version_id} does not exist")
+
+    rows = _load_track_rows(db, identity=identity)
     if not rows:
         raise ValueError(f"Track identity '{track_key}' does not exist")
 
     camera = db.get(Camera, identity.camera_id)
     if camera is None:
         raise ValueError(f"Track identity '{track_key}' references camera {identity.camera_id} that does not exist")
+    return identity, version, camera, rows
+
+
+def _representative_rows(rows: list[TrackObservationSnapshot]) -> list[TrackObservationSnapshot]:
+    return [rows[index] for index in _representative_row_indexes(len(rows))]
+
+
+def search_history_tracks(
+    db: Session,
+    *,
+    camera_ids: list[int],
+    window_start: datetime,
+    window_end: datetime,
+    result_version_id: int,
+    min_duration_seconds: float,
+    summary_state: HistoryTrackSummaryState | None,
+    limit: int,
+    offset: int,
+) -> HistoryTrackSearchRead:
+    """Search stable historical track identities inside the selected history context."""
+
+    resolved_camera_ids = _require_existing_cameras(db, camera_ids=camera_ids)
+    normalized_window_start = _normalize_utc(window_start)
+    normalized_window_end = _normalize_utc(window_end)
+    version = db.get(AnalysisResultVersion, result_version_id)
+    if version is None:
+        raise ValueError(f"Requested history result version {result_version_id} does not exist")
+
+    coverage_state = _coverage_state_for_version(
+        db,
+        version=version,
+        camera_ids=resolved_camera_ids,
+        window_start=normalized_window_start,
+        window_end=normalized_window_end,
+    )
+    if coverage_state != "covered":
+        return HistoryTrackSearchRead(items=[], total=0, coverage_state=coverage_state)
+
+    grouped_tracks = (
+        select(
+            FrameResult.analysis_result_version_id.label("result_version_id"),
+            FrameResult.camera_id.label("camera_id"),
+            FrameResult.stream_session_id.label("stream_session_id"),
+            TrackObservation.track_id.label("track_id"),
+            func.min(FrameResult.absolute_timestamp).label("start_timestamp"),
+            func.max(FrameResult.absolute_timestamp).label("end_timestamp"),
+            func.count(TrackObservation.id).label("observation_count"),
+            func.max(TrackObservation.score).label("max_score"),
+            _track_duration_seconds_expression(db),
+        )
+        .join(TrackObservation, TrackObservation.frame_result_id == FrameResult.id)
+        .where(
+            FrameResult.analysis_result_version_id == result_version_id,
+            FrameResult.camera_id.in_(resolved_camera_ids),
+            FrameResult.absolute_timestamp >= normalized_window_start,
+            FrameResult.absolute_timestamp <= normalized_window_end,
+        )
+        .group_by(
+            FrameResult.analysis_result_version_id,
+            FrameResult.camera_id,
+            FrameResult.stream_session_id,
+            TrackObservation.track_id,
+        )
+    ).subquery()
+
+    filtered_tracks = select(grouped_tracks).where(grouped_tracks.c.duration_seconds >= float(min_duration_seconds))
+
+    total = int(db.scalar(select(func.count()).select_from(filtered_tracks.subquery())) or 0)
+    rows = db.execute(
+        filtered_tracks.order_by(
+            desc(grouped_tracks.c.end_timestamp),
+            asc(grouped_tracks.c.camera_id),
+            asc(grouped_tracks.c.stream_session_id),
+            asc(grouped_tracks.c.track_id),
+        )
+        .limit(limit)
+        .offset(offset)
+    ).all()
+
+    items: list[HistoryTrackSearchItemRead] = []
+    for row in rows:
+        start_timestamp = _normalize_utc(row.start_timestamp)
+        end_timestamp = _normalize_utc(row.end_timestamp)
+        duration_seconds = max(float(row.duration_seconds or 0.0), 0.0)
+        identity = TrackIdentity(
+            result_version_id=int(row.result_version_id),
+            camera_id=int(row.camera_id),
+            stream_session_id=int(row.stream_session_id),
+            track_id=int(row.track_id),
+        )
+        items.append(
+            HistoryTrackSearchItemRead(
+                track_key=encode_track_key(identity),
+                camera_id=identity.camera_id,
+                stream_session_id=identity.stream_session_id,
+                track_id=identity.track_id,
+                result_version_id=identity.result_version_id,
+                result_version_slug=version.slug,
+                start_timestamp=start_timestamp,
+                end_timestamp=end_timestamp,
+                duration_seconds=duration_seconds,
+                observation_count=int(row.observation_count or 0),
+                state_summary="tracked",
+                max_score=float(row.max_score or 0.0),
+            )
+        )
+
+    return HistoryTrackSearchRead(
+        items=items,
+        total=total,
+        coverage_state="covered",
+    )
+
+
+def get_history_track_detail(db: Session, *, track_key: str) -> HistoryTrackDetailRead:
+    """Load a lightweight track detail view for a stable history-domain track identity."""
+
+    identity, version, camera, rows = _resolve_track_context(db, track_key=track_key)
 
     start_timestamp = _normalize_utc(rows[0].absolute_timestamp)
     end_timestamp = _normalize_utc(rows[-1].absolute_timestamp)
@@ -327,7 +408,7 @@ def get_history_track_detail(db: Session, *, track_key: str) -> HistoryTrackDeta
         observed_timestamps=[row.absolute_timestamp for row in rows],
         preferred_anchor_at=preferred_anchor_at,
     )
-    representative_rows = [rows[index] for index in _representative_row_indexes(len(rows))]
+    representative_rows = _representative_rows(rows)
 
     return HistoryTrackDetailRead(
         track_key=track_key,
@@ -352,13 +433,13 @@ def get_history_track_detail(db: Session, *, track_key: str) -> HistoryTrackDeta
                 frame_index=index,
                 absolute_timestamp=_normalize_utc(row.absolute_timestamp),
                 bbox=[
-                    float(row.bbox_x1),
-                    float(row.bbox_y1),
-                    float(row.bbox_x2),
-                    float(row.bbox_y2),
+                    row.bbox_x1,
+                    row.bbox_y1,
+                    row.bbox_x2,
+                    row.bbox_y2,
                 ],
-                score=float(row.score),
-                alignment_status=str(row.alignment_status),
+                score=row.score,
+                alignment_status=row.alignment_status,
                 preview_image_url=_representative_frame_preview_url(track_key=track_key, frame_index=index),
             )
             for index, row in enumerate(representative_rows)
@@ -371,3 +452,57 @@ def get_history_track_detail(db: Session, *, track_key: str) -> HistoryTrackDeta
             track_key=track_key,
         ),
     )
+
+
+def get_history_track_preview_image(
+    db: Session,
+    *,
+    track_key: str,
+    frame_index: int,
+) -> bytes:
+    identity, _version, _camera, rows = _resolve_track_context(db, track_key=track_key)
+    representative_rows = _representative_rows(rows)
+    if frame_index < 0 or frame_index >= len(representative_rows):
+        raise ValueError(f"Representative frame {frame_index} does not exist for track '{track_key}'")
+
+    selected_row = representative_rows[frame_index]
+    frame_source = select_nearest_history_frame(
+        db,
+        camera_id=identity.camera_id,
+        anchor_at=selected_row.absolute_timestamp,
+        window_start=selected_row.absolute_timestamp - SNAPSHOT_ANCHOR_FRAME_TOLERANCE,
+        window_end=selected_row.absolute_timestamp + SNAPSHOT_ANCHOR_FRAME_TOLERANCE,
+        tolerance=SNAPSHOT_ANCHOR_FRAME_TOLERANCE,
+    )
+    if frame_source is None:
+        raise ValueError(f"Representative frame {frame_index} is not available for track '{track_key}'")
+
+    image = cv2.imread(str(frame_source.path))
+    if image is None:
+        raise RuntimeError(f"Failed to read representative frame source {frame_source.path}")
+
+    x1, y1, x2, y2 = [
+        int(round(value))
+        for value in (
+            selected_row.bbox_x1,
+            selected_row.bbox_y1,
+            selected_row.bbox_x2,
+            selected_row.bbox_y2,
+        )
+    ]
+    cv2.rectangle(image, (x1, y1), (x2, y2), (0, 220, 255), 2)
+    cv2.putText(
+        image,
+        f"#{identity.track_id}",
+        (x1, max(18, y1 - 6)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        (0, 220, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+    encoded, image_buffer = cv2.imencode(".jpg", image)
+    if encoded is not True:
+        raise RuntimeError(f"Failed to encode representative frame preview for track '{track_key}'")
+    return bytes(image_buffer.tobytes())
