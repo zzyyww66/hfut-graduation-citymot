@@ -55,35 +55,42 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                 error="History media window is invalid",
             )
 
-        cache_key = self._window_cache_key(
+        source_rows = self._list_window_source_segment_rows(
+            db,
+            camera_id=camera_id,
+            stream_session_id=stream_session_id,
+            window_start=normalized_start,
+            window_end=normalized_end,
+        )
+        effective_stream_session_id = self._select_effective_stream_session_id(
+            source_rows,
+            requested_stream_session_id=stream_session_id,
+            window_start=normalized_start,
+            window_end=normalized_end,
+        )
+        requested_cache_key = self._window_cache_key(
             camera_id=camera_id,
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
             window_start=normalized_start,
             window_end=normalized_end,
         )
+        effective_cache_key = self._window_cache_key(
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=effective_stream_session_id,
+            window_start=normalized_start,
+            window_end=normalized_end,
+        )
         with self._session_lock(
             camera_slug=camera_slug,
-            stream_session_id=stream_session_id,
+            stream_session_id=effective_stream_session_id,
         ):
             now = datetime.now(UTC)
             self._prune_stale_window_materializations(
                 camera_slug=camera_slug,
-                stream_session_id=stream_session_id,
+                stream_session_id=effective_stream_session_id,
                 now=now,
-            )
-            source_rows = self._list_window_source_segment_rows(
-                db,
-                camera_id=camera_id,
-                stream_session_id=stream_session_id,
-                window_start=normalized_start,
-                window_end=normalized_end,
-            )
-            effective_stream_session_id = self._select_effective_stream_session_id(
-                source_rows,
-                requested_stream_session_id=stream_session_id,
-                window_start=normalized_start,
-                window_end=normalized_end,
             )
             source_signature = self._window_source_signature(
                 source_rows,
@@ -91,7 +98,14 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                 window_end=normalized_end,
             )
             with self._state_cache_lock:
-                cached = self._state_cache.get(cache_key)
+                cached = self._state_cache.get(effective_cache_key)
+                if requested_cache_key != effective_cache_key:
+                    requested_cached = self._state_cache.get(requested_cache_key)
+                    if (
+                        requested_cached is not None
+                        and requested_cached.state.stream_session_id == effective_stream_session_id
+                    ):
+                        cached = requested_cached
                 prior_asset_sequences = {} if cached is None else dict(cached.asset_sequences)
                 next_sequence_number = 0 if cached is None else cached.next_sequence_number
                 if (
@@ -111,7 +125,10 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                     error="No recording segments overlap the requested history window",
                 )
                 self._store_cached_materialization(
-                    cache_key=cache_key,
+                    cache_key=effective_cache_key,
+                    alias_cache_keys=()
+                    if requested_cache_key == effective_cache_key
+                    else (requested_cache_key,),
                     materialization=_CachedMaterialization(
                         signature=source_signature,
                         cached_at=now,
@@ -124,7 +141,7 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
 
             stream_root = self._window_root(
                 camera_slug=camera_slug,
-                stream_session_id=stream_session_id,
+                stream_session_id=effective_stream_session_id,
                 window_start=normalized_start,
                 window_end=normalized_end,
             )
@@ -177,7 +194,10 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                 error="; ".join(errors) if errors else None,
             )
             self._store_cached_materialization(
-                cache_key=cache_key,
+                cache_key=effective_cache_key,
+                alias_cache_keys=()
+                if requested_cache_key == effective_cache_key
+                else (requested_cache_key,),
                 materialization=_CachedMaterialization(
                     signature=source_signature,
                     cached_at=now,
@@ -334,7 +354,16 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                 and cache_key[0] == current_hls_root
                 and cache_key[1] == "history"
                 and cache_key[3] == camera_slug
-                and str(cache_key[4]) == session_token
+                and (
+                    str(cache_key[4]) == session_token
+                    or (
+                        (
+                            cached.state.stream_session_id is None
+                            and stream_session_id is None
+                        )
+                        or str(cached.state.stream_session_id) == session_token
+                    )
+                )
                 and now - cached.cached_at >= ttl
             ]
             for cache_key in stale_cache_keys:
@@ -373,10 +402,13 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         self,
         *,
         cache_key: tuple[object, ...],
+        alias_cache_keys: tuple[tuple[object, ...], ...] = (),
         materialization: _CachedMaterialization,
     ) -> None:
         with self._state_cache_lock:
             self._state_cache[cache_key] = materialization
+            for alias_key in alias_cache_keys:
+                self._state_cache[alias_key] = materialization
 
     def _session_lock(
         self,

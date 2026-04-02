@@ -425,24 +425,25 @@ def _mark_job_terminal(
                 return False
 
             target_version = terminal_db.get(AnalysisResultVersion, job.target_result_version_id)
-            if target_version is not None:
-                target_version.is_active = bool(activate_target_version)
+            if target_version is not None and status == "succeeded" and activate_target_version:
+                target_version.is_active = True
             terminal_db.commit()
             lease.current_token = _normalize_utc(finished_at)
             return True
 
 
 def run_analysis_queue_once(*, worker_id: str) -> int:
-    with SessionLocal() as db:
-        recover_stale_analysis_jobs(db)
-        lease = _claim_next_analysis_job(db, worker_id=worker_id)
+    with SessionLocal() as claim_db:
+        recover_stale_analysis_jobs(claim_db)
+        lease = _claim_next_analysis_job(claim_db, worker_id=worker_id)
         if lease is None:
             return 0
 
-        job = db.get(AnalysisJob, lease.job_id)
+    with SessionLocal() as setup_db:
+        job = setup_db.get(AnalysisJob, lease.job_id)
         if job is None:
             return 0
-        target_version = db.get(AnalysisResultVersion, job.target_result_version_id)
+        target_version = setup_db.get(AnalysisResultVersion, job.target_result_version_id)
         if target_version is None:
             _mark_job_terminal(
                 lease=lease,
@@ -453,13 +454,21 @@ def run_analysis_queue_once(*, worker_id: str) -> int:
             )
             return 1
 
-        with _analysis_job_heartbeat(lease=lease):
-            try:
-                total_cameras = max(len(job.requested_camera_ids), 1)
-                for index, camera_id in enumerate(job.requested_camera_ids, start=1):
-                    if lease.is_lost():
-                        return 1
-                    camera = db.get(Camera, camera_id)
+        requested_camera_ids = list(job.requested_camera_ids)
+        window_start = job.window_start
+        window_end = job.window_end
+        target_result_version_id = int(job.target_result_version_id)
+        target_version_slug = target_version.slug
+
+    with _analysis_job_heartbeat(lease=lease):
+        try:
+            total_cameras = max(len(requested_camera_ids), 1)
+            for index, camera_id in enumerate(requested_camera_ids, start=1):
+                if lease.is_lost():
+                    return 1
+
+                with SessionLocal() as camera_db:
+                    camera = camera_db.get(Camera, camera_id)
                     if camera is None:
                         _mark_job_terminal(
                             lease=lease,
@@ -469,88 +478,91 @@ def run_analysis_queue_once(*, worker_id: str) -> int:
                             activate_target_version=False,
                         )
                         return 1
-
+                    camera_slug = camera.slug
                     resolved_stream_session_id = _resolve_history_stream_session_id(
-                        db=db,
+                        db=camera_db,
                         camera_id=camera.id,
-                        camera_slug=camera.slug,
-                        window_start=job.window_start,
-                        window_end=job.window_end,
+                        camera_slug=camera_slug,
+                        window_start=window_start,
+                        window_end=window_end,
                     )
-                    batches = analysis_runner.run_offline_reanalysis_job(
-                        db=db,
-                        camera_id=camera.id,
-                        camera_slug=camera.slug,
-                        stream_session_id=resolved_stream_session_id,
-                        window_start=job.window_start,
-                        window_end=job.window_end,
-                        target_result_version_id=job.target_result_version_id,
-                    )
-                    for batch in batches:
-                        _ingest_reanalysis_batch(
-                            result_version_slug=target_version.slug,
-                            camera_id=camera.id,
-                            camera_slug=camera.slug,
-                            batch=batch,
-                        )
-                    if not _update_job_progress(
-                        lease=lease,
-                        progress_percent=int(index / total_cameras * 100),
-                    ):
-                        return 1
 
-                _mark_job_terminal(
+                with SessionLocal() as runner_db:
+                    batches = analysis_runner.run_offline_reanalysis_job(
+                        db=runner_db,
+                        camera_id=camera_id,
+                        camera_slug=camera_slug,
+                        stream_session_id=resolved_stream_session_id,
+                        window_start=window_start,
+                        window_end=window_end,
+                        target_result_version_id=target_result_version_id,
+                        analysis_job_run_id=lease.run_id,
+                    )
+                for batch in batches:
+                    _ingest_reanalysis_batch(
+                        result_version_slug=target_version_slug,
+                        camera_id=camera_id,
+                        camera_slug=camera_slug,
+                        batch=batch,
+                    )
+                if not _update_job_progress(
                     lease=lease,
-                    status="succeeded",
-                    activate_target_version=True,
-                )
-            except analysis_runner.RunnerPreparationError as error:
-                _mark_job_terminal(
-                    lease=lease,
-                    status="failed",
-                    failure_reason=str(error),
-                    failure_stage=error.failure_stage,
-                    activate_target_version=False,
-                )
-            except analysis_runner.TrackerExecutionError as error:
-                _mark_job_terminal(
-                    lease=lease,
-                    status="failed",
-                    failure_reason=str(error),
-                    failure_stage=error.failure_stage,
-                    activate_target_version=False,
-                )
-            except analysis_runner.OfflineReanalysisRunnerError as error:
-                _mark_job_terminal(
-                    lease=lease,
-                    status="failed",
-                    failure_reason=str(error),
-                    failure_stage=error.failure_stage,
-                    activate_target_version=False,
-                )
-            except AnalysisResultIngestError as error:
-                _mark_job_terminal(
-                    lease=lease,
-                    status="failed",
-                    failure_reason=str(error),
-                    failure_stage="result_ingest",
-                    activate_target_version=False,
-                )
-            except ResultIngestConflictError as error:
-                _mark_job_terminal(
-                    lease=lease,
-                    status="failed",
-                    failure_reason=str(error),
-                    failure_stage="result_ingest",
-                    activate_target_version=False,
-                )
-            except Exception as error:  # pragma: no cover - defensive path
-                _mark_job_terminal(
-                    lease=lease,
-                    status="failed",
-                    failure_reason=str(error),
-                    failure_stage="job_setup",
-                    activate_target_version=False,
-                )
-                LOGGER.exception("Phase 8 analysis job %s failed", lease.job_id)
-        return 1
+                    progress_percent=int(index / total_cameras * 100),
+                ):
+                    return 1
+
+            _mark_job_terminal(
+                lease=lease,
+                status="succeeded",
+                activate_target_version=True,
+            )
+        except analysis_runner.RunnerPreparationError as error:
+            _mark_job_terminal(
+                lease=lease,
+                status="failed",
+                failure_reason=str(error),
+                failure_stage=error.failure_stage,
+                activate_target_version=False,
+            )
+        except analysis_runner.TrackerExecutionError as error:
+            _mark_job_terminal(
+                lease=lease,
+                status="failed",
+                failure_reason=str(error),
+                failure_stage=error.failure_stage,
+                activate_target_version=False,
+            )
+        except analysis_runner.OfflineReanalysisRunnerError as error:
+            _mark_job_terminal(
+                lease=lease,
+                status="failed",
+                failure_reason=str(error),
+                failure_stage=error.failure_stage,
+                activate_target_version=False,
+            )
+        except AnalysisResultIngestError as error:
+            _mark_job_terminal(
+                lease=lease,
+                status="failed",
+                failure_reason=str(error),
+                failure_stage="result_ingest",
+                activate_target_version=False,
+            )
+        except ResultIngestConflictError as error:
+            _mark_job_terminal(
+                lease=lease,
+                status="failed",
+                failure_reason=str(error),
+                failure_stage="result_ingest",
+                activate_target_version=False,
+            )
+        except Exception as error:  # pragma: no cover - defensive path
+            _mark_job_terminal(
+                lease=lease,
+                status="failed",
+                failure_reason=str(error),
+                failure_stage="job_setup",
+                activate_target_version=False,
+            )
+            LOGGER.exception("Phase 8 analysis job %s failed", lease.job_id)
+    return 1

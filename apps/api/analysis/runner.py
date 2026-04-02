@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import math
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -54,6 +55,9 @@ class TrackerExecutionError(OfflineReanalysisRunnerError):
         super().__init__("tracker_execution", message)
 
 
+_SUBPROCESS_STREAM_PREVIEW_CHARS = 600
+
+
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
@@ -86,9 +90,7 @@ def _probe_frame_timestamps_ms(*, playlist_path: Path) -> list[int]:
             text=True,
         )
     except subprocess.CalledProcessError as error:
-        raise RunnerPreparationError(
-            f"ffprobe failed to inspect history media timing with exit code {error.returncode}"
-        ) from error
+        raise RunnerPreparationError(_format_subprocess_failure("ffprobe", error)) from error
 
     raw_timestamps: list[float] = []
     for line in completed.stdout.splitlines():
@@ -167,6 +169,52 @@ def _resolve_effective_covered_media_start(
     return normalized_window_start if earliest_frame_start is None else max(earliest_frame_start, normalized_window_start)
 
 
+def _stream_preview(label: str, value: object | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        value = str(value)
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) <= _SUBPROCESS_STREAM_PREVIEW_CHARS:
+        return f"{label}: {stripped}"
+    preview = stripped[:_SUBPROCESS_STREAM_PREVIEW_CHARS]
+    truncated_chars = len(stripped) - _SUBPROCESS_STREAM_PREVIEW_CHARS
+    return f"{label}: {preview}... [truncated {truncated_chars} chars]"
+
+
+def _format_subprocess_failure(command_name: str, error: subprocess.CalledProcessError) -> str:
+    details = [f"{command_name} failed with exit code {error.returncode}"]
+    stdout_value = getattr(error, "stdout", None)
+    if stdout_value is None:
+        stdout_value = getattr(error, "output", None)
+    stdout_preview = _stream_preview("stdout", stdout_value)
+    stderr_preview = _stream_preview("stderr", getattr(error, "stderr", None))
+    if stdout_preview is not None:
+        details.append(stdout_preview)
+    if stderr_preview is not None:
+        details.append(stderr_preview)
+    return "; ".join(details)
+
+
+def _analysis_workspace_root(
+    *,
+    target_result_version_id: int,
+    camera_id: int,
+    analysis_job_run_id: int | None,
+) -> Path:
+    camera_root = get_settings().analysis_jobs_root / str(target_result_version_id) / str(camera_id)
+    if analysis_job_run_id is None:
+        run_token = f"adhoc-{uuid4().hex}"
+    else:
+        run_token = f"run-{analysis_job_run_id}"
+    workspace_root = camera_root / run_token
+    if workspace_root.exists():
+        workspace_root = camera_root / f"{run_token}-{uuid4().hex[:8]}"
+    return workspace_root
+
+
 def run_offline_reanalysis_job(
     *,
     db: Session,
@@ -176,6 +224,7 @@ def run_offline_reanalysis_job(
     window_start: datetime,
     window_end: datetime,
     target_result_version_id: int,
+    analysis_job_run_id: int | None = None,
 ) -> list[ReanalysisBatch]:
     baseline = dict(PHASE_ONE_TRACKING_BASELINE)
     tracker_config_path = _resolve_frozen_tracker_config_path()
@@ -202,14 +251,30 @@ def run_offline_reanalysis_job(
         )
     except Exception as error:
         raise RunnerPreparationError(f"Failed to materialize history media window: {error}") from error
+    resolved_stream_session_id = stream_session_id or provider_state.stream_session_id
+    if resolved_stream_session_id is None:
+        raise RunnerPreparationError(
+            f"History media provider did not resolve a stream session for camera {camera_id}"
+        )
+    effective_media_start = _resolve_effective_covered_media_start(
+        db=db,
+        camera_id=camera_id,
+        stream_session_id=int(resolved_stream_session_id),
+        window_start=window_start,
+        window_end=window_end,
+    )
+    # Release any DB transaction/connection before long-running subprocess calls.
+    with contextlib.suppress(Exception):
+        db.rollback()
+
     base_frame_timestamps_ms = _probe_frame_timestamps_ms(playlist_path=playlist_path)
-
-    analysis_root = get_settings().analysis_jobs_root / str(target_result_version_id) / str(camera_id)
+    analysis_root = _analysis_workspace_root(
+        target_result_version_id=target_result_version_id,
+        camera_id=camera_id,
+        analysis_job_run_id=analysis_job_run_id,
+    )
     frames_root = analysis_root / "frames"
-    if analysis_root.exists():
-        shutil.rmtree(analysis_root, ignore_errors=True)
-    frames_root.mkdir(parents=True, exist_ok=True)
-
+    frames_root.mkdir(parents=True, exist_ok=False)
     try:
         subprocess.run(
             [
@@ -226,26 +291,12 @@ def run_offline_reanalysis_job(
             text=True,
         )
     except subprocess.CalledProcessError as error:
-        raise RunnerPreparationError(
-            f"ffmpeg extraction failed with exit code {error.returncode}"
-        ) from error
+        raise RunnerPreparationError(_format_subprocess_failure("ffmpeg extraction", error)) from error
     extracted_frame_paths = sorted(frames_root.glob("*.jpg"))
     if len(extracted_frame_paths) != len(base_frame_timestamps_ms):
         raise RunnerPreparationError(
             "Extracted frame count does not match probed history media timing for offline reanalysis"
         )
-    resolved_stream_session_id = stream_session_id or provider_state.stream_session_id
-    if resolved_stream_session_id is None:
-        raise RunnerPreparationError(
-            f"History media provider did not resolve a stream session for camera {camera_id}"
-        )
-    effective_media_start = _resolve_effective_covered_media_start(
-        db=db,
-        camera_id=camera_id,
-        stream_session_id=int(resolved_stream_session_id),
-        window_start=window_start,
-        window_end=window_end,
-    )
     leading_gap_offset_ms = max(
         int(round((_normalize_utc(effective_media_start) - _normalize_utc(window_start)).total_seconds() * 1000.0)),
         0,
@@ -286,38 +337,47 @@ def run_offline_reanalysis_job(
                 text=True,
             )
         except subprocess.CalledProcessError as error:
-            raise TrackerExecutionError(
-                f"BoxMOT tracking failed with exit code {error.returncode}"
-            ) from error
+            raise TrackerExecutionError(_format_subprocess_failure("BoxMOT tracking", error)) from error
 
         tracks_by_frame: dict[int, list[dict[str, object]]] = {}
-        txt_files = sorted((Path(run_root) / "offline-reanalysis" / "labels").glob("*.txt"))
+        labels_root = Path(run_root) / "offline-reanalysis" / "labels"
+        if labels_root.exists() and not labels_root.is_dir():
+            raise TrackerExecutionError(f"Unexpected BoxMOT labels path (not a directory): {labels_root}")
+        txt_files = sorted(labels_root.glob("*.txt")) if labels_root.exists() else []
+        if labels_root.exists() and not txt_files and any(labels_root.iterdir()):
+            raise TrackerExecutionError(f"BoxMOT labels directory contained no parseable .txt files: {labels_root}")
         if txt_files:
             try:
-                with txt_files[0].open("r", encoding="utf-8") as handle:
-                    for raw_line in handle:
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        frame_token, track_token, x, y, w, h, score, class_id, *_rest = line.split(",")
-                        frame_number = int(frame_token)
-                        if frame_number < 1 or frame_number > len(frame_timestamps_ms):
-                            raise TrackerExecutionError(
-                                f"BoxMOT tracking emitted out-of-range frame {frame_number} for camera {camera_id}"
+                for txt_file in txt_files:
+                    with txt_file.open("r", encoding="utf-8") as handle:
+                        for line_number, raw_line in enumerate(handle, start=1):
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            values = line.split(",")
+                            if len(values) < 8:
+                                raise TrackerExecutionError(
+                                    f"Malformed BoxMOT label line in {txt_file.name}:{line_number}: {line}"
+                                )
+                            frame_token, track_token, x, y, w, h, score, class_id, *_rest = values
+                            frame_number = int(frame_token)
+                            if frame_number < 1 or frame_number > len(frame_timestamps_ms):
+                                raise TrackerExecutionError(
+                                    f"BoxMOT tracking emitted out-of-range frame {frame_number} for camera {camera_id}"
+                                )
+                            tracks_by_frame.setdefault(frame_number, []).append(
+                                {
+                                    "track_id": int(track_token),
+                                    "bbox": [
+                                        float(x),
+                                        float(y),
+                                        float(x) + float(w),
+                                        float(y) + float(h),
+                                    ],
+                                    "score": float(score),
+                                    "class_id": int(class_id),
+                                }
                             )
-                        tracks_by_frame.setdefault(frame_number, []).append(
-                            {
-                                "track_id": int(track_token),
-                                "bbox": [
-                                    float(x),
-                                    float(y),
-                                    float(x) + float(w),
-                                    float(y) + float(h),
-                                ],
-                                "score": float(score),
-                                "class_id": int(class_id),
-                            }
-                        )
             except TrackerExecutionError:
                 raise
             except Exception as error:

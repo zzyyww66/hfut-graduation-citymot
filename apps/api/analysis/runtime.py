@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 import threading
 from time import sleep
 
 from apps.api.analysis.worker import run_analysis_queue_once
 from apps.api.settings import get_settings
+
+LOGGER = logging.getLogger(__name__)
 
 
 class AnalysisRuntimeManager:
@@ -26,8 +29,20 @@ class AnalysisRuntimeManager:
 
     def _run_loop(self) -> None:
         interval = max(get_settings().analysis_job_lease_seconds / 3.0, 1.0)
+        consecutive_failures = 0
         while not self._stop_event.is_set():
-            processed = run_analysis_queue_once(worker_id="phase8-runtime-worker")
+            try:
+                processed = run_analysis_queue_once(worker_id="phase8-runtime-worker")
+            except Exception:  # pragma: no cover - defensive logging path
+                consecutive_failures += 1
+                backoff_seconds = min(interval * (2 ** (consecutive_failures - 1)), 30.0)
+                LOGGER.exception(
+                    "Analysis runtime worker loop crashed; retrying in %.2f seconds",
+                    backoff_seconds,
+                )
+                sleep(backoff_seconds)
+                continue
+            consecutive_failures = 0
             if processed == 0:
                 sleep(interval)
 
