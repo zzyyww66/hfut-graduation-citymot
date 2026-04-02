@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import replace
@@ -15,14 +16,17 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, event, inspect, select
 
 from apps.api.db.models import Camera, HistoryExportAsset, HistoryExportJob, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal
 from apps.api.history import HISTORY_MEDIA_PROFILES
 from apps.api.history import export_service as history_export_service
+from apps.api.history import service as history_service
 from apps.api.history.media import HistorySegmentHlsProvider
+from apps.api.realtime.media import RecordingSegmentHlsProvider
 from apps.api.history.tickets import decode_history_media_ticket, history_media_ticket_expires_at
+from apps.api.results import service as results_service
 from apps.api.settings import get_settings
 from tests.system.test_auth_api import (
     bearer_headers,
@@ -966,6 +970,33 @@ def test_history_workspace_handoff_params_do_not_bypass_history_view_permission(
     assert response.status_code == 403
 
 
+def test_history_workspace_fetches_overlay_once_per_selected_camera(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    overlay_calls = 0
+    original_query = history_service.query_camera_result_overlay
+
+    def counting_query(*args: object, **kwargs: object):
+        nonlocal overlay_calls
+        overlay_calls += 1
+        return original_query(*args, **kwargs)
+
+    monkeypatch.setattr(history_service, "query_camera_result_overlay", counting_query)
+
+    response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id)), ("anchor_at", _format_api_datetime(HISTORY_ANCHOR_AT))],
+    )
+
+    assert response.status_code == 200
+    assert overlay_calls == 1
+
+
 def test_history_export_job_is_created_pending_then_reads_ready_with_protected_asset_download(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1047,6 +1078,33 @@ def test_history_export_creation_rejects_anchor_outside_requested_window(
             "primary_camera_id": camera_id,
             "camera_ids": [camera_id],
             "anchor_at": _format_api_datetime(HISTORY_BASE + timedelta(seconds=9)),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+
+    assert response.status_code == 422
+    assert "anchor_at" in str(response.json()["detail"])
+
+
+@pytest.mark.parametrize("export_kind", ["snapshot", "clip"])
+def test_history_export_creation_rejects_anchor_at_window_end_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    export_kind: str,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": export_kind,
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_CLIP_READY_END),
             "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
             "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
             "include_overlays": True,
@@ -1709,6 +1767,50 @@ def test_history_export_status_poll_recovers_stale_processing_job(
     assert status_response.json()["status"] == "ready"
 
 
+def test_history_export_stale_recovery_cleans_abandoned_lease_roots(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_HISTORY_EXPORTS_ROOT", str(tmp_path / "history-exports"))
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.post(
+        "/api/v1/history/exports",
+        headers=headers,
+        json={
+            "export_kind": "snapshot",
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "window_end": _format_api_datetime(HISTORY_CLIP_READY_END),
+            "include_overlays": True,
+        },
+    )
+    assert response.status_code == 202
+    export_id = int(response.json()["id"])
+
+    stale_token = datetime.now(UTC) - timedelta(minutes=10)
+    stale_root = history_export_service._lease_export_root(export_job_id=export_id, claim_token=stale_token)
+    stale_root.mkdir(parents=True, exist_ok=True)
+    (stale_root / "abandoned.txt").write_text("stale", encoding="utf-8")
+
+    with SessionLocal() as session:
+        job = session.get(HistoryExportJob, export_id)
+        assert job is not None
+        job.status = "processing"
+        job.updated_at = stale_token
+        session.add(job)
+        session.commit()
+
+    status_response = client.get(f"/api/v1/history/exports/{export_id}", headers=headers)
+
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "ready"
+    assert not stale_root.exists()
+
+
 def test_history_export_asset_download_rejects_expired_asset(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2071,6 +2173,46 @@ def test_history_media_playlist_returns_full_historical_window_beyond_live_playl
     assert _playlist_total_duration_seconds(playlist_response.text) == pytest.approx(14.0)
 
 
+def test_query_camera_result_overlay_batches_track_observation_queries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    track_query_count = 0
+
+    def before_cursor_execute(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        nonlocal track_query_count
+        normalized = " ".join(statement.lower().split())
+        if " from track_observations " in f" {normalized} ":
+            track_query_count += 1
+
+    with SessionLocal() as session:
+        bind = session.get_bind()
+        assert bind is not None
+        event.listen(bind, "before_cursor_execute", before_cursor_execute)
+        try:
+            overlay = results_service.query_camera_result_overlay(
+                session,
+                camera_id,
+                start=HISTORY_CLIP_READY_START,
+                end=HISTORY_CLIP_READY_END,
+            )
+        finally:
+            event.remove(bind, "before_cursor_execute", before_cursor_execute)
+
+    assert overlay.frames
+    assert track_query_count == 1
+
+
 def test_history_media_materializes_distinct_subsecond_windows_to_distinct_roots(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2286,6 +2428,360 @@ def test_history_media_reuses_cached_window_materialization_after_realtime_ttl_a
         )
 
     assert materialize_profile_calls == len(HISTORY_MEDIA_PROFILES)
+
+
+def test_history_media_prunes_stale_window_cache_entries_and_roots(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+
+    first_window_start = HISTORY_CLIP_READY_START
+    first_window_end = HISTORY_CLIP_READY_END
+    second_window_start = HISTORY_CLIP_READY_START + timedelta(milliseconds=500)
+    second_window_end = HISTORY_CLIP_READY_END + timedelta(milliseconds=500)
+    stale_at = datetime.now(UTC) - timedelta(minutes=10)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        first_state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=first_window_start,
+            window_end=first_window_end,
+        )
+        first_cache_key = provider._window_cache_key(
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=first_window_start,
+            window_end=first_window_end,
+        )
+        first_root = first_state.stream_root
+        assert first_root is not None
+        os.utime(first_root, (stale_at.timestamp(), stale_at.timestamp()))
+        cached = provider._state_cache[first_cache_key]
+        provider._state_cache[first_cache_key] = replace(cached, cached_at=stale_at)
+
+        second_state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=second_window_start,
+            window_end=second_window_end,
+        )
+
+    assert second_state.profiles["primary"].status == "ready"
+    assert first_cache_key not in provider._state_cache
+    assert not first_root.exists()
+
+
+def test_history_media_concurrent_prune_does_not_crash_on_shared_cache_updates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    entered_iteration = threading.Event()
+
+    class SlowCacheDict(dict[tuple[object, ...], object]):
+        def items(self):
+            for index, item in enumerate(super().items()):
+                if index == 0:
+                    entered_iteration.set()
+                    time.sleep(0.2)
+                yield item
+
+    first_provider = HistorySegmentHlsProvider()
+    second_provider = HistorySegmentHlsProvider()
+    first_provider._state_cache.clear()
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        first_provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        first_cache_key = first_provider._window_cache_key(
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        cached = first_provider._state_cache[first_cache_key]
+
+    slow_cache = SlowCacheDict(
+        {
+            first_cache_key: replace(
+                cached,
+                cached_at=datetime.now(UTC) - timedelta(minutes=10),
+            )
+        }
+    )
+    monkeypatch.setattr(HistorySegmentHlsProvider, "_state_cache", slow_cache, raising=False)
+    monkeypatch.setattr(second_provider, "_prune_stale_window_materializations", lambda **_kwargs: None)
+    monkeypatch.setattr(second_provider, "_list_window_source_segment_rows", lambda *args, **kwargs: [])
+
+    thread_errors: list[BaseException] = []
+
+    def prune_worker() -> None:
+        try:
+            with SessionLocal() as session:
+                camera = session.get(Camera, camera_id)
+                assert camera is not None
+                first_provider.materialize_window(
+                    session,
+                    camera_id=camera_id,
+                    camera_slug=camera.slug,
+                    stream_session_id=None,
+                    window_start=HISTORY_CLIP_READY_START,
+                    window_end=HISTORY_CLIP_READY_END,
+                )
+        except BaseException as error:  # pragma: no cover - assertion surface for thread failures
+            thread_errors.append(error)
+
+    def writer_worker() -> None:
+        try:
+            assert entered_iteration.wait(timeout=2.0)
+            with SessionLocal() as session:
+                camera = session.get(Camera, camera_id)
+                assert camera is not None
+                second_provider.materialize_window(
+                    session,
+                    camera_id=camera_id,
+                    camera_slug=camera.slug,
+                    stream_session_id=None,
+                    window_start=HISTORY_CLIP_READY_START + timedelta(seconds=20),
+                    window_end=HISTORY_CLIP_READY_END + timedelta(seconds=20),
+                )
+        except BaseException as error:  # pragma: no cover - assertion surface for thread failures
+            thread_errors.append(error)
+
+    prune_thread = threading.Thread(target=prune_worker)
+    writer_thread = threading.Thread(target=writer_worker)
+
+    prune_thread.start()
+    writer_thread.start()
+    prune_thread.join(timeout=2.0)
+    writer_thread.join(timeout=2.0)
+
+    assert not prune_thread.is_alive()
+    assert not writer_thread.is_alive()
+    assert thread_errors == []
+
+
+def test_history_media_uses_a_cache_isolated_from_realtime_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+
+    history_provider = HistorySegmentHlsProvider()
+    realtime_provider = RecordingSegmentHlsProvider(hls_root=tmp_path / "hls")
+
+    assert history_provider._state_cache is not realtime_provider._state_cache
+
+
+def test_history_media_stale_same_window_materialization_is_serialized(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        cache_key = provider._window_cache_key(
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        cached = provider._state_cache[cache_key]
+        provider._state_cache[cache_key] = replace(
+            cached,
+            cached_at=datetime.now(UTC) - timedelta(minutes=10),
+        )
+
+    original_materialize_profile = provider._materialize_profile
+    first_profile_started = threading.Event()
+    release_first_profile = threading.Event()
+    materialize_profile_calls = 0
+    materialize_profile_lock = threading.Lock()
+    thread_errors: list[BaseException] = []
+    statuses: list[str] = []
+
+    def controlled_materialize_profile(*args: object, **kwargs: object):
+        nonlocal materialize_profile_calls
+        with materialize_profile_lock:
+            materialize_profile_calls += 1
+            call_number = materialize_profile_calls
+        if call_number == 1:
+            first_profile_started.set()
+            assert release_first_profile.wait(timeout=2.0)
+        return original_materialize_profile(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "_materialize_profile", controlled_materialize_profile)
+
+    def worker() -> None:
+        try:
+            with SessionLocal() as session:
+                camera = session.get(Camera, camera_id)
+                assert camera is not None
+                state = provider.materialize_window(
+                    session,
+                    camera_id=camera_id,
+                    camera_slug=camera.slug,
+                    stream_session_id=None,
+                    window_start=HISTORY_CLIP_READY_START,
+                    window_end=HISTORY_CLIP_READY_END,
+                )
+                statuses.append(state.profiles["primary"].status)
+        except BaseException as error:  # pragma: no cover - assertion surface for thread failures
+            thread_errors.append(error)
+
+    first_thread = threading.Thread(target=worker)
+    second_thread = threading.Thread(target=worker)
+
+    first_thread.start()
+    assert first_profile_started.wait(timeout=2.0)
+    second_thread.start()
+    time.sleep(0.2)
+    release_first_profile.set()
+    first_thread.join(timeout=2.0)
+    second_thread.join(timeout=2.0)
+
+    assert not first_thread.is_alive()
+    assert not second_thread.is_alive()
+    assert thread_errors == []
+    assert statuses == ["ready", "ready"]
+    assert materialize_profile_calls == len(HISTORY_MEDIA_PROFILES)
+
+
+def test_history_media_same_window_stale_cleanup_blocks_concurrent_rematerialization(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        initial_state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        cache_key = provider._window_cache_key(
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+        cached = provider._state_cache[cache_key]
+        provider._state_cache[cache_key] = replace(
+            cached,
+            cached_at=datetime.now(UTC) - timedelta(minutes=10),
+        )
+        target_root = initial_state.stream_root
+        assert target_root is not None
+
+    original_cleanup_window_root = provider._cleanup_window_root
+    original_materialize_profile = provider._materialize_profile
+    cleanup_started = threading.Event()
+    release_cleanup = threading.Event()
+    writer_started_materialization = threading.Event()
+    thread_errors: list[BaseException] = []
+
+    def controlled_cleanup_window_root(window_root: Path) -> None:
+        if threading.current_thread().name == "prune-thread" and window_root == target_root:
+            cleanup_started.set()
+            assert release_cleanup.wait(timeout=2.0)
+        original_cleanup_window_root(window_root)
+
+    def controlled_materialize_profile(*args: object, **kwargs: object):
+        if threading.current_thread().name == "writer-thread":
+            writer_started_materialization.set()
+        return original_materialize_profile(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "_cleanup_window_root", controlled_cleanup_window_root)
+    monkeypatch.setattr(provider, "_materialize_profile", controlled_materialize_profile)
+
+    def worker() -> None:
+        try:
+            with SessionLocal() as session:
+                camera = session.get(Camera, camera_id)
+                assert camera is not None
+                provider.materialize_window(
+                    session,
+                    camera_id=camera_id,
+                    camera_slug=camera.slug,
+                    stream_session_id=None,
+                    window_start=HISTORY_CLIP_READY_START,
+                    window_end=HISTORY_CLIP_READY_END,
+                )
+        except BaseException as error:  # pragma: no cover - assertion surface for thread failures
+            thread_errors.append(error)
+
+    prune_thread = threading.Thread(target=worker, name="prune-thread")
+    writer_thread = threading.Thread(target=worker, name="writer-thread")
+
+    prune_thread.start()
+    assert cleanup_started.wait(timeout=2.0)
+    writer_thread.start()
+    writer_started_during_cleanup = writer_started_materialization.wait(timeout=0.2)
+    release_cleanup.set()
+    prune_thread.join(timeout=2.0)
+    writer_thread.join(timeout=2.0)
+
+    assert not prune_thread.is_alive()
+    assert not writer_thread.is_alive()
+    assert thread_errors == []
+    assert not writer_started_during_cleanup
 
 
 def test_history_media_primary_profile_survives_tile_profile_materialization_failure(

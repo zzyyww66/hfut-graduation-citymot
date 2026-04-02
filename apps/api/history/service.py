@@ -20,7 +20,7 @@ from apps.api.history.schemas import (
 )
 from apps.api.history.tickets import history_media_ticket_expires_at, issue_history_media_ticket
 from apps.api.recordings.service import build_recording_gaps, ensure_camera_exists, list_recording_segments
-from apps.api.results.schemas import ResultOverlayRead
+from apps.api.results.schemas import ResultCoverageRead, ResultOverlayRead
 from apps.api.results.service import query_camera_result_coverage, query_camera_result_overlay
 from apps.api.settings import get_settings
 
@@ -163,6 +163,8 @@ def query_history_timeline(
     start: datetime,
     end: datetime,
     result_version_id: int | None = None,
+    coverage: ResultCoverageRead | None = None,
+    overlay: ResultOverlayRead | None = None,
 ) -> HistoryTimelineRead:
     ensure_camera_exists(db, camera_id)
     normalized_start = _normalize_utc(start)
@@ -176,14 +178,14 @@ def query_history_timeline(
         end=normalized_end,
     )
     gaps = build_recording_gaps(start=normalized_start, end=normalized_end, segments=segments)
-    coverage = query_camera_result_coverage(
+    resolved_coverage = coverage or query_camera_result_coverage(
         db,
         camera_id,
         start=normalized_start,
         end=normalized_end,
         result_version_id=result_version_id,
     )
-    overlay = query_camera_result_overlay(
+    resolved_overlay = overlay or query_camera_result_overlay(
         db,
         camera_id,
         start=normalized_start,
@@ -222,7 +224,7 @@ def query_history_timeline(
         _build_result_timeline_items(
             start=normalized_start,
             end=normalized_end,
-            overlay=overlay,
+            overlay=resolved_overlay,
         )
     )
     items.sort(key=lambda item: (item.start_timestamp, item.end_timestamp, item.kind))
@@ -231,7 +233,7 @@ def query_history_timeline(
         camera_id=camera_id,
         anchor_at=normalized_anchor,
         items=items,
-        alignment_warning_count_total=coverage.unaligned_frame_count,
+        alignment_warning_count_total=resolved_coverage.unaligned_frame_count,
     )
 
 
@@ -359,10 +361,9 @@ def build_history_workspace(
     channels: list[HistoryWorkspaceChannelRead] = []
 
     for camera in selected_cameras:
-        timeline = query_history_timeline(
+        coverage = query_camera_result_coverage(
             db,
-            camera_id=camera.id,
-            anchor_at=resolved_anchor_at,
+            camera.id,
             start=window_start,
             end=window_end,
             result_version_id=result_version_id,
@@ -373,6 +374,16 @@ def build_history_workspace(
             start=window_start,
             end=window_end,
             result_version_id=result_version_id,
+        )
+        timeline = query_history_timeline(
+            db,
+            camera_id=camera.id,
+            anchor_at=resolved_anchor_at,
+            start=window_start,
+            end=window_end,
+            result_version_id=result_version_id,
+            coverage=coverage,
+            overlay=overlay,
         )
         profile = "primary" if camera.id == primary_camera.id else "tile"
         media_descriptor = _build_media_descriptor(

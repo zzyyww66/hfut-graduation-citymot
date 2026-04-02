@@ -143,8 +143,8 @@ class HistoryExportJobCreate(BaseModel):
             end_label="window_end",
         )
         self.anchor_at = _normalize_utc(self.anchor_at)
-        if not self.window_start <= self.anchor_at <= self.window_end:
-            raise ValueError("anchor_at must fall within [window_start, window_end]")
+        if not self.window_start <= self.anchor_at < self.window_end:
+            raise ValueError("anchor_at must fall within [window_start, window_end)")
         if self.primary_camera_id not in self.camera_ids:
             raise ValueError("primary_camera_id must be included in camera_ids")
         return self

@@ -124,6 +124,24 @@ def _cleanup_lease_export_root(export_root: Path) -> None:
     _cleanup_export_artifact(export_root)
 
 
+def _cleanup_abandoned_lease_roots(
+    *,
+    export_job_id: int,
+    keep_root: Path | None = None,
+) -> None:
+    export_job_root = get_settings().history_exports_root / str(export_job_id)
+    if not export_job_root.exists() or not export_job_root.is_dir():
+        return
+
+    resolved_keep_root = None if keep_root is None else keep_root.resolve()
+    for candidate in export_job_root.iterdir():
+        if not candidate.is_dir():
+            continue
+        if resolved_keep_root is not None and candidate.resolve() == resolved_keep_root:
+            continue
+        _cleanup_export_artifact(candidate)
+
+
 def _cleanup_expired_asset(asset: HistoryExportAsset) -> None:
     _cleanup_export_artifact(Path(asset.storage_path))
 
@@ -405,6 +423,11 @@ def process_history_export_job(
         export_root=_lease_export_root(export_job_id=job.id, claim_token=job.updated_at),
     )
     lease.export_root.mkdir(parents=True, exist_ok=True)
+    if stale_processing_job:
+        _cleanup_abandoned_lease_roots(
+            export_job_id=job.id,
+            keep_root=lease.export_root,
+        )
 
     try:
         with _processing_job_heartbeat(lease=lease):

@@ -153,6 +153,87 @@ function createRealtimeDashboard(focusCameraId: number) {
   };
 }
 
+function createHistoryWorkspace() {
+  return {
+    selection: {
+      anchor_at: "2026-03-30T08:00:12Z",
+      window_start: "2026-03-30T08:00:00Z",
+      window_end: "2026-03-30T08:00:30Z",
+      primary_camera_id: 101,
+      camera_ids: [101],
+      result_version_id: null,
+    },
+    available_cameras: [
+      {
+        camera_id: 101,
+        camera_slug: "camera-101",
+        display_name: "Camera 101",
+      },
+    ],
+    primary_channel: {
+      camera_id: 101,
+      camera_slug: "camera-101",
+      display_name: "Camera 101",
+      channel_state: "ready",
+      recording_state: "ready",
+      overlay_state: "ready",
+      anchor_label: "Ready",
+      focused: true,
+      media: {
+        camera_id: 101,
+        profile: "primary",
+        playlist_url: "/api/v1/history/media/cameras/101/primary/index.m3u8?ticket=phase7",
+        expires_at: "2026-03-30T08:05:00Z",
+        status: "ready",
+      },
+    },
+    secondary_channels: [],
+    detail_summary: {
+      anchor_at: "2026-03-30T08:00:12Z",
+      window_start: "2026-03-30T08:00:00Z",
+      window_end: "2026-03-30T08:00:30Z",
+      primary_camera_id: 101,
+      primary_camera_name: "Camera 101",
+      result_version_id: null,
+      result_version_slug: null,
+      alignment_warning_count_total: 0,
+      notes: [],
+    },
+    timelines: [
+      {
+        camera_id: 101,
+        anchor_at: "2026-03-30T08:00:12Z",
+        alignment_warning_count_total: 0,
+        items: [],
+      },
+    ],
+    overlays: [
+      {
+        camera_id: 101,
+        result_version_id: null,
+        result_version_slug: null,
+        dataset_slug: "phase7-demo",
+        alignment_warning_count_total: 0,
+        frames: [],
+      },
+    ],
+    media: [
+      {
+        camera_id: 101,
+        profile: "primary",
+        playlist_url: "/api/v1/history/media/cameras/101/primary/index.m3u8?ticket=phase7",
+        expires_at: "2026-03-30T08:05:00Z",
+        status: "ready",
+      },
+    ],
+    export_capabilities: {
+      snapshot: true,
+      clip: true,
+    },
+    server_time: "2026-03-30T08:00:12Z",
+  };
+}
+
 function mockFetch(
   handler: (input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response>,
 ) {
@@ -341,6 +422,50 @@ describe("frontend auth shell", () => {
     expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
     expect(screen.getByText("analyst")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  test("renders the history workspace route for authorized users", async () => {
+    const session = createSession({
+      permissions: ["overview:view", "history:view"],
+      sections: ["overview", "history"],
+      user: {
+        id: 8,
+        email: "history@citymot.io",
+        display_name: "History Analyst",
+        roles: ["monitoring_operator"],
+      },
+    });
+
+    const fetchMock = mockFetch((input) => {
+      const url = input.toString();
+
+      if (url.includes("/history/workspace")) {
+        return jsonResponse(createHistoryWorkspace());
+      }
+
+      throw new Error(`Unhandled request: ${url}`);
+    });
+
+    renderApp(
+      ["/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z"],
+      { initialSession: session },
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Historical Analysis",
+      }),
+    ).toBeInTheDocument();
+    expect(await screen.findByTestId("history-anchor")).toHaveTextContent(
+      "2026-03-30T08:00:12Z",
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "/history/workspace?anchor_at=2026-03-30T08%3A00%3A12Z&camera_ids=101",
+      ),
+      expect.any(Object),
+    );
   });
 
   test("restores an authenticated session and filters navigation to allowed sections", async () => {

@@ -897,13 +897,24 @@ def query_camera_result_overlay(
         select(FrameResult).where(*frame_filters).order_by(asc(FrameResult.absolute_timestamp), asc(FrameResult.id))
     ).all()
 
-    frames: list[ResultOverlayFrameRead] = []
-    for frame_row in frame_rows:
+    track_rows_by_frame_id: dict[int, list[TrackObservation]] = {}
+    if frame_rows:
+        frame_ids = [frame_row.id for frame_row in frame_rows]
         track_rows = db.scalars(
             select(TrackObservation)
-            .where(TrackObservation.frame_result_id == frame_row.id)
-            .order_by(asc(TrackObservation.track_id), asc(TrackObservation.id))
+            .where(TrackObservation.frame_result_id.in_(frame_ids))
+            .order_by(
+                asc(TrackObservation.frame_result_id),
+                asc(TrackObservation.track_id),
+                asc(TrackObservation.id),
+            )
         ).all()
+        for track_row in track_rows:
+            track_rows_by_frame_id.setdefault(int(track_row.frame_result_id), []).append(track_row)
+
+    frames: list[ResultOverlayFrameRead] = []
+    for frame_row in frame_rows:
+        track_rows = track_rows_by_frame_id.get(int(frame_row.id), [])
         frames.append(
             ResultOverlayFrameRead(
                 id=frame_row.id,

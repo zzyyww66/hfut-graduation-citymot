@@ -8,6 +8,7 @@ import {
   type ShellSection,
 } from "./layout/AppShell";
 import { DevicesPage } from "./pages/DevicesPage";
+import { HistoryPage } from "./pages/HistoryPage";
 import { LoginPage } from "./pages/LoginPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 import { RealtimePage } from "./pages/RealtimePage";
@@ -31,6 +32,10 @@ function renderSection(section: ShellSection, accessToken: string, canManageDevi
 
   if (section.key === "realtime") {
     return <RealtimePage accessToken={accessToken} />;
+  }
+
+  if (section.key === "history") {
+    return <HistoryPage accessToken={accessToken} />;
   }
 
   return renderPlaceholderPage(section);
