@@ -257,6 +257,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
       <HistorySelectionBar
         anchorAt={workspace.selection.anchor_at}
         availableCameras={workspace.available_cameras}
+        controlsDisabled={isRefreshing}
         isRefreshing={isRefreshing}
         onAnchorChange={handleAnchorChange}
         onReplayCameraChange={handleReplayCameraChange}
@@ -302,6 +303,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
                     }}
                     overlay={getOverlayByCameraId(workspace, channel.camera_id)}
                     playbackTestId={`history-secondary-playback-${channel.camera_id}`}
+                    promoteDisabled={isRefreshing}
                     promoteLabel={`Promote ${channel.display_name} to primary replay`}
                     videoClassName="history-playback__video history-playback__video--secondary"
                   />

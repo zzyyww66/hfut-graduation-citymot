@@ -23,14 +23,21 @@ function buildSegmentStyle(
   endTimestamp: string,
   windowStart: string,
   windowEnd: string,
-): CSSProperties {
+): CSSProperties | null {
   const startMs = getTimestampMs(windowStart);
   const endMs = getTimestampMs(windowEnd);
   const totalMs = Math.max(1, endMs - startMs);
   const itemStartMs = getTimestampMs(startTimestamp);
   const itemEndMs = getTimestampMs(endTimestamp);
-  const left = clampPercent(((itemStartMs - startMs) / totalMs) * 100);
-  const right = clampPercent(((itemEndMs - startMs) / totalMs) * 100);
+
+  if (itemEndMs <= startMs || itemStartMs >= endMs) {
+    return null;
+  }
+
+  const clippedStartMs = Math.max(itemStartMs, startMs);
+  const clippedEndMs = Math.min(itemEndMs, endMs);
+  const left = clampPercent(((clippedStartMs - startMs) / totalMs) * 100);
+  const right = clampPercent(((clippedEndMs - startMs) / totalMs) * 100);
 
   return {
     left: `${left}%`,
@@ -80,19 +87,29 @@ export function HistoryTimeline({
         />
 
         {timeline.items.map((item, index) => (
-          <div
-            key={`${timeline.camera_id}-${item.kind}-${item.start_timestamp}-${index}`}
-            className={`history-timeline__layer history-timeline__layer--${item.kind}`}
-            data-testid={`history-timeline-layer-${item.kind}-${timeline.camera_id}-${index}`}
-            style={buildSegmentStyle(
+          (() => {
+            const style = buildSegmentStyle(
               item.start_timestamp,
               item.end_timestamp,
               windowStart,
               windowEnd,
-            )}
-          >
-            <span className="history-timeline__layer-label">{item.label}</span>
-          </div>
+            );
+
+            if (style === null) {
+              return null;
+            }
+
+            return (
+              <div
+                key={`${timeline.camera_id}-${item.kind}-${item.start_timestamp}-${index}`}
+                className={`history-timeline__layer history-timeline__layer--${item.kind}`}
+                data-testid={`history-timeline-layer-${item.kind}-${timeline.camera_id}-${index}`}
+                style={style}
+              >
+                <span className="history-timeline__layer-label">{item.label}</span>
+              </div>
+            );
+          })()
         ))}
       </div>
     </article>

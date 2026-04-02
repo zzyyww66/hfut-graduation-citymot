@@ -8,6 +8,7 @@ import type {
 type HistorySelectionBarProps = {
   anchorAt: string;
   availableCameras: HistoryAvailableCamera[];
+  controlsDisabled: boolean;
   isRefreshing: boolean;
   onAnchorChange: (anchorAt: string) => void;
   onReplayCameraChange: (cameraId: number) => void;
@@ -50,6 +51,7 @@ function buildAnchorFromOffset(windowStart: string, offsetSeconds: number) {
 export function HistorySelectionBar({
   anchorAt,
   availableCameras,
+  controlsDisabled,
   isRefreshing,
   onAnchorChange,
   onReplayCameraChange,
@@ -86,6 +88,7 @@ export function HistorySelectionBar({
           <label className="history-selection__choice">
             <input
               checked={replayMode === "single"}
+              disabled={controlsDisabled}
               name="history-replay-mode"
               onChange={() => {
                 onReplayModeChange("single");
@@ -97,6 +100,7 @@ export function HistorySelectionBar({
           <label className="history-selection__choice">
             <input
               checked={replayMode === "synchronized"}
+              disabled={controlsDisabled}
               name="history-replay-mode"
               onChange={() => {
                 onReplayModeChange("synchronized");
@@ -113,6 +117,7 @@ export function HistorySelectionBar({
             <label key={`primary-${camera.camera_id}`} className="history-selection__choice">
               <input
                 checked={primaryCameraId === camera.camera_id}
+                disabled={controlsDisabled}
                 name="history-primary-camera"
                 onChange={() => {
                   onReplayCameraChange(camera.camera_id);
@@ -134,7 +139,7 @@ export function HistorySelectionBar({
               <label key={`include-${camera.camera_id}`} className="history-selection__choice">
                 <input
                   checked={isPrimary || isIncluded}
-                  disabled={replayMode !== "synchronized" || isPrimary}
+                  disabled={controlsDisabled || replayMode !== "synchronized" || isPrimary}
                   onChange={(event) => {
                     onSynchronizedCameraToggle(camera.camera_id, event.target.checked);
                   }}
@@ -154,6 +159,7 @@ export function HistorySelectionBar({
         <input
           aria-label="Shared replay anchor"
           className="history-selection__slider"
+          disabled={controlsDisabled}
           id="history-anchor-slider"
           max={durationSeconds}
           min={0}
@@ -173,7 +179,7 @@ export function HistorySelectionBar({
       </div>
 
       {isRefreshing ? (
-        <p className="history-selection__status">Refreshing synchronized replay...</p>
+        <p className="history-selection__status">Refreshing replay workspace...</p>
       ) : null}
 
       <div className="history-selection__timelines">

@@ -17,6 +17,7 @@ type HistoryPlaybackCardProps = {
   onPromote?: (() => void) | undefined;
   overlay: HistoryOverlay | null;
   playbackTestId: string;
+  promoteDisabled?: boolean | undefined;
   promoteLabel?: string | undefined;
   videoClassName: string;
 };
@@ -61,6 +62,9 @@ function getChannelStatuses(
   if (channel.overlay_state === "no_overlay") {
     statuses.push("Overlay unavailable at the shared anchor.");
   }
+  if (channel.overlay_state === "ready" && latestFrame === null) {
+    statuses.push("Overlay unavailable at the shared anchor.");
+  }
   if (
     channel.overlay_state === "unaligned" ||
     latestFrame?.alignment_status === "unaligned"
@@ -81,6 +85,7 @@ export function HistoryPlaybackCard({
   onPromote,
   overlay,
   playbackTestId,
+  promoteDisabled,
   promoteLabel,
   videoClassName,
 }: HistoryPlaybackCardProps) {
@@ -102,6 +107,7 @@ export function HistoryPlaybackCard({
         {onPromote && promoteLabel ? (
           <button
             className="session-button session-button--secondary"
+            disabled={promoteDisabled}
             onClick={onPromote}
             type="button"
           >
