@@ -9,6 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from apps.api.analysis.schemas import AnalysisJobCreate, AnalysisJobRead
+from apps.api.analysis.service import create_analysis_job, get_analysis_job, list_analysis_jobs
 from apps.api.auth.dependencies import get_db, require_permission
 from apps.api.db.models import AnalysisResultVersion, User
 from apps.api.history.export_service import (
@@ -252,6 +254,38 @@ def post_history_export(
     user: User = Depends(require_permission("history:view")),
 ) -> HistoryExportJobRead:
     return create_history_export_job(db, user_id=user.id, payload=payload)
+
+
+@router.post("/analysis-jobs", response_model=AnalysisJobRead, status_code=status.HTTP_202_ACCEPTED)
+def post_analysis_job(
+    payload: AnalysisJobCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("history:view")),
+) -> AnalysisJobRead:
+    try:
+        return create_analysis_job(db, user_id=user.id, payload=payload)
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error)) from error
+
+
+@router.get("/analysis-jobs", response_model=list[AnalysisJobRead])
+def get_analysis_jobs(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("history:view")),
+) -> list[AnalysisJobRead]:
+    return list_analysis_jobs(db, user_id=user.id)
+
+
+@router.get("/analysis-jobs/{job_id}", response_model=AnalysisJobRead)
+def get_analysis_job_route(
+    job_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("history:view")),
+) -> AnalysisJobRead:
+    try:
+        return get_analysis_job(db, job_id=job_id, user_id=user.id)
+    except ValueError as error:
+        raise _not_found(error) from error
 
 
 @router.get("/exports/{export_job_id}", response_model=HistoryExportJobRead)
