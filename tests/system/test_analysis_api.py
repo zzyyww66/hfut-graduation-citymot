@@ -617,6 +617,18 @@ def test_runner_uses_frozen_platform_baseline_contract(
     def fake_subprocess_run(args, **_kwargs):
         command = [str(token) for token in args]
         commands.append(command)
+        if command[0] == "ffprobe":
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=0,
+                stdout="0.000000\n",
+                stderr="",
+            )
+        if command[0] == "ffmpeg":
+            frames_root = Path(command[-1]).parent
+            frames_root.mkdir(parents=True, exist_ok=True)
+            (frames_root / "000001.jpg").write_bytes(b"jpeg")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
         if command[:5] == ["uv", "run", "python", "-m", "boxmot.engine.cli"]:
             run_root = Path(command[command.index("--project") + 1])
             labels_dir = run_root / "offline-reanalysis" / "labels"
@@ -651,8 +663,10 @@ def test_runner_uses_frozen_platform_baseline_contract(
             target_result_version_id=321,
         )
 
-    assert len(commands) == 2
-    track_command = commands[1]
+    assert len(commands) == 3
+    assert commands[0][0] == "ffprobe"
+    assert commands[1][0] == "ffmpeg"
+    track_command = commands[2]
     assert track_command[:6] == ["uv", "run", "python", "-m", "boxmot.engine.cli", "track"]
     assert "detector-frozen" in track_command
     assert "reid-frozen" in track_command

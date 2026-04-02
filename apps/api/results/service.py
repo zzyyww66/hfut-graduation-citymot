@@ -496,7 +496,7 @@ def list_analysis_result_versions(
             (FrameResult.analysis_result_version_id == AnalysisResultVersion.id)
             & (FrameResult.camera_id == camera_id)
             & (FrameResult.absolute_timestamp >= window_start)
-            & (FrameResult.absolute_timestamp < window_end),
+            & (FrameResult.absolute_timestamp <= window_end),
         )
         .where(
             (AnalysisResultVersion.is_active.is_(True))

@@ -833,6 +833,49 @@ def test_list_analysis_result_versions_scopes_job_truthfulness_to_requested_wind
     assert states_by_slug["offline-window-scoped"] == "covered"
 
 
+def test_list_analysis_result_versions_counts_frames_at_exact_window_end(configured_db: str) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+    dataset_started_at = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
+    exact_end = dataset_started_at + timedelta(milliseconds=40)
+
+    with SessionLocal() as session:
+        results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                dataset_started_at=dataset_started_at,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=40,
+                        detections=[{"bbox": [10, 20, 30, 40], "score": 0.90, "class_id": 0}],
+                        tracks=[ResultTrackIngest(track_id=7, bbox=[10, 20, 30, 40], score=0.88, class_id=0)],
+                        track_points=[ResultTrackPointIngest(track_id=7, anchor_x=20.0, anchor_y=40.0)],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        overlay = results_service.query_camera_result_overlay(
+            session,
+            camera_id,
+            start=dataset_started_at,
+            end=exact_end,
+        )
+        versions = results_service.list_analysis_result_versions(
+            session,
+            camera_id=camera_id,
+            window_start=dataset_started_at,
+            window_end=exact_end,
+        )
+
+    assert len(overlay.frames) == 1
+    states_by_slug = {version.slug: version.availability_state for version in versions}
+    assert states_by_slug["realtime"] == "covered"
+
+
 @pytest.mark.parametrize(
     ("session_status", "stopped_at"),
     [
