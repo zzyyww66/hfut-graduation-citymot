@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import cv2
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import Float, and_, asc, cast, desc, func, select
 from sqlalchemy.orm import Session
 
-from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, FrameResult, TrackObservation, TrackPoint
+from apps.api.db.models import (
+    AnalysisJob,
+    AnalysisResultVersion,
+    Camera,
+    FrameResult,
+    RecordingSegment,
+    TrackObservation,
+    TrackPoint,
+)
 from apps.api.history.export_rendering import SNAPSHOT_ANCHOR_FRAME_TOLERANCE, select_nearest_history_frame
 from apps.api.history.schemas import (
     HistoryTrackDetailRead,
@@ -120,21 +128,22 @@ def _coverage_state_for_version(
         )
         or 0
     )
-    job = db.scalar(
-        select(AnalysisJob)
-        .where(AnalysisJob.target_result_version_id == version.id)
-        .order_by(desc(AnalysisJob.created_at), desc(AnalysisJob.id))
-    )
-
     has_queued = False
     has_processing = False
     has_failed = False
-    if job is not None and _job_matches_context(
-        job,
-        camera_ids=camera_ids,
-        window_start=window_start,
-        window_end=window_end,
-    ):
+    jobs = db.scalars(
+        select(AnalysisJob)
+        .where(AnalysisJob.target_result_version_id == version.id)
+        .order_by(desc(AnalysisJob.created_at), desc(AnalysisJob.id))
+    ).all()
+    for job in jobs:
+        if not _job_matches_context(
+            job,
+            camera_ids=camera_ids,
+            window_start=window_start,
+            window_end=window_end,
+        ):
+            continue
         if job.status == "queued":
             has_queued = True
         elif job.status == "processing":
@@ -144,7 +153,7 @@ def _coverage_state_for_version(
 
     if has_queued or has_processing:
         return "incomplete"
-    if has_failed and frame_count > 0:
+    if has_failed:
         return "degraded"
     if frame_count == 0:
         return "no_coverage" if version.is_active else "incomplete"
@@ -157,8 +166,24 @@ def _representative_frame_preview_url(*, track_key: str, frame_index: int) -> st
     return f"{get_settings().api_prefix}/history/tracks/{track_key}/representative-frames/{frame_index}/preview"
 
 
+def _segment_replay_anchor(segment: RecordingSegment, *, preferred_anchor_at: datetime) -> datetime:
+    normalized_start = _normalize_utc(segment.start_timestamp)
+    normalized_end = _normalize_utc(segment.end_timestamp)
+    normalized_preferred = _normalize_utc(preferred_anchor_at)
+    if normalized_start <= normalized_preferred < normalized_end:
+        return normalized_preferred
+
+    frame_step_seconds = 1.0 / max(float(segment.fps), 1e-6)
+    last_valid_anchor = max(normalized_end - timedelta(seconds=frame_step_seconds), normalized_start)
+    if normalized_preferred < normalized_start:
+        return normalized_start
+    return last_valid_anchor
+
+
 def _resolve_history_handoff_anchor(
+    db: Session,
     *,
+    camera_id: int,
     observed_timestamps: list[datetime],
     preferred_anchor_at: datetime,
 ) -> tuple[datetime, str]:
@@ -166,14 +191,32 @@ def _resolve_history_handoff_anchor(
     normalized_observed = [_normalize_utc(timestamp) for timestamp in observed_timestamps]
     if not normalized_observed:
         raise ValueError("Track identity not found")
+    segments = db.scalars(
+        select(RecordingSegment)
+        .where(
+            RecordingSegment.camera_id == camera_id,
+            RecordingSegment.status == "finalized",
+            RecordingSegment.integrity_flag == "ok",
+        )
+        .order_by(asc(RecordingSegment.start_timestamp), asc(RecordingSegment.segment_index), asc(RecordingSegment.id))
+    ).all()
+    if segments:
+        nearest_replay_anchor = min(
+            (_segment_replay_anchor(segment, preferred_anchor_at=normalized_preferred) for segment in segments),
+            key=lambda timestamp: abs((timestamp - normalized_preferred).total_seconds()),
+        )
+        if nearest_replay_anchor == normalized_preferred:
+            return normalized_preferred, "exact"
+        return nearest_replay_anchor, "clamped"
+
     if normalized_preferred in normalized_observed:
         return normalized_preferred, "exact"
 
-    nearest_timestamp = min(
+    nearest_observed = min(
         normalized_observed,
         key=lambda timestamp: abs((timestamp - normalized_preferred).total_seconds()),
     )
-    return nearest_timestamp, "clamped"
+    return nearest_observed, "clamped"
 
 
 def _anchor_from_row(row: object) -> list[float]:
@@ -405,6 +448,8 @@ def get_history_track_detail(db: Session, *, track_key: str) -> HistoryTrackDeta
     end_timestamp = _normalize_utc(rows[-1].absolute_timestamp)
     preferred_anchor_at = start_timestamp + ((end_timestamp - start_timestamp) / 2)
     history_anchor, anchor_state = _resolve_history_handoff_anchor(
+        db,
+        camera_id=identity.camera_id,
         observed_timestamps=[row.absolute_timestamp for row in rows],
         preferred_anchor_at=preferred_anchor_at,
     )

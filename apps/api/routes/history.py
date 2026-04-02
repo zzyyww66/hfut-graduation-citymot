@@ -237,8 +237,6 @@ def get_history_track_search(
             limit=limit,
             offset=offset,
         )
-    except InvalidTrackKeyError as error:
-        raise _invalid_track_key(error) from error
     except ValueError as error:
         raise _not_found(error) from error
 

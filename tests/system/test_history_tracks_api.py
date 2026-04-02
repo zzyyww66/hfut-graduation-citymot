@@ -317,6 +317,48 @@ def test_history_track_search_returns_incomplete_for_matching_queued_version(
     assert response.json()["total"] == 0
 
 
+def test_history_track_search_returns_degraded_for_failed_version_without_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    with SessionLocal() as session:
+        failed_empty = ensure_analysis_result_version(
+            session,
+            source_type="offline_reanalysis",
+            result_version_slug="offline-phase8-failed-empty",
+        )
+        session.commit()
+        failed_empty_version_id = int(failed_empty.id)
+
+    _create_analysis_job(
+        camera_id=camera_id,
+        target_result_version_id=failed_empty_version_id,
+        status="failed",
+        progress_percent=40,
+        failure_reason="tracker failed before any frames were persisted",
+        failure_stage="tracker_execution",
+    )
+
+    response = client.get(
+        "/api/v1/history/tracks/search",
+        headers=headers,
+        params={
+            "camera_ids": camera_id,
+            "window_start": _format_api_datetime(HISTORY_BASE),
+            "window_end": _format_api_datetime(HISTORY_BASE + timedelta(seconds=30)),
+            "result_version_id": failed_empty_version_id,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["coverage_state"] == "degraded"
+    assert response.json()["items"] == []
+    assert response.json()["total"] == 0
+
+
 def test_history_track_search_returns_degraded_for_failed_version_with_partial_frames(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -387,7 +429,7 @@ def test_history_track_search_returns_covered_empty_when_filters_eliminate_all_m
     assert response.json()["total"] == 0
 
 
-def test_history_track_detail_clamps_handoff_to_nearest_valid_anchor(
+def test_history_track_detail_keeps_exact_handoff_when_preferred_anchor_is_replay_valid(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -409,11 +451,39 @@ def test_history_track_detail_clamps_handoff_to_nearest_valid_anchor(
     )
 
     assert detail_response.status_code == 200
+    assert detail_response.json()["history_handoff"]["anchor_state"] == "exact"
+    assert detail_response.json()["history_handoff"]["anchor_at"] == _format_api_datetime(
+        HISTORY_BASE + timedelta(seconds=14)
+    )
+
+
+def test_history_track_detail_clamps_handoff_to_nearest_replay_valid_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    _replace_camera_recordings(tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+    result_version_id = _ingest_track_series(
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        result_version_slug="offline-phase8-replay-clamp",
+        track_id=26,
+        frame_specs=[
+            (1, 14_000, [10.0, 10.0, 30.0, 40.0], 0.90, (20.0, 25.0)),
+            (2, 14_400, [12.0, 12.0, 32.0, 42.0], 0.88, (22.0, 27.0)),
+        ],
+    )
+
+    detail_response = client.get(
+        f"/api/v1/history/tracks/{result_version_id}:{camera_id}:{stream_session_id}:26",
+        headers=headers,
+    )
+
+    assert detail_response.status_code == 200
     assert detail_response.json()["history_handoff"]["anchor_state"] == "clamped"
-    assert detail_response.json()["history_handoff"]["anchor_at"] in {
-        _format_api_datetime(HISTORY_BASE + timedelta(seconds=10)),
-        _format_api_datetime(HISTORY_BASE + timedelta(seconds=18)),
-    }
+    assert detail_response.json()["history_handoff"]["anchor_at"] == _format_api_datetime(
+        HISTORY_BASE + timedelta(seconds=13)
+    )
 
 
 def test_history_track_detail_rejects_malformed_track_key(
