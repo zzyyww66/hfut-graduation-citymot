@@ -63,6 +63,49 @@ def _resolve_frozen_tracker_config_path() -> Path:
     return config_path
 
 
+def _probe_frame_timestamps_ms(*, playlist_path: Path) -> list[int]:
+    try:
+        completed = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "frame=best_effort_timestamp_time",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(playlist_path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as error:
+        raise RunnerPreparationError(
+            f"ffprobe failed to inspect history media timing with exit code {error.returncode}"
+        ) from error
+
+    raw_timestamps: list[float] = []
+    for line in completed.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped == "N/A":
+            continue
+        try:
+            raw_timestamps.append(float(stripped))
+        except ValueError as error:
+            raise RunnerPreparationError(
+                f"ffprobe emitted an invalid frame timestamp value: {stripped}"
+            ) from error
+
+    if not raw_timestamps:
+        raise RunnerPreparationError("ffprobe did not report any frame timestamps for the history media window")
+
+    first_timestamp = raw_timestamps[0]
+    return [max(int(round((timestamp - first_timestamp) * 1000.0)), 0) for timestamp in raw_timestamps]
+
+
 def run_offline_reanalysis_job(
     *,
     db: Session,
@@ -97,6 +140,7 @@ def run_offline_reanalysis_job(
         )
     except Exception as error:
         raise RunnerPreparationError(f"Failed to materialize history media window: {error}") from error
+    frame_timestamps_ms = _probe_frame_timestamps_ms(playlist_path=playlist_path)
 
     analysis_root = get_settings().analysis_jobs_root / str(target_result_version_id) / str(camera_id)
     frames_root = analysis_root / "frames"
@@ -109,6 +153,8 @@ def run_offline_reanalysis_job(
             [
                 "ffmpeg",
                 "-y",
+                "-vsync",
+                "0",
                 "-i",
                 str(playlist_path),
                 str(frames_root / "%06d.jpg"),
@@ -121,6 +167,11 @@ def run_offline_reanalysis_job(
         raise RunnerPreparationError(
             f"ffmpeg extraction failed with exit code {error.returncode}"
         ) from error
+    extracted_frame_paths = sorted(frames_root.glob("*.jpg"))
+    if len(extracted_frame_paths) != len(frame_timestamps_ms):
+        raise RunnerPreparationError(
+            "Extracted frame count does not match probed history media timing for offline reanalysis"
+        )
 
     with tempfile.TemporaryDirectory(prefix=f"phase8-offline-reanalysis-{camera_id}-") as run_root:
         try:
@@ -157,43 +208,48 @@ def run_offline_reanalysis_job(
                 f"BoxMOT tracking failed with exit code {error.returncode}"
             ) from error
 
-        txt_files = sorted((Path(run_root) / "offline-reanalysis" / "labels").glob("*.txt"))
-        if not txt_files:
-            raise TrackerExecutionError(f"BoxMOT tracking did not emit a txt result for camera {camera_id}")
-
         tracks_by_frame: dict[int, list[dict[str, object]]] = {}
-        try:
-            with txt_files[0].open("r", encoding="utf-8") as handle:
-                for raw_line in handle:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    frame_token, track_token, x, y, w, h, score, class_id, *_rest = line.split(",")
-                    frame_number = int(frame_token)
-                    tracks_by_frame.setdefault(frame_number, []).append(
-                        {
-                            "track_id": int(track_token),
-                            "bbox": [
-                                float(x),
-                                float(y),
-                                float(x) + float(w),
-                                float(y) + float(h),
-                            ],
-                            "score": float(score),
-                            "class_id": int(class_id),
-                        }
-                    )
-        except Exception as error:
-            raise TrackerExecutionError(
-                f"Failed to parse BoxMOT tracking output for camera {camera_id}: {error}"
-            ) from error
+        txt_files = sorted((Path(run_root) / "offline-reanalysis" / "labels").glob("*.txt"))
+        if txt_files:
+            try:
+                with txt_files[0].open("r", encoding="utf-8") as handle:
+                    for raw_line in handle:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        frame_token, track_token, x, y, w, h, score, class_id, *_rest = line.split(",")
+                        frame_number = int(frame_token)
+                        if frame_number < 1 or frame_number > len(frame_timestamps_ms):
+                            raise TrackerExecutionError(
+                                f"BoxMOT tracking emitted out-of-range frame {frame_number} for camera {camera_id}"
+                            )
+                        tracks_by_frame.setdefault(frame_number, []).append(
+                            {
+                                "track_id": int(track_token),
+                                "bbox": [
+                                    float(x),
+                                    float(y),
+                                    float(x) + float(w),
+                                    float(y) + float(h),
+                                ],
+                                "score": float(score),
+                                "class_id": int(class_id),
+                            }
+                        )
+            except TrackerExecutionError:
+                raise
+            except Exception as error:
+                raise TrackerExecutionError(
+                    f"Failed to parse BoxMOT tracking output for camera {camera_id}: {error}"
+                ) from error
 
     frames: list[ReanalysisFrameRecord] = []
-    for frame_number, tracks in sorted(tracks_by_frame.items()):
+    for frame_number, frame_timestamp_ms in enumerate(frame_timestamps_ms, start=1):
+        tracks = tracks_by_frame.get(frame_number, [])
         frames.append(
             ReanalysisFrameRecord(
                 frame_index=frame_number,
-                frame_timestamp_ms=int((frame_number - 1) * 1000),
+                frame_timestamp_ms=frame_timestamp_ms,
                 detections=[],
                 tracks=tracks,
                 track_points=[

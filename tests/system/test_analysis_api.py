@@ -581,3 +581,133 @@ def test_runner_uses_frozen_platform_baseline_contract(
     assert len(batches) == 1
     assert batches[0].stream_session_id == 9001
     assert batches[0].frames[0].tracks[0]["track_id"] == 7
+
+
+def test_runner_preserves_source_frame_timestamps_and_empty_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    tracker_config = tmp_path / "tracker.yaml"
+    tracker_config.write_text("track_thresh: 0.5\n", encoding="utf-8")
+    playlist_path = tmp_path / "index.m3u8"
+    playlist_path.write_text("#EXTM3U\n", encoding="utf-8")
+
+    class FakeHistoryProvider:
+        def materialize_window(self, *_args, **_kwargs):
+            return SimpleNamespace(stream_session_id=111)
+
+        def resolve_asset_path(self, *_args, **_kwargs):
+            return playlist_path
+
+    def fake_subprocess_run(args, **_kwargs):
+        command = [str(token) for token in args]
+        if command[0] == "ffprobe":
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=0,
+                stdout="0.000000\n0.040000\n0.080000\n",
+                stderr="",
+            )
+        if command[0] == "ffmpeg":
+            frames_root = Path(command[-1]).parent
+            frames_root.mkdir(parents=True, exist_ok=True)
+            for frame_index in range(1, 4):
+                (frames_root / f"{frame_index:06d}.jpg").write_bytes(b"jpeg")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        if command[:5] == ["uv", "run", "python", "-m", "boxmot.engine.cli"]:
+            run_root = Path(command[command.index("--project") + 1])
+            labels_dir = run_root / "offline-reanalysis" / "labels"
+            labels_dir.mkdir(parents=True, exist_ok=True)
+            (labels_dir / "result.txt").write_text("2,7,10,20,30,40,0.95,0\n", encoding="utf-8")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected subprocess command: {command}")
+
+    monkeypatch.setattr(analysis_runner, "get_history_media_provider", lambda: FakeHistoryProvider())
+    monkeypatch.setattr(
+        analysis_runner,
+        "get_settings",
+        lambda: SimpleNamespace(analysis_jobs_root=tmp_path / "analysis-jobs"),
+    )
+    monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "tracker_config", str(tracker_config))
+    monkeypatch.setattr(analysis_runner.subprocess, "run", fake_subprocess_run)
+
+    with SessionLocal() as session:
+        batches = analysis_runner.run_offline_reanalysis_job(
+            db=session,
+            camera_id=17,
+            camera_slug="demo-17",
+            stream_session_id=None,
+            window_start=HISTORY_BASE,
+            window_end=HISTORY_BASE + timedelta(milliseconds=120),
+            target_result_version_id=321,
+        )
+
+    assert len(batches) == 1
+    assert [frame.frame_index for frame in batches[0].frames] == [1, 2, 3]
+    assert [frame.frame_timestamp_ms for frame in batches[0].frames] == [0, 40, 80]
+    assert batches[0].frames[0].tracks == []
+    assert batches[0].frames[1].tracks[0]["track_id"] == 7
+    assert batches[0].frames[2].tracks == []
+
+
+def test_runner_returns_covered_empty_batches_when_tracker_emits_no_labels(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    tracker_config = tmp_path / "tracker.yaml"
+    tracker_config.write_text("track_thresh: 0.5\n", encoding="utf-8")
+    playlist_path = tmp_path / "index.m3u8"
+    playlist_path.write_text("#EXTM3U\n", encoding="utf-8")
+
+    class FakeHistoryProvider:
+        def materialize_window(self, *_args, **_kwargs):
+            return SimpleNamespace(stream_session_id=222)
+
+        def resolve_asset_path(self, *_args, **_kwargs):
+            return playlist_path
+
+    def fake_subprocess_run(args, **_kwargs):
+        command = [str(token) for token in args]
+        if command[0] == "ffprobe":
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=0,
+                stdout="0.000000\n0.050000\n0.100000\n",
+                stderr="",
+            )
+        if command[0] == "ffmpeg":
+            frames_root = Path(command[-1]).parent
+            frames_root.mkdir(parents=True, exist_ok=True)
+            for frame_index in range(1, 4):
+                (frames_root / f"{frame_index:06d}.jpg").write_bytes(b"jpeg")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        if command[:5] == ["uv", "run", "python", "-m", "boxmot.engine.cli"]:
+            run_root = Path(command[command.index("--project") + 1])
+            (run_root / "offline-reanalysis").mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected subprocess command: {command}")
+
+    monkeypatch.setattr(analysis_runner, "get_history_media_provider", lambda: FakeHistoryProvider())
+    monkeypatch.setattr(
+        analysis_runner,
+        "get_settings",
+        lambda: SimpleNamespace(analysis_jobs_root=tmp_path / "analysis-jobs"),
+    )
+    monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "tracker_config", str(tracker_config))
+    monkeypatch.setattr(analysis_runner.subprocess, "run", fake_subprocess_run)
+
+    with SessionLocal() as session:
+        batches = analysis_runner.run_offline_reanalysis_job(
+            db=session,
+            camera_id=18,
+            camera_slug="demo-18",
+            stream_session_id=None,
+            window_start=HISTORY_BASE,
+            window_end=HISTORY_BASE + timedelta(milliseconds=150),
+            target_result_version_id=654,
+        )
+
+    assert len(batches) == 1
+    assert [frame.frame_timestamp_ms for frame in batches[0].frames] == [0, 50, 100]
+    assert all(frame.tracks == [] for frame in batches[0].frames)
+    assert all(frame.track_points == [] for frame in batches[0].frames)

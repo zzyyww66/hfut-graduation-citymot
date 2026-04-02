@@ -6,9 +6,8 @@ from pathlib import Path
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from apps.api.db.models import AnalysisResultVersion, Camera, FrameResult, RecordingSegment
+from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, FrameResult, RecordingSegment
 from apps.api.devices.service import list_cameras
-from apps.api.analysis.service import list_analysis_jobs
 from apps.api.history.schemas import (
     HistoryAnalysisJobSummaryRead,
     HistoryCameraOptionRead,
@@ -473,7 +472,12 @@ def build_history_workspace(
         detail_notes.append(f"Selected result version '{selected_version.slug}' is incomplete for this window.")
     if selected_version is not None and selected_version.availability_state == "degraded":
         detail_notes.append(f"Selected result version '{selected_version.slug}' is degraded for this window.")
-    recent_jobs = list_analysis_jobs(db, user_id=user_id, limit=get_settings().analysis_job_max_recent)
+    recent_jobs = db.scalars(
+        select(AnalysisJob)
+        .where(AnalysisJob.requested_by_user_id == user_id)
+        .order_by(desc(AnalysisJob.created_at), desc(AnalysisJob.id))
+        .limit(get_settings().analysis_job_max_recent)
+    ).all()
 
     return HistoryWorkspaceSnapshotRead(
         selection=HistorySelectionRead(
@@ -500,10 +504,12 @@ def build_history_workspace(
                 status=job.status,
                 progress_percent=job.progress_percent,
                 primary_camera_id=job.primary_camera_id,
-                target_result_version_id=job.target_result_version.id,
-                target_result_version_slug=job.target_result_version.slug,
-                created_at=job.created_at,
-                updated_at=job.finished_at or job.started_at or job.created_at,
+                target_result_version_id=job.target_result_version_id,
+                target_result_version_slug=(
+                    version.slug if (version := db.get(AnalysisResultVersion, job.target_result_version_id)) is not None else ""
+                ),
+                created_at=_normalize_utc(job.created_at),
+                updated_at=_normalize_utc(job.updated_at),
             )
             for job in recent_jobs
         ],

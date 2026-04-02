@@ -18,7 +18,7 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, inspect, select
 
-from apps.api.db.models import Camera, HistoryExportAsset, HistoryExportJob, RecordingSegment, StreamSession
+from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, HistoryExportAsset, HistoryExportJob, RecordingSegment, StreamSession, User
 from apps.api.db.session import SessionLocal
 from apps.api.history import HISTORY_MEDIA_PROFILES
 from apps.api.history import export_service as history_export_service
@@ -624,6 +624,71 @@ def test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker
     assert body["analysis_job_capabilities"] == {"create": True, "poll": True}
     assert body["track_search_capabilities"] == {"search": True, "detail": True}
     assert any(media["playlist_url"].startswith("/api/v1/history/media/cameras/") for media in body["media"])
+
+
+def test_history_workspace_recent_analysis_jobs_use_real_updated_at(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(
+        client,
+        tmp_path,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+    )
+
+    with SessionLocal() as session:
+        operator_user_id = session.scalar(select(User.id).where(User.email == "operator@citymot.io"))
+        assert operator_user_id is not None
+        target_version = AnalysisResultVersion(
+            slug="offline-history-recent-v1",
+            source_type="offline_reanalysis",
+            display_name="Offline History Recent V1",
+            is_active=False,
+        )
+        session.add(target_version)
+        session.flush()
+        created_at = HISTORY_BASE - timedelta(minutes=5)
+        started_at = HISTORY_BASE - timedelta(minutes=4)
+        finished_at = HISTORY_BASE - timedelta(minutes=3)
+        updated_at = HISTORY_BASE - timedelta(minutes=1)
+        session.add(
+            AnalysisJob(
+                requested_by_user_id=operator_user_id,
+                job_type="offline_reanalysis",
+                status="failed",
+                primary_camera_id=camera_id,
+                requested_camera_ids=[camera_id],
+                requested_anchor_at=HISTORY_ANCHOR_AT,
+                window_start=HISTORY_ANCHOR_AT - timedelta(seconds=6),
+                window_end=HISTORY_ANCHOR_AT + timedelta(seconds=6),
+                base_result_version_id=None,
+                target_result_version_id=target_version.id,
+                progress_percent=90,
+                failure_reason="late update",
+                failure_stage="result_ingest",
+                created_at=created_at,
+                started_at=started_at,
+                finished_at=finished_at,
+                updated_at=updated_at,
+            )
+        )
+        session.commit()
+
+    response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params={
+            "camera_ids": camera_id,
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["recent_analysis_jobs"]) == 1
+    assert body["recent_analysis_jobs"][0]["updated_at"] == _format_api_datetime(updated_at)
 
 
 def test_history_workspace_media_urls_use_configured_api_prefix(

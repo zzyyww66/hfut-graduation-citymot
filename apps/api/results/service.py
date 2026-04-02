@@ -483,15 +483,14 @@ def list_analysis_result_versions(
     window_end: datetime,
     include_selected_version_id: int | None = None,
 ) -> list[AnalysisResultVersionRead]:
+    def _job_overlaps_requested_window(job: AnalysisJob) -> bool:
+        return _ensure_utc_timestamp(job.window_start) < window_end and _ensure_utc_timestamp(job.window_end) > window_start
+
     rows = db.execute(
         select(
             AnalysisResultVersion,
             func.count(FrameResult.id).label("frame_count"),
-            func.max(case((AnalysisJob.status == "queued", 1), else_=0)).label("has_queued"),
-            func.max(case((AnalysisJob.status == "processing", 1), else_=0)).label("has_processing"),
-            func.max(case((AnalysisJob.status == "failed", 1), else_=0)).label("has_failed"),
         )
-        .outerjoin(AnalysisJob, AnalysisJob.target_result_version_id == AnalysisResultVersion.id)
         .outerjoin(
             FrameResult,
             (FrameResult.analysis_result_version_id == AnalysisResultVersion.id)
@@ -510,6 +509,30 @@ def list_analysis_result_versions(
             desc(AnalysisResultVersion.id),
         )
     ).all()
+    version_ids = [version.id for version, _frame_count in rows]
+    relevant_job_flags: dict[int, dict[str, bool]] = {
+        version_id: {"has_queued": False, "has_processing": False, "has_failed": False}
+        for version_id in version_ids
+    }
+    if version_ids:
+        jobs = db.scalars(
+            select(AnalysisJob).where(AnalysisJob.target_result_version_id.in_(version_ids))
+        ).all()
+        for job in jobs:
+            if camera_id not in list(job.requested_camera_ids or []):
+                continue
+            if not _job_overlaps_requested_window(job):
+                continue
+            flags = relevant_job_flags.setdefault(
+                job.target_result_version_id,
+                {"has_queued": False, "has_processing": False, "has_failed": False},
+            )
+            if job.status == "queued":
+                flags["has_queued"] = True
+            elif job.status == "processing":
+                flags["has_processing"] = True
+            elif job.status == "failed":
+                flags["has_failed"] = True
 
     def _availability_state(
         *,
@@ -541,13 +564,13 @@ def list_analysis_result_versions(
             availability_state=_availability_state(
                 is_active=version.is_active,
                 frame_count=int(frame_count or 0),
-                has_queued=bool(has_queued),
-                has_processing=bool(has_processing),
-                has_failed=bool(has_failed),
+                has_queued=relevant_job_flags.get(version.id, {}).get("has_queued", False),
+                has_processing=relevant_job_flags.get(version.id, {}).get("has_processing", False),
+                has_failed=relevant_job_flags.get(version.id, {}).get("has_failed", False),
             ),
             created_at=_ensure_utc_timestamp(version.created_at),
         )
-        for version, frame_count, has_queued, has_processing, has_failed in rows
+        for version, frame_count in rows
     ]
 
 

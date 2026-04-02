@@ -747,6 +747,58 @@ def test_list_analysis_result_versions_returns_version_truthfulness_states(confi
     assert selected_states_by_slug["offline-phase8-failed-inactive"] == "incomplete"
 
 
+def test_list_analysis_result_versions_scopes_job_truthfulness_to_requested_window(configured_db: str) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+
+    with SessionLocal() as session:
+        operator = User(
+            email="window-scope@citymot.io",
+            display_name="Window Scope Operator",
+            password_hash="phase8-window-scope",
+        )
+        session.add(operator)
+        session.flush()
+        offline = results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                result_source_type="offline_reanalysis",
+                result_version_slug="offline-window-scoped",
+                batch_sequence=9,
+            ),
+        )
+        session.add(
+            AnalysisJob(
+                requested_by_user_id=operator.id,
+                job_type="offline_reanalysis",
+                status="failed",
+                primary_camera_id=camera_id,
+                requested_camera_ids=[camera_id],
+                requested_anchor_at=datetime(2026, 3, 30, 8, 29, 0, tzinfo=UTC),
+                window_start=datetime(2026, 3, 30, 8, 29, 0, tzinfo=UTC),
+                window_end=datetime(2026, 3, 30, 8, 29, 10, tzinfo=UTC),
+                base_result_version_id=None,
+                target_result_version_id=offline.result_version_id,
+                progress_percent=50,
+                failure_reason="failed outside requested window",
+                failure_stage="tracker_execution",
+            )
+        )
+        session.commit()
+
+        versions = results_service.list_analysis_result_versions(
+            session,
+            camera_id=camera_id,
+            window_start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            window_end=datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
+        )
+
+    states_by_slug = {version.slug: version.availability_state for version in versions}
+    assert states_by_slug["offline-window-scoped"] == "covered"
+
+
 @pytest.mark.parametrize(
     ("session_status", "stopped_at"),
     [
