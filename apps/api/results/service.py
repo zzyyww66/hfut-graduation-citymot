@@ -544,7 +544,7 @@ def list_analysis_result_versions(
     ) -> str:
         if has_queued or has_processing:
             return "incomplete"
-        if has_failed and frame_count > 0:
+        if has_failed:
             return "degraded"
         if frame_count == 0:
             return "no_coverage" if is_active else "incomplete"

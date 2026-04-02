@@ -28,6 +28,8 @@ from apps.api.history.schemas import (
 )
 from apps.api.settings import get_settings
 
+HANDOFF_REPLAY_SEARCH_PADDING = timedelta(seconds=5)
+
 
 class InvalidTrackKeyError(ValueError):
     """Raised when the stable history-domain track key syntax is malformed."""
@@ -191,10 +193,14 @@ def _resolve_history_handoff_anchor(
     normalized_observed = [_normalize_utc(timestamp) for timestamp in observed_timestamps]
     if not normalized_observed:
         raise ValueError("Track identity not found")
+    search_start = min(normalized_observed) - HANDOFF_REPLAY_SEARCH_PADDING
+    search_end = max(normalized_observed) + HANDOFF_REPLAY_SEARCH_PADDING
     segments = db.scalars(
         select(RecordingSegment)
         .where(
             RecordingSegment.camera_id == camera_id,
+            RecordingSegment.start_timestamp < search_end,
+            RecordingSegment.end_timestamp > search_start,
             RecordingSegment.status == "finalized",
             RecordingSegment.integrity_flag == "ok",
         )

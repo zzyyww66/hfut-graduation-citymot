@@ -778,7 +778,7 @@ def test_list_analysis_result_versions_returns_version_truthfulness_states(confi
     selected_states_by_slug = {version.slug: version.availability_state for version in selected_inactive}
     assert selected_states_by_slug["offline-phase8-failed-inactive"] == "degraded"
     selected_empty_states_by_slug = {version.slug: version.availability_state for version in selected_failed_empty}
-    assert selected_empty_states_by_slug["offline-phase8-failed-empty"] == "incomplete"
+    assert selected_empty_states_by_slug["offline-phase8-failed-empty"] == "degraded"
 
 
 def test_list_analysis_result_versions_scopes_job_truthfulness_to_requested_window(configured_db: str) -> None:

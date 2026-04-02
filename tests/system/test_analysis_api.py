@@ -283,8 +283,8 @@ def test_failed_analysis_job_keeps_target_version_unselectable(monkeypatch: pyte
     body = workspace_response.json()
     assert body["selected_result_version"]["id"] == created_job["target_result_version"]["id"]
     assert body["selected_result_version"]["is_selectable"] is False
-    assert body["selected_result_version"]["availability_state"] == "incomplete"
-    assert "incomplete" in " ".join(body["detail_summary"]["notes"]).lower()
+    assert body["selected_result_version"]["availability_state"] == "degraded"
+    assert "degraded" in " ".join(body["detail_summary"]["notes"]).lower()
 
 
 def test_failed_analysis_job_uses_tracker_execution_stage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -12,7 +12,13 @@ from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
 from apps.api.results.service import ensure_analysis_result_version, ingest_result_batch
 from apps.api.settings import get_settings
-from tests.system.test_history_api import HISTORY_BASE, _format_api_datetime, _replace_camera_recordings, seed_history_window
+from tests.system.test_history_api import (
+    HISTORY_BASE,
+    _format_api_datetime,
+    _replace_camera_recordings,
+    _replace_camera_recordings_with_specs,
+    seed_history_window,
+)
 from tests.system.test_realtime_api import build_operator_client
 
 
@@ -476,6 +482,48 @@ def test_history_track_detail_clamps_handoff_to_nearest_replay_valid_anchor(
 
     detail_response = client.get(
         f"/api/v1/history/tracks/{result_version_id}:{camera_id}:{stream_session_id}:26",
+        headers=headers,
+    )
+
+    assert detail_response.status_code == 200
+    assert detail_response.json()["history_handoff"]["anchor_state"] == "clamped"
+    assert detail_response.json()["history_handoff"]["anchor_at"] == _format_api_datetime(
+        HISTORY_BASE + timedelta(seconds=13)
+    )
+
+
+def test_history_track_detail_falls_back_to_observed_anchor_without_relevant_replay_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    _replace_camera_recordings_with_specs(
+        tmp_path,
+        camera_id=camera_id,
+        segment_specs=[
+            (
+                stream_session_id,
+                0,
+                HISTORY_BASE + timedelta(seconds=40),
+                HISTORY_BASE + timedelta(seconds=43),
+                3,
+            )
+        ],
+    )
+    result_version_id = _ingest_track_series(
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        result_version_slug="offline-phase8-observed-fallback",
+        track_id=27,
+        frame_specs=[
+            (1, 10_000, [10.0, 10.0, 30.0, 40.0], 0.92, (20.0, 25.0)),
+            (2, 13_000, [12.0, 12.0, 32.0, 42.0], 0.90, (22.0, 27.0)),
+            (3, 14_400, [14.0, 14.0, 34.0, 44.0], 0.88, (24.0, 29.0)),
+        ],
+    )
+
+    detail_response = client.get(
+        f"/api/v1/history/tracks/{result_version_id}:{camera_id}:{stream_session_id}:27",
         headers=headers,
     )
 

@@ -161,7 +161,7 @@ class HistoryTrackSearchItemRead(BaseModel):
     end_timestamp: datetime
     duration_seconds: float
     observation_count: int
-    state_summary: str
+    state_summary: HistoryTrackSummaryState
     max_score: float
 
 
@@ -189,7 +189,7 @@ class HistoryTrackHandoffRead(BaseModel):
 
 
 class HistoryTrackTrajectorySummaryRead(BaseModel):
-    dominant_state: str
+    dominant_state: HistoryTrackSummaryState
     start_anchor: list[float]
     end_anchor: list[float]
 
@@ -206,7 +206,7 @@ class HistoryTrackDetailRead(BaseModel):
     end_timestamp: datetime
     duration_seconds: float
     observation_count: int
-    state_summary: str
+    state_summary: HistoryTrackSummaryState
     trajectory_summary: HistoryTrackTrajectorySummaryRead
     representative_frames: list[HistoryTrackRepresentativeFrameRead]
     history_handoff: HistoryTrackHandoffRead
