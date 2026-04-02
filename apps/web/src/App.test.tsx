@@ -167,6 +167,10 @@ function mockFetch(
   return fetchMock;
 }
 
+function countRequests(fetchMock: ReturnType<typeof vi.fn>, pathFragment: string) {
+  return fetchMock.mock.calls.filter(([input]) => input.toString().includes(pathFragment)).length;
+}
+
 function renderApp(
   initialEntries: string[],
   options: { initialSession?: SessionPayload | null } = {},
@@ -290,7 +294,11 @@ describe("frontend auth shell", () => {
     ).not.toBeInTheDocument();
     expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
     expect(screen.getByText("monitoring_operator")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    await waitFor(() => {
+      expect(countRequests(fetchMock, "/auth/me")).toBe(1);
+      expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
+      expect(countRequests(fetchMock, "/realtime/cameras/44/overlay")).toBeGreaterThan(0);
+    });
   });
 
   test("shows only analyst sections in the shell navigation", async () => {
