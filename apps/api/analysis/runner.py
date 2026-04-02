@@ -10,6 +10,7 @@ import tempfile
 from sqlalchemy.orm import Session
 
 from apps.api.history.provider import get_history_media_provider
+from apps.api.platform_contract import PHASE_ONE_TRACKING_BASELINE
 from apps.api.settings import get_settings
 
 
@@ -34,6 +35,34 @@ class ReanalysisBatch:
     frames: list[ReanalysisFrameRecord]
 
 
+class OfflineReanalysisRunnerError(RuntimeError):
+    def __init__(self, failure_stage: str, message: str) -> None:
+        super().__init__(message)
+        self.failure_stage = failure_stage
+
+
+class RunnerPreparationError(OfflineReanalysisRunnerError):
+    def __init__(self, message: str) -> None:
+        super().__init__("runner_preparation", message)
+
+
+class TrackerExecutionError(OfflineReanalysisRunnerError):
+    def __init__(self, message: str) -> None:
+        super().__init__("tracker_execution", message)
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _resolve_frozen_tracker_config_path() -> Path:
+    tracker_config = str(PHASE_ONE_TRACKING_BASELINE["tracker_config"])
+    config_path = (_repo_root() / tracker_config).resolve()
+    if not config_path.exists():
+        raise RunnerPreparationError(f"Frozen tracker_config does not exist: {config_path}")
+    return config_path
+
+
 def run_offline_reanalysis_job(
     *,
     db: Session,
@@ -44,25 +73,30 @@ def run_offline_reanalysis_job(
     window_end: datetime,
     target_result_version_id: int,
 ) -> list[ReanalysisBatch]:
+    baseline = dict(PHASE_ONE_TRACKING_BASELINE)
+    tracker_config_path = _resolve_frozen_tracker_config_path()
     provider = get_history_media_provider()
-    provider_state = provider.materialize_window(
-        db,
-        camera_id=camera_id,
-        camera_slug=camera_slug,
-        stream_session_id=stream_session_id,
-        window_start=window_start,
-        window_end=window_end,
-    )
-    playlist_path = provider.resolve_asset_path(
-        db,
-        camera_id=camera_id,
-        camera_slug=camera_slug,
-        stream_session_id=stream_session_id,
-        profile="primary",
-        window_start=window_start,
-        window_end=window_end,
-        asset_name="index.m3u8",
-    )
+    try:
+        provider_state = provider.materialize_window(
+            db,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        playlist_path = provider.resolve_asset_path(
+            db,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+            window_start=window_start,
+            window_end=window_end,
+            asset_name="index.m3u8",
+        )
+    except Exception as error:
+        raise RunnerPreparationError(f"Failed to materialize history media window: {error}") from error
 
     analysis_root = get_settings().analysis_jobs_root / str(target_result_version_id) / str(camera_id)
     frames_root = analysis_root / "frames"
@@ -70,7 +104,7 @@ def run_offline_reanalysis_job(
         shutil.rmtree(analysis_root, ignore_errors=True)
     frames_root.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix=f"phase8-offline-reanalysis-{camera_id}-") as run_root:
+    try:
         subprocess.run(
             [
                 "ffmpeg",
@@ -83,58 +117,76 @@ def run_offline_reanalysis_job(
             capture_output=True,
             text=True,
         )
-        subprocess.run(
-            [
-                "uv",
-                "run",
-                "python",
-                "-m",
-                "boxmot.engine.cli",
-                "track",
-                "yolov8m_pretrain_crowdhuman",
-                "osnet_x0_25_msmt17",
-                "bytetrack",
-                "--source",
-                str(frames_root),
-                "--project",
-                run_root,
-                "--name",
-                "offline-reanalysis",
-                "--exist-ok",
-                "--save-txt",
-                "--device",
-                "cpu",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+    except subprocess.CalledProcessError as error:
+        raise RunnerPreparationError(
+            f"ffmpeg extraction failed with exit code {error.returncode}"
+        ) from error
+
+    with tempfile.TemporaryDirectory(prefix=f"phase8-offline-reanalysis-{camera_id}-") as run_root:
+        try:
+            subprocess.run(
+                [
+                    "uv",
+                    "run",
+                    "python",
+                    "-m",
+                    "boxmot.engine.cli",
+                    "track",
+                    str(baseline["detector"]),
+                    str(baseline["reid"]),
+                    str(baseline["tracker"]),
+                    "--source",
+                    str(frames_root),
+                    "--project",
+                    run_root,
+                    "--name",
+                    "offline-reanalysis",
+                    "--exist-ok",
+                    "--save-txt",
+                    "--device",
+                    "cpu",
+                    "--tracker-config",
+                    str(tracker_config_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as error:
+            raise TrackerExecutionError(
+                f"BoxMOT tracking failed with exit code {error.returncode}"
+            ) from error
 
         txt_files = sorted((Path(run_root) / "offline-reanalysis" / "labels").glob("*.txt"))
         if not txt_files:
-            raise RuntimeError(f"BoxMOT tracking did not emit a txt result for camera {camera_id}")
+            raise TrackerExecutionError(f"BoxMOT tracking did not emit a txt result for camera {camera_id}")
 
         tracks_by_frame: dict[int, list[dict[str, object]]] = {}
-        with txt_files[0].open("r", encoding="utf-8") as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                frame_token, track_token, x, y, w, h, score, class_id, *_rest = line.split(",")
-                frame_number = int(frame_token)
-                tracks_by_frame.setdefault(frame_number, []).append(
-                    {
-                        "track_id": int(track_token),
-                        "bbox": [
-                            float(x),
-                            float(y),
-                            float(x) + float(w),
-                            float(y) + float(h),
-                        ],
-                        "score": float(score),
-                        "class_id": int(class_id),
-                    }
-                )
+        try:
+            with txt_files[0].open("r", encoding="utf-8") as handle:
+                for raw_line in handle:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    frame_token, track_token, x, y, w, h, score, class_id, *_rest = line.split(",")
+                    frame_number = int(frame_token)
+                    tracks_by_frame.setdefault(frame_number, []).append(
+                        {
+                            "track_id": int(track_token),
+                            "bbox": [
+                                float(x),
+                                float(y),
+                                float(x) + float(w),
+                                float(y) + float(h),
+                            ],
+                            "score": float(score),
+                            "class_id": int(class_id),
+                        }
+                    )
+        except Exception as error:
+            raise TrackerExecutionError(
+                f"Failed to parse BoxMOT tracking output for camera {camera_id}: {error}"
+            ) from error
 
     frames: list[ReanalysisFrameRecord] = []
     for frame_number, tracks in sorted(tracks_by_frame.items()):
@@ -158,7 +210,9 @@ def run_offline_reanalysis_job(
 
     resolved_stream_session_id = stream_session_id or provider_state.stream_session_id
     if resolved_stream_session_id is None:
-        raise RuntimeError(f"History media provider did not resolve a stream session for camera {camera_id}")
+        raise RunnerPreparationError(
+            f"History media provider did not resolve a stream session for camera {camera_id}"
+        )
 
     return [
         ReanalysisBatch(

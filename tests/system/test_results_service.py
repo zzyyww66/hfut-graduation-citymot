@@ -660,7 +660,7 @@ def test_list_analysis_result_versions_returns_version_truthfulness_states(confi
     camera_id, stream_session_id = seed_runtime_objects()
 
     with SessionLocal() as session:
-        results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
+        realtime = results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
         operator = User(
             email="operator@citymot.io",
             display_name="Monitoring Operator",
@@ -678,14 +678,14 @@ def test_list_analysis_result_versions_returns_version_truthfulness_states(confi
                 batch_sequence=2,
             ),
         )
-        degraded = results_service.ingest_result_batch(
+        failed_inactive = results_service.ingest_result_batch(
             session,
             build_payload(
                 camera_id,
                 stream_session_id,
                 result_source_type="offline_reanalysis",
-                result_version_slug="offline-phase8-degraded",
-                batch_sequence=3,
+                result_version_slug="offline-phase8-failed-inactive",
+                batch_sequence=4,
             ),
         )
         degraded_job = AnalysisJob(
@@ -698,16 +698,32 @@ def test_list_analysis_result_versions_returns_version_truthfulness_states(confi
             window_start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
             window_end=datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
             base_result_version_id=None,
-            target_result_version_id=degraded.result_version_id,
+            target_result_version_id=realtime.result_version_id,
             progress_percent=70,
             failure_reason="partial ingest failure",
             failure_stage="result_ingest",
         )
+        failed_inactive_job = AnalysisJob(
+            requested_by_user_id=operator.id,
+            job_type="offline_reanalysis",
+            status="failed",
+            primary_camera_id=camera_id,
+            requested_camera_ids=[camera_id],
+            requested_anchor_at=datetime(2026, 3, 30, 8, 30, 12, tzinfo=UTC),
+            window_start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            window_end=datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
+            base_result_version_id=None,
+            target_result_version_id=failed_inactive.result_version_id,
+            progress_percent=35,
+            failure_reason="job failed without activating version",
+            failure_stage="tracker_execution",
+        )
         session.add(degraded_job)
+        session.add(failed_inactive_job)
         session.flush()
-        degraded_version = session.get(AnalysisResultVersion, degraded.result_version_id)
-        assert degraded_version is not None
-        degraded_version.is_active = True
+        inactive_version = session.get(AnalysisResultVersion, failed_inactive.result_version_id)
+        assert inactive_version is not None
+        inactive_version.is_active = False
         session.commit()
 
         versions = results_service.list_analysis_result_versions(
@@ -716,11 +732,19 @@ def test_list_analysis_result_versions_returns_version_truthfulness_states(confi
             window_start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
             window_end=datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
         )
+        selected_inactive = results_service.list_analysis_result_versions(
+            session,
+            camera_id=camera_id,
+            window_start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            window_end=datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
+            include_selected_version_id=failed_inactive.result_version_id,
+        )
 
     states_by_slug = {version.slug: version.availability_state for version in versions}
     assert states_by_slug["offline-phase8-v1"] == "covered"
-    assert states_by_slug["offline-phase8-degraded"] == "degraded"
-    assert states_by_slug["realtime"] == "covered"
+    assert states_by_slug["realtime"] == "degraded"
+    selected_states_by_slug = {version.slug: version.availability_state for version in selected_inactive}
+    assert selected_states_by_slug["offline-phase8-failed-inactive"] == "incomplete"
 
 
 @pytest.mark.parametrize(

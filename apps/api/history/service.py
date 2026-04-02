@@ -454,7 +454,7 @@ def build_history_workspace(
             source_type=version.source_type,
             display_name=version.display_name,
             availability_state=version.availability_state,
-            is_selectable=version.is_active and version.availability_state in {"covered", "degraded"},
+            is_selectable=version.is_active and version.availability_state == "covered",
             selected=version.id == selected_version_id,
         )
         for version in version_rows

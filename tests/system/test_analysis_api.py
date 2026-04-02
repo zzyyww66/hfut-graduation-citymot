@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import time
+from types import SimpleNamespace
 
 import pytest
 
 from apps.api.analysis import runner as analysis_runner
+from apps.api.analysis import worker as analysis_worker
 from apps.api.analysis.worker import recover_stale_analysis_jobs, run_analysis_queue_once
 from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion
 from apps.api.db.session import SessionLocal
@@ -149,7 +153,7 @@ def test_failed_analysis_job_keeps_target_version_unselectable(monkeypatch: pyte
     base_result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
 
     def fake_run_offline_reanalysis_job(**_kwargs):
-        raise RuntimeError("offline worker failed")
+        raise analysis_runner.RunnerPreparationError("history media preparation failed")
 
     monkeypatch.setattr(analysis_runner, "run_offline_reanalysis_job", fake_run_offline_reanalysis_job)
 
@@ -172,8 +176,8 @@ def test_failed_analysis_job_keeps_target_version_unselectable(monkeypatch: pyte
     detail_response = client.get(f"/api/v1/history/analysis-jobs/{created_job['id']}", headers=headers)
     assert detail_response.status_code == 200
     assert detail_response.json()["status"] == "failed"
-    assert detail_response.json()["failure_reason"] == "offline worker failed"
-    assert detail_response.json()["failure_stage"] == "tracker_execution"
+    assert detail_response.json()["failure_reason"] == "history media preparation failed"
+    assert detail_response.json()["failure_stage"] == "runner_preparation"
 
     workspace_response = client.get(
         "/api/v1/history/workspace",
@@ -189,6 +193,127 @@ def test_failed_analysis_job_keeps_target_version_unselectable(monkeypatch: pyte
     assert body["selected_result_version"]["is_selectable"] is False
     assert body["selected_result_version"]["availability_state"] == "incomplete"
     assert "incomplete" in " ".join(body["detail_summary"]["notes"]).lower()
+
+
+def test_failed_analysis_job_uses_tracker_execution_stage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    base_result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    def fake_run_offline_reanalysis_job(**_kwargs):
+        raise analysis_runner.TrackerExecutionError("tracker runtime failed")
+
+    monkeypatch.setattr(analysis_runner, "run_offline_reanalysis_job", fake_run_offline_reanalysis_job)
+
+    create_response = client.post(
+        "/api/v1/history/analysis-jobs",
+        headers=headers,
+        json={
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_ANCHOR_AT - timedelta(seconds=6)),
+            "window_end": _format_api_datetime(HISTORY_ANCHOR_AT + timedelta(seconds=6)),
+            "base_result_version_id": base_result_version_id,
+        },
+    )
+    created_job = create_response.json()
+
+    assert run_analysis_queue_once(worker_id="phase8-test-worker") == 1
+
+    detail_response = client.get(f"/api/v1/history/analysis-jobs/{created_job['id']}", headers=headers)
+    assert detail_response.status_code == 200
+    assert detail_response.json()["status"] == "failed"
+    assert detail_response.json()["failure_stage"] == "tracker_execution"
+
+
+def test_failed_analysis_job_uses_result_ingest_stage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    base_result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    def fake_run_offline_reanalysis_job(*, camera_id: int, stream_session_id: int | None, target_result_version_id: int, **_kwargs):
+        return [
+            analysis_runner.ReanalysisBatch(
+                camera_id=camera_id,
+                camera_slug=f"camera-{camera_id}",
+                stream_session_id=stream_session_id or 1,
+                dataset_slug="offline-phase8",
+                dataset_started_at=HISTORY_BASE,
+                batch_sequence=1,
+                frames=[
+                    analysis_runner.ReanalysisFrameRecord(
+                        frame_index=1,
+                        frame_timestamp_ms=12_000,
+                        detections=[],
+                        tracks=[{"track_id": 88, "bbox": [1.0, 2.0, 30.0, 40.0], "score": 0.91, "class_id": 0}],
+                        track_points=[{"track_id": 88, "anchor_x": 15.0, "anchor_y": 20.0}],
+                        events=[],
+                    )
+                ],
+            )
+        ]
+
+    def fake_ingest_reanalysis_batch(**_kwargs):
+        raise analysis_worker.AnalysisResultIngestError("result ingest failed")
+
+    monkeypatch.setattr(analysis_runner, "run_offline_reanalysis_job", fake_run_offline_reanalysis_job)
+    monkeypatch.setattr(analysis_worker, "_ingest_reanalysis_batch", fake_ingest_reanalysis_batch)
+
+    create_response = client.post(
+        "/api/v1/history/analysis-jobs",
+        headers=headers,
+        json={
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_ANCHOR_AT - timedelta(seconds=6)),
+            "window_end": _format_api_datetime(HISTORY_ANCHOR_AT + timedelta(seconds=6)),
+            "base_result_version_id": base_result_version_id,
+        },
+    )
+    created_job = create_response.json()
+
+    assert run_analysis_queue_once(worker_id="phase8-test-worker") == 1
+
+    detail_response = client.get(f"/api/v1/history/analysis-jobs/{created_job['id']}", headers=headers)
+    assert detail_response.status_code == 200
+    assert detail_response.json()["status"] == "failed"
+    assert detail_response.json()["failure_stage"] == "result_ingest"
+
+
+def test_failed_analysis_job_uses_job_setup_stage_when_camera_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    base_result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    create_response = client.post(
+        "/api/v1/history/analysis-jobs",
+        headers=headers,
+        json={
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_ANCHOR_AT - timedelta(seconds=6)),
+            "window_end": _format_api_datetime(HISTORY_ANCHOR_AT + timedelta(seconds=6)),
+            "base_result_version_id": base_result_version_id,
+        },
+    )
+    created_job = create_response.json()
+
+    missing_camera_id = camera_id + 99999
+    with SessionLocal() as session:
+        job = session.get(AnalysisJob, created_job["id"])
+        assert job is not None
+        job.requested_camera_ids = [missing_camera_id]
+        session.commit()
+
+    assert run_analysis_queue_once(worker_id="phase8-test-worker") == 1
+
+    detail_response = client.get(f"/api/v1/history/analysis-jobs/{created_job['id']}", headers=headers)
+    assert detail_response.status_code == 200
+    assert detail_response.json()["status"] == "failed"
+    assert detail_response.json()["failure_stage"] == "job_setup"
 
 
 def test_recover_stale_analysis_jobs_requeues_processing_runs(
@@ -240,3 +365,219 @@ def test_recover_stale_analysis_jobs_requeues_processing_runs(
     assert refreshed_job is not None
     assert refreshed_job.status == "queued"
     assert refreshed_job.progress_percent == 40
+
+
+def test_mark_job_terminal_does_not_clobber_stale_requeued_job(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _client, _headers, camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        target_version = AnalysisResultVersion(
+            slug="offline-terminal-race-v1",
+            source_type="offline_reanalysis",
+            display_name="Offline Terminal Race V1",
+            is_active=False,
+        )
+        session.add(target_version)
+        session.flush()
+
+        stale_token = datetime.now(UTC) - timedelta(seconds=300)
+        job = AnalysisJob(
+            requested_by_user_id=1,
+            job_type="offline_reanalysis",
+            status="processing",
+            primary_camera_id=camera_id,
+            requested_camera_ids=[camera_id],
+            requested_anchor_at=HISTORY_ANCHOR_AT,
+            window_start=HISTORY_ANCHOR_AT - timedelta(seconds=5),
+            window_end=HISTORY_ANCHOR_AT + timedelta(seconds=5),
+            base_result_version_id=None,
+            target_result_version_id=target_version.id,
+            progress_percent=40,
+            updated_at=stale_token,
+        )
+        session.add(job)
+        session.flush()
+        run = AnalysisJobRun(
+            analysis_job_id=job.id,
+            attempt_number=1,
+            worker_id="worker-a",
+            status="processing",
+            heartbeat_at=stale_token,
+            started_at=stale_token,
+        )
+        session.add(run)
+        session.commit()
+        target_version_id = target_version.id
+        job_id = job.id
+        run_id = run.id
+
+        lease = analysis_worker.AnalysisJobLease(
+            job_id=job_id,
+            run_id=run_id,
+            worker_id="worker-a",
+            claim_token=stale_token,
+        )
+
+        assert recover_stale_analysis_jobs(session, now=datetime.now(UTC)) == 1
+
+    assert (
+        analysis_worker._mark_job_terminal(
+            lease=lease,
+            status="succeeded",
+            activate_target_version=True,
+        )
+        is False
+    )
+
+    with SessionLocal() as session:
+        refreshed_job = session.get(AnalysisJob, lease.job_id)
+        refreshed_run = session.get(AnalysisJobRun, lease.run_id)
+        refreshed_target = session.get(AnalysisResultVersion, target_version_id)
+
+    assert refreshed_job is not None
+    assert refreshed_job.status == "queued"
+    assert refreshed_job.failure_stage == "worker_lease"
+    assert refreshed_job.finished_at is None
+    assert refreshed_run is not None
+    assert refreshed_run.status == "failed"
+    assert refreshed_run.failure_stage == "worker_lease"
+    assert refreshed_target is not None
+    assert refreshed_target.is_active is False
+
+
+def test_analysis_job_heartbeat_refreshes_processing_lease(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _client, _headers, camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        target_version = AnalysisResultVersion(
+            slug="offline-heartbeat-v1",
+            source_type="offline_reanalysis",
+            display_name="Offline Heartbeat V1",
+            is_active=False,
+        )
+        session.add(target_version)
+        session.flush()
+
+        claim_token = datetime.now(UTC) - timedelta(seconds=5)
+        job = AnalysisJob(
+            requested_by_user_id=1,
+            job_type="offline_reanalysis",
+            status="processing",
+            primary_camera_id=camera_id,
+            requested_camera_ids=[camera_id],
+            requested_anchor_at=HISTORY_ANCHOR_AT,
+            window_start=HISTORY_ANCHOR_AT - timedelta(seconds=5),
+            window_end=HISTORY_ANCHOR_AT + timedelta(seconds=5),
+            base_result_version_id=None,
+            target_result_version_id=target_version.id,
+            progress_percent=5,
+            updated_at=claim_token,
+        )
+        session.add(job)
+        session.flush()
+        run = AnalysisJobRun(
+            analysis_job_id=job.id,
+            attempt_number=1,
+            worker_id="worker-a",
+            status="processing",
+            heartbeat_at=claim_token,
+            started_at=claim_token,
+        )
+        session.add(run)
+        session.commit()
+        job_id = job.id
+        run_id = run.id
+
+    lease = analysis_worker.AnalysisJobLease(
+        job_id=job_id,
+        run_id=run_id,
+        worker_id="worker-a",
+        claim_token=claim_token,
+    )
+    monkeypatch.setattr(analysis_worker, "_analysis_lease_heartbeat_interval_seconds", lambda: 0.05)
+    with analysis_worker._analysis_job_heartbeat(lease=lease):
+        time.sleep(0.2)
+
+    with SessionLocal() as session:
+        refreshed_job = session.get(AnalysisJob, job_id)
+        refreshed_run = session.get(AnalysisJobRun, run_id)
+
+    assert refreshed_job is not None
+    assert refreshed_run is not None
+    assert analysis_worker._normalize_utc(refreshed_job.updated_at) > claim_token
+    assert refreshed_run.heartbeat_at is not None
+    assert analysis_worker._normalize_utc(refreshed_run.heartbeat_at) > claim_token
+
+
+def test_runner_uses_frozen_platform_baseline_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    tracker_config = tmp_path / "tracker.yaml"
+    tracker_config.write_text("track_thresh: 0.5\n", encoding="utf-8")
+    playlist_path = tmp_path / "index.m3u8"
+    playlist_path.write_text("#EXTM3U\n", encoding="utf-8")
+
+    class FakeHistoryProvider:
+        def materialize_window(self, *_args, **_kwargs):
+            return SimpleNamespace(stream_session_id=9001)
+
+        def resolve_asset_path(self, *_args, **_kwargs):
+            return playlist_path
+
+    commands: list[list[str]] = []
+
+    def fake_subprocess_run(args, **_kwargs):
+        command = [str(token) for token in args]
+        commands.append(command)
+        if command[:5] == ["uv", "run", "python", "-m", "boxmot.engine.cli"]:
+            run_root = Path(command[command.index("--project") + 1])
+            labels_dir = run_root / "offline-reanalysis" / "labels"
+            labels_dir.mkdir(parents=True, exist_ok=True)
+            (labels_dir / "result.txt").write_text("1,7,10,20,30,40,0.95,0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(analysis_runner, "get_history_media_provider", lambda: FakeHistoryProvider())
+    monkeypatch.setattr(
+        analysis_runner,
+        "get_settings",
+        lambda: SimpleNamespace(analysis_jobs_root=tmp_path / "analysis-jobs"),
+    )
+    monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "detector", "detector-frozen")
+    monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "reid", "reid-frozen")
+    monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "tracker", "tracker-frozen")
+    monkeypatch.setitem(
+        analysis_runner.PHASE_ONE_TRACKING_BASELINE,
+        "tracker_config",
+        str(tracker_config),
+    )
+    monkeypatch.setattr(analysis_runner.subprocess, "run", fake_subprocess_run)
+
+    with SessionLocal() as session:
+        batches = analysis_runner.run_offline_reanalysis_job(
+            db=session,
+            camera_id=17,
+            camera_slug="demo-17",
+            stream_session_id=None,
+            window_start=HISTORY_BASE,
+            window_end=HISTORY_BASE + timedelta(seconds=3),
+            target_result_version_id=321,
+        )
+
+    assert len(commands) == 2
+    track_command = commands[1]
+    assert track_command[:6] == ["uv", "run", "python", "-m", "boxmot.engine.cli", "track"]
+    assert "detector-frozen" in track_command
+    assert "reid-frozen" in track_command
+    assert "tracker-frozen" in track_command
+    assert "--tracker-config" in track_command
+    assert track_command[track_command.index("--tracker-config") + 1] == str(tracker_config.resolve())
+    assert len(batches) == 1
+    assert batches[0].stream_session_id == 9001
+    assert batches[0].frames[0].tracks[0]["track_id"] == 7

@@ -486,8 +486,10 @@ def list_analysis_result_versions(
     rows = db.execute(
         select(
             AnalysisResultVersion,
-            AnalysisJob.status.label("job_status"),
             func.count(FrameResult.id).label("frame_count"),
+            func.max(case((AnalysisJob.status == "queued", 1), else_=0)).label("has_queued"),
+            func.max(case((AnalysisJob.status == "processing", 1), else_=0)).label("has_processing"),
+            func.max(case((AnalysisJob.status == "failed", 1), else_=0)).label("has_failed"),
         )
         .outerjoin(AnalysisJob, AnalysisJob.target_result_version_id == AnalysisResultVersion.id)
         .outerjoin(
@@ -501,7 +503,7 @@ def list_analysis_result_versions(
             (AnalysisResultVersion.is_active.is_(True))
             | (AnalysisResultVersion.id == include_selected_version_id)
         )
-        .group_by(AnalysisResultVersion.id, AnalysisJob.status)
+        .group_by(AnalysisResultVersion.id)
         .order_by(
             desc(case((AnalysisResultVersion.source_type == "offline_reanalysis", 1), else_=0)),
             desc(AnalysisResultVersion.created_at),
@@ -509,13 +511,22 @@ def list_analysis_result_versions(
         )
     ).all()
 
-    def _availability_state(*, is_active: bool, frame_count: int, job_status: str | None) -> str:
-        if is_active and job_status == "failed":
+    def _availability_state(
+        *,
+        is_active: bool,
+        frame_count: int,
+        has_queued: bool,
+        has_processing: bool,
+        has_failed: bool,
+    ) -> str:
+        if has_queued or has_processing:
+            return "incomplete"
+        if has_failed and is_active and frame_count > 0:
             return "degraded"
-        if not is_active and job_status in {"queued", "processing", "failed"}:
+        if has_failed and not is_active:
             return "incomplete"
         if frame_count == 0:
-            return "no_coverage"
+            return "no_coverage" if is_active else "incomplete"
         if is_active:
             return "covered"
         return "incomplete"
@@ -530,11 +541,13 @@ def list_analysis_result_versions(
             availability_state=_availability_state(
                 is_active=version.is_active,
                 frame_count=int(frame_count or 0),
-                job_status=job_status,
+                has_queued=bool(has_queued),
+                has_processing=bool(has_processing),
+                has_failed=bool(has_failed),
             ),
             created_at=_ensure_utc_timestamp(version.created_at),
         )
-        for version, job_status, frame_count in rows
+        for version, frame_count, has_queued, has_processing, has_failed in rows
     ]
 
 
