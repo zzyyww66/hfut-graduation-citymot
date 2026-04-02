@@ -79,6 +79,12 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                 window_start=normalized_start,
                 window_end=normalized_end,
             )
+            effective_stream_session_id = self._select_effective_stream_session_id(
+                source_rows,
+                requested_stream_session_id=stream_session_id,
+                window_start=normalized_start,
+                window_end=normalized_end,
+            )
             source_signature = self._window_source_signature(
                 source_rows,
                 window_start=normalized_start,
@@ -100,7 +106,7 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                 state = self._empty_state(
                     camera_id=camera_id,
                     camera_slug=camera_slug,
-                    stream_session_id=stream_session_id,
+                    stream_session_id=effective_stream_session_id,
                     status="unavailable",
                     error="No recording segments overlap the requested history window",
                 )
@@ -164,7 +170,7 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
             state = RealtimeHlsSessionState(
                 camera_id=camera_id,
                 camera_slug=camera_slug,
-                stream_session_id=stream_session_id,
+                stream_session_id=effective_stream_session_id,
                 stream_root=stream_root,
                 profiles=profiles,
                 latest_segment_end=latest_segment_end,
@@ -181,6 +187,34 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
                 ),
             )
             return state
+
+    def resolve_window_stream_session_id(
+        self,
+        db: Session,
+        *,
+        camera_id: int,
+        stream_session_id: int | None,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> int | None:
+        normalized_start = self._normalize_utc(window_start)
+        normalized_end = self._normalize_utc(window_end)
+        if normalized_start >= normalized_end:
+            return stream_session_id
+
+        source_rows = self._list_window_source_segment_rows(
+            db,
+            camera_id=camera_id,
+            stream_session_id=stream_session_id,
+            window_start=normalized_start,
+            window_end=normalized_end,
+        )
+        return self._select_effective_stream_session_id(
+            source_rows,
+            requested_stream_session_id=stream_session_id,
+            window_start=normalized_start,
+            window_end=normalized_end,
+        )
 
     def resolve_asset_path(
         self,
@@ -382,6 +416,52 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         if stream_session_id is not None:
             statement = statement.where(RecordingSegment.stream_session_id == stream_session_id)
         return list(db.scalars(statement).all())
+
+    def _select_effective_stream_session_id(
+        self,
+        source_rows: list[RecordingSegment],
+        *,
+        requested_stream_session_id: int | None,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> int | None:
+        if requested_stream_session_id is not None:
+            return requested_stream_session_id
+
+        candidate_ids = {
+            int(row.stream_session_id)
+            for row in source_rows
+            if row.stream_session_id is not None
+        }
+        if not candidate_ids:
+            return None
+        if len(candidate_ids) == 1:
+            return next(iter(candidate_ids))
+
+        overlap_totals: dict[int, float] = {candidate_id: 0.0 for candidate_id in candidate_ids}
+        first_overlap_starts: dict[int, datetime] = {}
+        for row in source_rows:
+            if row.stream_session_id is None:
+                continue
+            overlap_start = max(self._normalize_utc(row.start_timestamp), window_start)
+            overlap_end = min(self._normalize_utc(row.end_timestamp), window_end)
+            overlap_seconds = max((overlap_end - overlap_start).total_seconds(), 0.0)
+            if overlap_seconds <= 0:
+                continue
+            session_id = int(row.stream_session_id)
+            overlap_totals[session_id] = overlap_totals.get(session_id, 0.0) + overlap_seconds
+            previous_start = first_overlap_starts.get(session_id)
+            if previous_start is None or overlap_start < previous_start:
+                first_overlap_starts[session_id] = overlap_start
+
+        return min(
+            candidate_ids,
+            key=lambda session_id: (
+                -overlap_totals.get(session_id, 0.0),
+                first_overlap_starts.get(session_id, window_end),
+                session_id,
+            ),
+        )
 
     def _build_output_segments(
         self,

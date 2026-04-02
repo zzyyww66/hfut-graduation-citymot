@@ -721,6 +721,31 @@ def test_list_analysis_result_versions_returns_version_truthfulness_states(confi
         session.add(degraded_job)
         session.add(failed_inactive_job)
         session.flush()
+        failed_empty_version = AnalysisResultVersion(
+            slug="offline-phase8-failed-empty",
+            source_type="offline_reanalysis",
+            display_name="Offline Phase8 Failed Empty",
+            is_active=False,
+        )
+        session.add(failed_empty_version)
+        session.flush()
+        session.add(
+            AnalysisJob(
+                requested_by_user_id=operator.id,
+                job_type="offline_reanalysis",
+                status="failed",
+                primary_camera_id=camera_id,
+                requested_camera_ids=[camera_id],
+                requested_anchor_at=datetime(2026, 3, 30, 8, 30, 12, tzinfo=UTC),
+                window_start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+                window_end=datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
+                base_result_version_id=None,
+                target_result_version_id=failed_empty_version.id,
+                progress_percent=10,
+                failure_reason="no frames were persisted",
+                failure_stage="result_ingest",
+            )
+        )
         inactive_version = session.get(AnalysisResultVersion, failed_inactive.result_version_id)
         assert inactive_version is not None
         inactive_version.is_active = False
@@ -739,12 +764,21 @@ def test_list_analysis_result_versions_returns_version_truthfulness_states(confi
             window_end=datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
             include_selected_version_id=failed_inactive.result_version_id,
         )
+        selected_failed_empty = results_service.list_analysis_result_versions(
+            session,
+            camera_id=camera_id,
+            window_start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            window_end=datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
+            include_selected_version_id=failed_empty_version.id,
+        )
 
     states_by_slug = {version.slug: version.availability_state for version in versions}
     assert states_by_slug["offline-phase8-v1"] == "covered"
     assert states_by_slug["realtime"] == "degraded"
     selected_states_by_slug = {version.slug: version.availability_state for version in selected_inactive}
-    assert selected_states_by_slug["offline-phase8-failed-inactive"] == "incomplete"
+    assert selected_states_by_slug["offline-phase8-failed-inactive"] == "degraded"
+    selected_empty_states_by_slug = {version.slug: version.availability_state for version in selected_failed_empty}
+    assert selected_empty_states_by_slug["offline-phase8-failed-empty"] == "incomplete"
 
 
 def test_list_analysis_result_versions_scopes_job_truthfulness_to_requested_window(configured_db: str) -> None:
@@ -828,6 +862,45 @@ def test_ingest_result_batch_rejects_stopped_stream_sessions(
             results_service.ingest_result_batch(session, build_payload(camera_id, stream_session_id))
         assert session.scalars(select(ResultIngestBatch)).all() == []
         assert session.scalars(select(FrameResult)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("session_status", "stopped_at"),
+    [
+        ("stopped", None),
+        ("running", datetime(2026, 3, 30, 8, 31, tzinfo=UTC)),
+    ],
+)
+def test_ingest_result_batch_accepts_offline_reanalysis_for_stopped_stream_sessions(
+    configured_db: str,
+    session_status: str,
+    stopped_at: datetime | None,
+) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.status = session_status
+        stream_session.stopped_at = stopped_at
+        session.commit()
+
+    with SessionLocal() as session:
+        acknowledged = results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                result_source_type="offline_reanalysis",
+                result_version_slug="offline-history-stopped-session",
+                batch_sequence=8,
+            ),
+        )
+
+        assert acknowledged.status == "accepted"
+        assert acknowledged.result_version_slug == "offline-history-stopped-session"
+        assert session.scalars(select(ResultIngestBatch)).all()
+        assert session.scalars(select(FrameResult)).all()
 
 
 def test_batch_race_recovery_returns_duplicate_ignored_instead_of_integrity_error(

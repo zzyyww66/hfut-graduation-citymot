@@ -113,6 +113,49 @@ def _ingest_reanalysis_batch(
         raise AnalysisResultIngestError(str(error)) from error
 
 
+def _resolve_history_stream_session_id(
+    *,
+    db: Session,
+    camera_id: int,
+    camera_slug: str,
+    window_start: datetime,
+    window_end: datetime,
+) -> int:
+    provider = analysis_runner.get_history_media_provider()
+    resolver = getattr(provider, "resolve_window_stream_session_id", None)
+    try:
+        if callable(resolver):
+            resolved_stream_session_id = resolver(
+                db,
+                camera_id=camera_id,
+                stream_session_id=None,
+                window_start=window_start,
+                window_end=window_end,
+            )
+        else:
+            provider_state = provider.materialize_window(
+                db,
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=None,
+                window_start=window_start,
+                window_end=window_end,
+            )
+            resolved_stream_session_id = provider_state.stream_session_id
+    except analysis_runner.OfflineReanalysisRunnerError:
+        raise
+    except Exception as error:
+        raise analysis_runner.RunnerPreparationError(
+            f"Failed to resolve historical stream session for camera {camera_id}: {error}"
+        ) from error
+
+    if resolved_stream_session_id is None:
+        raise analysis_runner.RunnerPreparationError(
+            f"History media provider did not resolve a stream session for camera {camera_id}"
+        )
+    return int(resolved_stream_session_id)
+
+
 def recover_stale_analysis_jobs(db: Session, *, now: datetime | None = None) -> int:
     resolved_now = now or datetime.now(UTC)
     heartbeat_cutoff = resolved_now - timedelta(seconds=get_settings().analysis_job_processing_stale_seconds)
@@ -427,11 +470,18 @@ def run_analysis_queue_once(*, worker_id: str) -> int:
                         )
                         return 1
 
+                    resolved_stream_session_id = _resolve_history_stream_session_id(
+                        db=db,
+                        camera_id=camera.id,
+                        camera_slug=camera.slug,
+                        window_start=job.window_start,
+                        window_end=job.window_end,
+                    )
                     batches = analysis_runner.run_offline_reanalysis_job(
                         db=db,
                         camera_id=camera.id,
                         camera_slug=camera.slug,
-                        stream_session_id=None,
+                        stream_session_id=resolved_stream_session_id,
                         window_start=job.window_start,
                         window_end=job.window_end,
                         target_result_version_id=job.target_result_version_id,

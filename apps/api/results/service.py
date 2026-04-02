@@ -544,10 +544,8 @@ def list_analysis_result_versions(
     ) -> str:
         if has_queued or has_processing:
             return "incomplete"
-        if has_failed and is_active and frame_count > 0:
+        if has_failed and frame_count > 0:
             return "degraded"
-        if has_failed and not is_active:
-            return "incomplete"
         if frame_count == 0:
             return "no_coverage" if is_active else "incomplete"
         if is_active:
@@ -600,7 +598,10 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                 raise ResultIngestConflictError(
                     f"Stream session {payload.stream_session_id} does not belong to camera {payload.camera_id}"
                 )
-            if stream_session.status == "stopped" or stream_session.stopped_at is not None:
+            requires_active_stream_session = payload.result_source_type != "offline_reanalysis"
+            if requires_active_stream_session and (
+                stream_session.status == "stopped" or stream_session.stopped_at is not None
+            ):
                 raise ResultIngestConflictError(
                     f"Stream session {payload.stream_session_id} is not active for result ingest"
                 )

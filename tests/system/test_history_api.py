@@ -2372,6 +2372,37 @@ def test_history_media_materializes_distinct_subsecond_windows_to_distinct_roots
     assert _playlist_total_duration_seconds(second_playlist_body) == pytest.approx(0.4)
 
 
+def test_history_media_materialize_window_resolves_stopped_historical_stream_session_id(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert camera is not None
+        assert stream_session is not None
+        stream_session.status = "stopped"
+        stream_session.stopped_at = HISTORY_BASE + timedelta(seconds=18)
+        session.commit()
+
+        provider = HistorySegmentHlsProvider()
+        state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+
+    assert state.stream_session_id == stream_session_id
+    assert state.profiles["primary"].status == "ready"
+
+
 def test_history_media_resolve_asset_path_reuses_cached_window_materialization(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

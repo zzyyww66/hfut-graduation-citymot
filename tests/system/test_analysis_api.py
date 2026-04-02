@@ -11,7 +11,7 @@ import pytest
 from apps.api.analysis import runner as analysis_runner
 from apps.api.analysis import worker as analysis_worker
 from apps.api.analysis.worker import recover_stale_analysis_jobs, run_analysis_queue_once
-from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion
+from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, StreamSession
 from apps.api.db.session import SessionLocal
 from tests.system.test_history_api import HISTORY_ANCHOR_AT, HISTORY_BASE, _format_api_datetime, seed_history_window
 from tests.system.test_realtime_api import build_operator_client
@@ -146,6 +146,87 @@ def test_history_analysis_job_background_worker_succeeds_and_activates_result_ve
     assert workspace_response.json()["selected_result_version"]["availability_state"] == "covered"
     assert workspace_response.json()["overlays"][0]["result_version_id"] == created_job["target_result_version"]["id"]
     assert workspace_response.json()["recent_analysis_jobs"][0]["status"] == "succeeded"
+
+
+def test_history_analysis_job_worker_uses_resolved_historical_stream_session_for_stopped_ingest(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    base_result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    with SessionLocal() as session:
+        historical_session = session.get(StreamSession, stream_session_id)
+        assert historical_session is not None
+        historical_session.status = "stopped"
+        historical_session.stopped_at = HISTORY_BASE + timedelta(seconds=20)
+        session.commit()
+
+    captured: dict[str, int | None] = {}
+
+    def fake_run_offline_reanalysis_job(
+        *,
+        camera_id: int,
+        stream_session_id: int | None,
+        target_result_version_id: int,
+        **_kwargs,
+    ):
+        captured["stream_session_id"] = stream_session_id
+        return [
+            analysis_runner.ReanalysisBatch(
+                camera_id=camera_id,
+                camera_slug=f"camera-{camera_id}",
+                stream_session_id=int(stream_session_id or -1),
+                dataset_slug="offline-phase8",
+                dataset_started_at=HISTORY_BASE,
+                batch_sequence=1,
+                frames=[
+                    analysis_runner.ReanalysisFrameRecord(
+                        frame_index=1,
+                        frame_timestamp_ms=12_000,
+                        detections=[],
+                        tracks=[{"track_id": 88, "bbox": [1.0, 2.0, 30.0, 40.0], "score": 0.91, "class_id": 0}],
+                        track_points=[{"track_id": 88, "anchor_x": 15.0, "anchor_y": 20.0}],
+                        events=[],
+                    )
+                ],
+            )
+        ]
+
+    monkeypatch.setattr(analysis_runner, "run_offline_reanalysis_job", fake_run_offline_reanalysis_job)
+
+    create_response = client.post(
+        "/api/v1/history/analysis-jobs",
+        headers=headers,
+        json={
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_ANCHOR_AT - timedelta(seconds=6)),
+            "window_end": _format_api_datetime(HISTORY_ANCHOR_AT + timedelta(seconds=6)),
+            "base_result_version_id": base_result_version_id,
+        },
+    )
+    created_job = create_response.json()
+
+    assert run_analysis_queue_once(worker_id="phase8-test-worker") == 1
+
+    detail_response = client.get(f"/api/v1/history/analysis-jobs/{created_job['id']}", headers=headers)
+    assert detail_response.status_code == 200
+    assert detail_response.json()["status"] == "succeeded"
+    assert captured["stream_session_id"] == stream_session_id
+
+    workspace_response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params={
+            "camera_ids": camera_id,
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "result_version_id": created_job["target_result_version"]["id"],
+        },
+    )
+    assert workspace_response.status_code == 200
+    assert workspace_response.json()["selected_result_version"]["availability_state"] == "covered"
 
 
 def test_failed_analysis_job_keeps_target_version_unselectable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -119,12 +119,13 @@ def run_offline_reanalysis_job(
     baseline = dict(PHASE_ONE_TRACKING_BASELINE)
     tracker_config_path = _resolve_frozen_tracker_config_path()
     provider = get_history_media_provider()
+    materialization_stream_session_id = None
     try:
         provider_state = provider.materialize_window(
             db,
             camera_id=camera_id,
             camera_slug=camera_slug,
-            stream_session_id=stream_session_id,
+            stream_session_id=materialization_stream_session_id,
             window_start=window_start,
             window_end=window_end,
         )
@@ -132,7 +133,7 @@ def run_offline_reanalysis_job(
             db,
             camera_id=camera_id,
             camera_slug=camera_slug,
-            stream_session_id=stream_session_id,
+            stream_session_id=materialization_stream_session_id,
             profile="primary",
             window_start=window_start,
             window_end=window_end,
