@@ -1,0 +1,690 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { afterEach, expect, test, vi } from "vitest";
+
+import { resetApiRuntimeConfigForTests } from "../lib/api";
+import type {
+  HistoryMediaDescriptor,
+  HistoryOverlay,
+  HistoryTimeline,
+  HistoryWorkspaceChannel,
+  HistoryWorkspaceSnapshot,
+} from "../history/types";
+
+vi.mock("../realtime/HlsVideo", () => ({
+  HlsVideo: ({
+    media,
+    ...videoProps
+  }: {
+    media: { camera_id: number; profile: string; status: string } | null;
+  } & Record<string, unknown>) => (
+    <video
+      {...videoProps}
+      data-camera-id={media?.camera_id ?? "none"}
+      data-profile={media?.profile ?? "none"}
+      data-status={media?.status ?? "none"}
+    />
+  ),
+}));
+
+vi.mock("../realtime/RealtimeOverlayLayer", () => ({
+  RealtimeOverlayLayer: ({
+    ariaLabel,
+    className,
+    overlay,
+  }: {
+    ariaLabel: string;
+    className?: string;
+    overlay: { camera_id: number; frames: Array<{ alignment_status: string }> };
+  }) => (
+    <svg
+      aria-label={ariaLabel}
+      className={className}
+      data-alignment-status={overlay.frames.at(-1)?.alignment_status ?? "missing"}
+      data-camera-id={overlay.camera_id}
+      data-testid={`history-overlay-${overlay.camera_id}`}
+      role="img"
+    />
+  ),
+}));
+
+import { HistoryPage } from "./HistoryPage";
+
+const runtimeConfig = {
+  app_name: "City MOT Platform",
+  api_prefix: "/api/v1",
+  api_base_url: "http://localhost:8000/api/v1",
+};
+
+const DEFAULT_ANCHOR = "2026-03-30T08:00:12Z";
+const SHIFTED_ANCHOR = "2026-03-30T08:00:18Z";
+const WINDOW_START = "2026-03-30T08:00:00Z";
+const WINDOW_END = "2026-03-30T08:00:30Z";
+
+function jsonResponse(body: unknown, init: ResponseInit = {}) {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+    },
+    ...init,
+  });
+}
+
+function createMedia(
+  cameraId: number,
+  profile: HistoryMediaDescriptor["profile"],
+  overrides: Partial<HistoryMediaDescriptor> = {},
+): HistoryMediaDescriptor {
+  return {
+    camera_id: cameraId,
+    expires_at: "2026-03-30T08:05:00Z",
+    playlist_url: `/api/v1/history/media/cameras/${cameraId}/${profile}/index.m3u8?ticket=phase7`,
+    profile,
+    status: "ready",
+    ...overrides,
+  };
+}
+
+function createChannel(
+  cameraId: number,
+  profile: HistoryMediaDescriptor["profile"],
+  overrides: Partial<HistoryWorkspaceChannel> = {},
+): HistoryWorkspaceChannel {
+  const { media: mediaOverrides, ...channelOverrides } = overrides;
+
+  return {
+    anchor_label: "Shared anchor ready",
+    camera_id: cameraId,
+    camera_slug: `camera-${cameraId}`,
+    channel_state: "ready",
+    display_name: `Camera ${cameraId}`,
+    focused: profile === "primary",
+    overlay_state: "ready",
+    recording_state: "ready",
+    ...channelOverrides,
+    media: {
+      ...createMedia(cameraId, profile),
+      ...(mediaOverrides ?? {}),
+    },
+  };
+}
+
+function createOverlay(
+  cameraId: number,
+  alignmentStatus: "aligned" | "unaligned" = "aligned",
+  frameCount = 1,
+): HistoryOverlay {
+  return {
+    alignment_warning_count_total: alignmentStatus === "unaligned" ? 1 : 0,
+    camera_id: cameraId,
+    dataset_slug: "phase7-demo",
+    frames:
+      frameCount === 0
+        ? []
+        : [
+            {
+              absolute_timestamp: DEFAULT_ANCHOR,
+              alignment_status: alignmentStatus,
+              detections: [{ bbox: [10, 20, 60, 90], class_id: 0, score: 0.7 }],
+              id: cameraId * 10,
+              tracks: [
+                {
+                  bbox: [12, 22, 58, 88],
+                  class_id: 0,
+                  score: 0.82,
+                  track_id: cameraId,
+                },
+              ],
+            },
+          ],
+    result_version_id: 9,
+    result_version_slug: "phase7",
+  };
+}
+
+function createTimeline(
+  cameraId: number,
+  items: HistoryTimeline["items"],
+  anchorAt = DEFAULT_ANCHOR,
+): HistoryTimeline {
+  return {
+    alignment_warning_count_total: 0,
+    anchor_at: anchorAt,
+    camera_id: cameraId,
+    items,
+  };
+}
+
+function createHistoryWorkspace(
+  overrides: Partial<HistoryWorkspaceSnapshot> = {},
+): HistoryWorkspaceSnapshot {
+  const primaryChannel = overrides.primary_channel ?? createChannel(101, "primary");
+  const secondaryChannels = overrides.secondary_channels ?? [];
+  const availableCameras = overrides.available_cameras ?? [
+    {
+      camera_id: primaryChannel.camera_id,
+      camera_slug: primaryChannel.camera_slug,
+      display_name: primaryChannel.display_name,
+    },
+    ...secondaryChannels.map((channel) => ({
+      camera_id: channel.camera_id,
+      camera_slug: channel.camera_slug,
+      display_name: channel.display_name,
+    })),
+  ];
+
+  return {
+    available_cameras: availableCameras,
+    detail_summary: overrides.detail_summary ?? {
+      alignment_warning_count_total: 0,
+      anchor_at: DEFAULT_ANCHOR,
+      notes: [],
+      primary_camera_id: primaryChannel.camera_id,
+      primary_camera_name: primaryChannel.display_name,
+      result_version_id: null,
+      result_version_slug: null,
+      window_end: WINDOW_END,
+      window_start: WINDOW_START,
+    },
+    export_capabilities: overrides.export_capabilities ?? {
+      clip: true,
+      snapshot: true,
+    },
+    media: overrides.media ?? [
+      primaryChannel.media,
+      ...secondaryChannels.map((channel) => channel.media),
+    ],
+    overlays: overrides.overlays ?? [createOverlay(primaryChannel.camera_id)],
+    primary_channel: primaryChannel,
+    secondary_channels: secondaryChannels,
+    selection: overrides.selection ?? {
+      anchor_at: DEFAULT_ANCHOR,
+      camera_ids: [primaryChannel.camera_id, ...secondaryChannels.map((channel) => channel.camera_id)],
+      primary_camera_id: primaryChannel.camera_id,
+      result_version_id: null,
+      window_end: WINDOW_END,
+      window_start: WINDOW_START,
+    },
+    server_time: overrides.server_time ?? DEFAULT_ANCHOR,
+    timelines:
+      overrides.timelines ??
+      [
+        createTimeline(primaryChannel.camera_id, [
+          {
+            end_timestamp: WINDOW_END,
+            kind: "recording_segment",
+            label: "Recording coverage",
+            start_timestamp: WINDOW_START,
+          },
+          {
+            end_timestamp: "2026-03-30T08:00:22Z",
+            kind: "result_coverage",
+            label: "Result coverage",
+            start_timestamp: "2026-03-30T08:00:08Z",
+          },
+        ]),
+      ],
+    ...overrides,
+  };
+}
+
+function createDeferredPromise<T>() {
+  let resolvePromise: ((value: T | PromiseLike<T>) => void) | undefined;
+  let rejectPromise: ((reason?: unknown) => void) | undefined;
+  const promise = new Promise<T>((resolve, reject) => {
+    resolvePromise = resolve;
+    rejectPromise = reject;
+  });
+
+  return {
+    promise,
+    reject: (reason?: unknown) => {
+      rejectPromise?.(reason);
+    },
+    resolve: (value: T) => {
+      resolvePromise?.(value);
+    },
+  };
+}
+
+function renderHistoryPage(initialEntry: string) {
+  render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <Routes>
+        <Route
+          path="/history"
+          element={<HistoryPage accessToken="phase7-token" />}
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  resetApiRuntimeConfigForTests();
+});
+
+test("loads the history workspace from realtime handoff query params", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(DEFAULT_ANCHOR);
+  expect(fetchMock).toHaveBeenCalledWith(
+    expect.stringContaining(
+      "/history/workspace?anchor_at=2026-03-30T08%3A00%3A12Z&camera_ids=101",
+    ),
+    expect.any(Object),
+  );
+});
+
+test("loads a default history workspace when /history is opened directly", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history");
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(DEFAULT_ANCHOR);
+  expect(fetchMock).toHaveBeenCalledWith(
+    expect.stringContaining("/history/workspace"),
+    expect.any(Object),
+  );
+});
+
+test("clears stale history workspace content while a new handoff request is loading", async () => {
+  const deferredWorkspaceResponse = createDeferredPromise<Response>();
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()));
+  fetchMock.mockResolvedValueOnce(deferredWorkspaceResponse.promise);
+  vi.stubGlobal("fetch", fetchMock);
+
+  function HandoffHarness() {
+    const navigate = useNavigate();
+
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() =>
+            navigate("/history?camera_id=202&anchor_at=2026-03-30T08:05:12Z")
+          }
+        >
+          Switch handoff
+        </button>
+        <HistoryPage accessToken="phase7-token" />
+      </>
+    );
+  }
+
+  render(
+    <MemoryRouter initialEntries={["/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z"]}>
+      <Routes>
+        <Route path="/history" element={<HandoffHarness />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(
+    "2026-03-30T08:00:12Z",
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Switch handoff" }));
+
+  expect(screen.queryByTestId("history-anchor")).not.toBeInTheDocument();
+  expect(screen.getByText("Loading replay workspace...")).toBeInTheDocument();
+
+  deferredWorkspaceResponse.resolve(
+    jsonResponse({
+      ...createHistoryWorkspace(),
+      available_cameras: [
+        ...createHistoryWorkspace().available_cameras,
+        {
+          camera_id: 202,
+          camera_slug: "camera-202",
+          display_name: "Camera 202",
+        },
+      ],
+      detail_summary: {
+        ...createHistoryWorkspace().detail_summary,
+        anchor_at: "2026-03-30T08:05:12Z",
+        primary_camera_id: 202,
+        primary_camera_name: "Camera 202",
+      },
+      primary_channel: {
+        ...createHistoryWorkspace().primary_channel,
+        camera_id: 202,
+        camera_slug: "camera-202",
+        display_name: "Camera 202",
+      },
+      selection: {
+        ...createHistoryWorkspace().selection,
+        anchor_at: "2026-03-30T08:05:12Z",
+        camera_ids: [202],
+        primary_camera_id: 202,
+      },
+    }),
+  );
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(
+    "2026-03-30T08:05:12Z",
+  );
+});
+
+test("renders timeline layers for recording coverage, result coverage, playback gaps, and the current anchor separately", async () => {
+  const workspace = createHistoryWorkspace({
+    timelines: [
+      createTimeline(101, [
+        {
+          end_timestamp: WINDOW_END,
+          kind: "recording_segment",
+          label: "Recording coverage",
+          start_timestamp: WINDOW_START,
+        },
+        {
+          end_timestamp: "2026-03-30T08:00:16Z",
+          kind: "result_coverage",
+          label: "Result coverage",
+          start_timestamp: "2026-03-30T08:00:08Z",
+        },
+        {
+          end_timestamp: "2026-03-30T08:00:20Z",
+          kind: "playback_gap",
+          label: "Playback gap",
+          start_timestamp: "2026-03-30T08:00:16Z",
+        },
+      ]),
+    ],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(workspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  expect(await screen.findByRole("slider", { name: "Shared replay anchor" })).toBeInTheDocument();
+  expect(screen.getByTestId("history-timeline-layer-recording_segment-101-0")).toHaveTextContent(
+    "Recording coverage",
+  );
+  expect(screen.getByTestId("history-timeline-layer-result_coverage-101-1")).toHaveTextContent(
+    "Result coverage",
+  );
+  expect(screen.getByTestId("history-timeline-layer-playback_gap-101-2")).toHaveTextContent(
+    "Playback gap",
+  );
+  expect(screen.getByTestId("history-current-anchor-marker")).toHaveTextContent(DEFAULT_ANCHOR);
+});
+
+test("scrubbing the timeline updates the shared anchor and refetches aligned workspace", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          anchor_at: SHIFTED_ANCHOR,
+        },
+        selection: {
+          ...createHistoryWorkspace().selection,
+          anchor_at: SHIFTED_ANCHOR,
+        },
+        timelines: [
+          createTimeline(
+            101,
+            createHistoryWorkspace().timelines[0]?.items ?? [],
+            SHIFTED_ANCHOR,
+          ),
+        ],
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.change(
+    await screen.findByRole("slider", { name: "Shared replay anchor" }),
+    { target: { value: "18" } },
+  );
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "/history/workspace?anchor_at=2026-03-30T08%3A00%3A18Z&camera_ids=101&primary_camera_id=101",
+      ),
+      expect.any(Object),
+    );
+  });
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(
+    SHIFTED_ANCHOR,
+  );
+});
+
+test("promoting a secondary camera keeps the shared anchor unchanged", async () => {
+  const firstWorkspace = createHistoryWorkspace({
+    media: [createMedia(101, "primary"), createMedia(202, "tile")],
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [createChannel(202, "tile")],
+    selection: {
+      ...createHistoryWorkspace().selection,
+      camera_ids: [101, 202],
+    },
+    timelines: [
+      createTimeline(101, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(202, createHistoryWorkspace().timelines[0]?.items ?? []),
+    ],
+  });
+  const promotedWorkspace = createHistoryWorkspace({
+    detail_summary: {
+      ...firstWorkspace.detail_summary,
+      primary_camera_id: 202,
+      primary_camera_name: "Camera 202",
+    },
+    media: [createMedia(202, "primary"), createMedia(101, "tile")],
+    overlays: [createOverlay(202), createOverlay(101)],
+    primary_channel: createChannel(202, "primary", { focused: true }),
+    secondary_channels: [createChannel(101, "tile", { focused: false })],
+    selection: {
+      ...firstWorkspace.selection,
+      primary_camera_id: 202,
+    },
+    timelines: [
+      createTimeline(202, firstWorkspace.timelines[0]?.items ?? []),
+      createTimeline(101, firstWorkspace.timelines[0]?.items ?? []),
+    ],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(firstWorkspace));
+  fetchMock.mockResolvedValueOnce(jsonResponse(promotedWorkspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Promote Camera 202 to primary replay" }),
+  );
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "/history/workspace?anchor_at=2026-03-30T08%3A00%3A12Z&camera_ids=101&camera_ids=202&primary_camera_id=202",
+      ),
+      expect.any(Object),
+    );
+  });
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(DEFAULT_ANCHOR);
+  expect(
+    within(screen.getByTestId("history-primary-playback")).getByRole("heading", {
+      name: "Camera 202",
+    }),
+  ).toBeInTheDocument();
+});
+
+test("renders aligned overlays in single-camera replay", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(createHistoryWorkspace({ overlays: [createOverlay(101, "aligned")] })),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  expect(await screen.findByTestId("history-overlay-101")).toHaveAttribute(
+    "data-alignment-status",
+    "aligned",
+  );
+});
+
+test("renders synchronized replay around the same shared anchor", async () => {
+  const workspace = createHistoryWorkspace({
+    media: [createMedia(101, "primary"), createMedia(202, "tile")],
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [createChannel(202, "tile")],
+    selection: {
+      ...createHistoryWorkspace().selection,
+      camera_ids: [101, 202],
+    },
+    timelines: [
+      createTimeline(101, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(202, createHistoryWorkspace().timelines[0]?.items ?? []),
+    ],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(workspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  const primaryPanel = await screen.findByTestId("history-primary-playback");
+  const secondaryPanel = screen.getByTestId("history-secondary-playback-202");
+
+  expect(within(primaryPanel).getByTestId("history-channel-anchor-101")).toHaveTextContent(
+    DEFAULT_ANCHOR,
+  );
+  expect(within(secondaryPanel).getByTestId("history-channel-anchor-202")).toHaveTextContent(
+    DEFAULT_ANCHOR,
+  );
+  expect(within(primaryPanel).getByLabelText("Primary history video")).toHaveAttribute(
+    "data-camera-id",
+    "101",
+  );
+  expect(within(secondaryPanel).getByLabelText("History video Camera 202")).toHaveAttribute(
+    "data-camera-id",
+    "202",
+  );
+});
+
+test("surfaces per-channel gap, no-overlay, and unaligned states without hiding other channels", async () => {
+  const workspace = createHistoryWorkspace({
+    media: [
+      createMedia(101, "primary"),
+      createMedia(202, "tile", { status: "gap" }),
+      createMedia(303, "tile"),
+      createMedia(404, "tile"),
+    ],
+    overlays: [createOverlay(101), createOverlay(404, "unaligned")],
+    secondary_channels: [
+      createChannel(202, "tile", {
+        anchor_label: "Recording gap",
+        channel_state: "gap",
+        media: createMedia(202, "tile", { status: "gap" }),
+        overlay_state: "ready",
+        recording_state: "gap",
+      }),
+      createChannel(303, "tile", {
+        anchor_label: "Overlay unavailable",
+        channel_state: "no_overlay",
+        overlay_state: "no_overlay",
+      }),
+      createChannel(404, "tile", {
+        anchor_label: "Overlay unaligned",
+        overlay_state: "unaligned",
+      }),
+    ],
+    selection: {
+      ...createHistoryWorkspace().selection,
+      camera_ids: [101, 202, 303, 404],
+    },
+    timelines: [
+      createTimeline(101, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(202, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(303, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(404, createHistoryWorkspace().timelines[0]?.items ?? []),
+    ],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(workspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  const gapPanel = await screen.findByTestId("history-secondary-playback-202");
+  const noOverlayPanel = screen.getByTestId("history-secondary-playback-303");
+  const unalignedPanel = screen.getByTestId("history-secondary-playback-404");
+
+  expect(within(gapPanel).getByText("Recording gap at the shared anchor.")).toBeInTheDocument();
+  expect(within(noOverlayPanel).getByText("Overlay unavailable at the shared anchor.")).toBeInTheDocument();
+  expect(
+    within(unalignedPanel).getByText("Overlay exists but is unaligned at the shared anchor."),
+  ).toBeInTheDocument();
+  expect(noOverlayPanel).toBeInTheDocument();
+  expect(unalignedPanel).toBeInTheDocument();
+});
+
+test("renders degraded recording separately from unaligned overlay", async () => {
+  const workspace = createHistoryWorkspace({
+    media: [createMedia(101, "primary"), createMedia(202, "tile", { status: "degraded" })],
+    overlays: [createOverlay(101), createOverlay(202, "unaligned")],
+    secondary_channels: [
+      createChannel(202, "tile", {
+        anchor_label: "Recording degraded and overlay unaligned",
+        channel_state: "degraded",
+        media: createMedia(202, "tile", { status: "degraded" }),
+        overlay_state: "unaligned",
+        recording_state: "degraded",
+      }),
+    ],
+    selection: {
+      ...createHistoryWorkspace().selection,
+      camera_ids: [101, 202],
+    },
+    timelines: [
+      createTimeline(101, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(202, [
+        {
+          end_timestamp: WINDOW_END,
+          kind: "degraded_segment",
+          label: "Recording degraded",
+          start_timestamp: WINDOW_START,
+        },
+      ]),
+    ],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(workspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  const degradedPanel = await screen.findByTestId("history-secondary-playback-202");
+
+  expect(within(degradedPanel).getByText("Recording degraded at the shared anchor.")).toBeInTheDocument();
+  expect(within(degradedPanel).getByText("Overlay exists but is unaligned at the shared anchor.")).toBeInTheDocument();
+});
