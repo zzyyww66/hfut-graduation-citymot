@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import math
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from apps.api.db.models import RecordingSegment
 from apps.api.history.provider import get_history_media_provider
 from apps.api.platform_contract import PHASE_ONE_TRACKING_BASELINE
 from apps.api.settings import get_settings
@@ -106,6 +109,64 @@ def _probe_frame_timestamps_ms(*, playlist_path: Path) -> list[int]:
     return [max(int(round((timestamp - first_timestamp) * 1000.0)), 0) for timestamp in raw_timestamps]
 
 
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _resolve_effective_covered_media_start(
+    *,
+    db: Session,
+    camera_id: int,
+    stream_session_id: int | None,
+    window_start: datetime,
+    window_end: datetime,
+) -> datetime:
+    normalized_window_start = _normalize_utc(window_start)
+    normalized_window_end = _normalize_utc(window_end)
+
+    statement = (
+        select(RecordingSegment)
+        .where(
+            RecordingSegment.camera_id == camera_id,
+            RecordingSegment.status == "finalized",
+            RecordingSegment.integrity_flag == "ok",
+            RecordingSegment.frame_count > 0,
+            RecordingSegment.start_timestamp < normalized_window_end,
+            RecordingSegment.end_timestamp > normalized_window_start,
+        )
+        .order_by(
+            RecordingSegment.start_timestamp.asc(),
+            RecordingSegment.segment_index.asc(),
+            RecordingSegment.id.asc(),
+        )
+    )
+    if stream_session_id is not None:
+        statement = statement.where(RecordingSegment.stream_session_id == stream_session_id)
+
+    earliest_frame_start: datetime | None = None
+    for segment in db.scalars(statement).all():
+        segment_start = _normalize_utc(segment.start_timestamp)
+        segment_end = _normalize_utc(segment.end_timestamp)
+        overlap_start = max(segment_start, normalized_window_start)
+        overlap_end = min(segment_end, normalized_window_end)
+        if overlap_start >= overlap_end:
+            continue
+
+        fps = max(float(segment.fps), 1e-6)
+        frame_count = max(int(segment.frame_count), 1)
+        first_frame_index = min(
+            max(int(math.ceil((overlap_start - segment_start).total_seconds() * fps)), 0),
+            frame_count - 1,
+        )
+        first_frame_start = segment_start + timedelta(seconds=first_frame_index / fps)
+        if earliest_frame_start is None or first_frame_start < earliest_frame_start:
+            earliest_frame_start = first_frame_start
+
+    return normalized_window_start if earliest_frame_start is None else max(earliest_frame_start, normalized_window_start)
+
+
 def run_offline_reanalysis_job(
     *,
     db: Session,
@@ -119,7 +180,7 @@ def run_offline_reanalysis_job(
     baseline = dict(PHASE_ONE_TRACKING_BASELINE)
     tracker_config_path = _resolve_frozen_tracker_config_path()
     provider = get_history_media_provider()
-    materialization_stream_session_id = None
+    materialization_stream_session_id = stream_session_id
     try:
         provider_state = provider.materialize_window(
             db,
@@ -141,7 +202,7 @@ def run_offline_reanalysis_job(
         )
     except Exception as error:
         raise RunnerPreparationError(f"Failed to materialize history media window: {error}") from error
-    frame_timestamps_ms = _probe_frame_timestamps_ms(playlist_path=playlist_path)
+    base_frame_timestamps_ms = _probe_frame_timestamps_ms(playlist_path=playlist_path)
 
     analysis_root = get_settings().analysis_jobs_root / str(target_result_version_id) / str(camera_id)
     frames_root = analysis_root / "frames"
@@ -169,10 +230,30 @@ def run_offline_reanalysis_job(
             f"ffmpeg extraction failed with exit code {error.returncode}"
         ) from error
     extracted_frame_paths = sorted(frames_root.glob("*.jpg"))
-    if len(extracted_frame_paths) != len(frame_timestamps_ms):
+    if len(extracted_frame_paths) != len(base_frame_timestamps_ms):
         raise RunnerPreparationError(
             "Extracted frame count does not match probed history media timing for offline reanalysis"
         )
+    resolved_stream_session_id = stream_session_id or provider_state.stream_session_id
+    if resolved_stream_session_id is None:
+        raise RunnerPreparationError(
+            f"History media provider did not resolve a stream session for camera {camera_id}"
+        )
+    effective_media_start = _resolve_effective_covered_media_start(
+        db=db,
+        camera_id=camera_id,
+        stream_session_id=int(resolved_stream_session_id),
+        window_start=window_start,
+        window_end=window_end,
+    )
+    leading_gap_offset_ms = max(
+        int(round((_normalize_utc(effective_media_start) - _normalize_utc(window_start)).total_seconds() * 1000.0)),
+        0,
+    )
+    frame_timestamps_ms = [
+        leading_gap_offset_ms + frame_timestamp_ms
+        for frame_timestamp_ms in base_frame_timestamps_ms
+    ]
 
     with tempfile.TemporaryDirectory(prefix=f"phase8-offline-reanalysis-{camera_id}-") as run_root:
         try:
@@ -263,12 +344,6 @@ def run_offline_reanalysis_job(
                 ],
                 events=[],
             )
-        )
-
-    resolved_stream_session_id = stream_session_id or provider_state.stream_session_id
-    if resolved_stream_session_id is None:
-        raise RunnerPreparationError(
-            f"History media provider did not resolve a stream session for camera {camera_id}"
         )
 
     return [

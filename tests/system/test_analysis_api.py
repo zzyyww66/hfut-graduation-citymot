@@ -7,11 +7,12 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 
 from apps.api.analysis import runner as analysis_runner
 from apps.api.analysis import worker as analysis_worker
 from apps.api.analysis.worker import recover_stale_analysis_jobs, run_analysis_queue_once
-from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, StreamSession
+from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal
 from tests.system.test_history_api import HISTORY_ANCHOR_AT, HISTORY_BASE, _format_api_datetime, seed_history_window
 from tests.system.test_realtime_api import build_operator_client
@@ -642,6 +643,11 @@ def test_runner_uses_frozen_platform_baseline_contract(
         "get_settings",
         lambda: SimpleNamespace(analysis_jobs_root=tmp_path / "analysis-jobs"),
     )
+    monkeypatch.setattr(
+        analysis_runner,
+        "_resolve_effective_covered_media_start",
+        lambda **_kwargs: HISTORY_BASE,
+    )
     monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "detector", "detector-frozen")
     monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "reid", "reid-frozen")
     monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "tracker", "tracker-frozen")
@@ -723,6 +729,11 @@ def test_runner_preserves_source_frame_timestamps_and_empty_frames(
         "get_settings",
         lambda: SimpleNamespace(analysis_jobs_root=tmp_path / "analysis-jobs"),
     )
+    monkeypatch.setattr(
+        analysis_runner,
+        "_resolve_effective_covered_media_start",
+        lambda **_kwargs: HISTORY_BASE,
+    )
     monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "tracker_config", str(tracker_config))
     monkeypatch.setattr(analysis_runner.subprocess, "run", fake_subprocess_run)
 
@@ -743,6 +754,170 @@ def test_runner_preserves_source_frame_timestamps_and_empty_frames(
     assert batches[0].frames[0].tracks == []
     assert batches[0].frames[1].tracks[0]["track_id"] == 7
     assert batches[0].frames[2].tracks == []
+
+
+def test_runner_threads_resolved_stream_session_id_through_provider_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    tracker_config = tmp_path / "tracker.yaml"
+    tracker_config.write_text("track_thresh: 0.5\n", encoding="utf-8")
+    playlist_path = tmp_path / "index.m3u8"
+    playlist_path.write_text("#EXTM3U\n", encoding="utf-8")
+    provider_calls: list[tuple[str, int | None]] = []
+
+    class FakeHistoryProvider:
+        def materialize_window(self, *_args, stream_session_id: int | None, **_kwargs):
+            provider_calls.append(("materialize_window", stream_session_id))
+            return SimpleNamespace(stream_session_id=stream_session_id)
+
+        def resolve_asset_path(self, *_args, stream_session_id: int | None, **_kwargs):
+            provider_calls.append(("resolve_asset_path", stream_session_id))
+            return playlist_path
+
+    def fake_subprocess_run(args, **_kwargs):
+        command = [str(token) for token in args]
+        if command[0] == "ffprobe":
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=0,
+                stdout="0.000000\n",
+                stderr="",
+            )
+        if command[0] == "ffmpeg":
+            frames_root = Path(command[-1]).parent
+            frames_root.mkdir(parents=True, exist_ok=True)
+            (frames_root / "000001.jpg").write_bytes(b"jpeg")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        if command[:5] == ["uv", "run", "python", "-m", "boxmot.engine.cli"]:
+            run_root = Path(command[command.index("--project") + 1])
+            labels_dir = run_root / "offline-reanalysis" / "labels"
+            labels_dir.mkdir(parents=True, exist_ok=True)
+            (labels_dir / "result.txt").write_text("1,7,10,20,30,40,0.95,0\n", encoding="utf-8")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected subprocess command: {command}")
+
+    monkeypatch.setattr(analysis_runner, "get_history_media_provider", lambda: FakeHistoryProvider())
+    monkeypatch.setattr(
+        analysis_runner,
+        "get_settings",
+        lambda: SimpleNamespace(analysis_jobs_root=tmp_path / "analysis-jobs"),
+    )
+    monkeypatch.setattr(
+        analysis_runner,
+        "_resolve_effective_covered_media_start",
+        lambda **_kwargs: HISTORY_BASE,
+    )
+    monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "tracker_config", str(tracker_config))
+    monkeypatch.setattr(analysis_runner.subprocess, "run", fake_subprocess_run)
+
+    with SessionLocal() as session:
+        batches = analysis_runner.run_offline_reanalysis_job(
+            db=session,
+            camera_id=19,
+            camera_slug="demo-19",
+            stream_session_id=4321,
+            window_start=HISTORY_BASE,
+            window_end=HISTORY_BASE + timedelta(milliseconds=40),
+            target_result_version_id=987,
+        )
+
+    assert provider_calls == [
+        ("materialize_window", 4321),
+        ("resolve_asset_path", 4321),
+    ]
+    assert batches[0].stream_session_id == 4321
+
+
+def test_runner_offsets_frame_timestamps_when_window_starts_before_history_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    del client
+    tracker_config = tmp_path / "tracker.yaml"
+    tracker_config.write_text("track_thresh: 0.5\n", encoding="utf-8")
+    playlist_path = tmp_path / "index.m3u8"
+    playlist_path.write_text("#EXTM3U\n", encoding="utf-8")
+
+    with SessionLocal() as session:
+        existing_segments = session.scalars(
+            select(RecordingSegment).where(RecordingSegment.camera_id == camera_id)
+        ).all()
+        for segment in existing_segments:
+            session.delete(segment)
+        session.flush()
+        session.add(
+            RecordingSegment(
+                camera_id=camera_id,
+                stream_session_id=stream_session_id,
+                segment_index=0,
+                start_timestamp=HISTORY_BASE + timedelta(seconds=2),
+                end_timestamp=HISTORY_BASE + timedelta(seconds=4),
+                local_path=str(tmp_path / "segment-000000"),
+                container="jpeg_sequence",
+                codec="jpeg",
+                fps=25.0,
+                frame_count=50,
+                duration_seconds=2.0,
+                status="finalized",
+                integrity_flag="ok",
+            )
+        )
+        session.commit()
+
+    class FakeHistoryProvider:
+        def materialize_window(self, *_args, **_kwargs):
+            return SimpleNamespace(stream_session_id=stream_session_id)
+
+        def resolve_asset_path(self, *_args, **_kwargs):
+            return playlist_path
+
+    def fake_subprocess_run(args, **_kwargs):
+        command = [str(token) for token in args]
+        if command[0] == "ffprobe":
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=0,
+                stdout="0.000000\n0.040000\n",
+                stderr="",
+            )
+        if command[0] == "ffmpeg":
+            frames_root = Path(command[-1]).parent
+            frames_root.mkdir(parents=True, exist_ok=True)
+            for frame_index in range(1, 3):
+                (frames_root / f"{frame_index:06d}.jpg").write_bytes(b"jpeg")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        if command[:5] == ["uv", "run", "python", "-m", "boxmot.engine.cli"]:
+            run_root = Path(command[command.index("--project") + 1])
+            labels_dir = run_root / "offline-reanalysis" / "labels"
+            labels_dir.mkdir(parents=True, exist_ok=True)
+            (labels_dir / "result.txt").write_text("1,7,10,20,30,40,0.95,0\n", encoding="utf-8")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected subprocess command: {command}")
+
+    monkeypatch.setattr(analysis_runner, "get_history_media_provider", lambda: FakeHistoryProvider())
+    monkeypatch.setattr(
+        analysis_runner,
+        "get_settings",
+        lambda: SimpleNamespace(analysis_jobs_root=tmp_path / "analysis-jobs"),
+    )
+    monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "tracker_config", str(tracker_config))
+    monkeypatch.setattr(analysis_runner.subprocess, "run", fake_subprocess_run)
+
+    with SessionLocal() as session:
+        batches = analysis_runner.run_offline_reanalysis_job(
+            db=session,
+            camera_id=camera_id,
+            camera_slug="demo-01",
+            stream_session_id=stream_session_id,
+            window_start=HISTORY_BASE,
+            window_end=HISTORY_BASE + timedelta(seconds=4),
+            target_result_version_id=432,
+        )
+
+    assert len(batches) == 1
+    assert [frame.frame_timestamp_ms for frame in batches[0].frames] == [2000, 2040]
 
 
 def test_runner_returns_covered_empty_batches_when_tracker_emits_no_labels(
@@ -787,6 +962,11 @@ def test_runner_returns_covered_empty_batches_when_tracker_emits_no_labels(
         analysis_runner,
         "get_settings",
         lambda: SimpleNamespace(analysis_jobs_root=tmp_path / "analysis-jobs"),
+    )
+    monkeypatch.setattr(
+        analysis_runner,
+        "_resolve_effective_covered_media_start",
+        lambda **_kwargs: HISTORY_BASE,
     )
     monkeypatch.setitem(analysis_runner.PHASE_ONE_TRACKING_BASELINE, "tracker_config", str(tracker_config))
     monkeypatch.setattr(analysis_runner.subprocess, "run", fake_subprocess_run)
