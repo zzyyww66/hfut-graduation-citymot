@@ -2,13 +2,21 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { HistoryDetailSummary } from "../history/HistoryDetailSummary";
+import { HistoryExportPanel } from "../history/HistoryExportPanel";
 import {
   HistoryPlaybackCard,
   HistoryPlaybackPanel,
 } from "../history/HistoryPlaybackPanel";
 import { HistorySelectionBar } from "../history/HistorySelectionBar";
-import { getHistoryWorkspace } from "../history/historyApi";
+import {
+  createHistoryExport,
+  downloadHistoryExportAsset,
+  getHistoryExport,
+  getHistoryWorkspace,
+} from "../history/historyApi";
 import type {
+  HistoryExportJob,
+  HistoryExportKind,
   HistoryReplayMode,
   HistoryWorkspaceSnapshot,
 } from "../history/types";
@@ -24,6 +32,16 @@ type HistoryWorkspaceRequest = {
   resultVersionId?: number | null;
 };
 
+type HistoryExportState = {
+  isBusy: boolean;
+  message: string | null;
+  tone: "neutral" | "success" | "error";
+};
+
+type HistoryExportStateMap = Record<HistoryExportKind, HistoryExportState>;
+
+const HISTORY_EXPORT_POLL_INTERVAL_MS = 1_000;
+
 function parsePositiveInt(value: string | null) {
   if (value === null) {
     return null;
@@ -37,6 +55,10 @@ function formatErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : "Failed to load history workspace.";
 }
 
+function formatExportErrorMessage(error: unknown) {
+  return error instanceof Error ? error.message : "Failed to export history evidence.";
+}
+
 function getReplayMode(cameraIds: number[]): HistoryReplayMode {
   return cameraIds.length > 1 ? "synchronized" : "single";
 }
@@ -48,6 +70,46 @@ function getOverlayByCameraId(
   return workspace.overlays.find((overlay) => overlay.camera_id === cameraId) ?? null;
 }
 
+function createEmptyExportState(): HistoryExportStateMap {
+  return {
+    clip: {
+      isBusy: false,
+      message: null,
+      tone: "neutral",
+    },
+    snapshot: {
+      isBusy: false,
+      message: null,
+      tone: "neutral",
+    },
+  };
+}
+
+function isHistoryExportPending(status: HistoryExportJob["status"]) {
+  return status === "pending" || status === "processing";
+}
+
+function getExportProgressMessage(
+  kind: HistoryExportKind,
+  status: HistoryExportJob["status"],
+) {
+  if (status === "processing") {
+    return kind === "snapshot"
+      ? "Rendering snapshot export..."
+      : "Rendering clip export...";
+  }
+
+  return kind === "snapshot"
+    ? "Preparing snapshot export..."
+    : "Preparing clip export...";
+}
+
+function delayExportPoll(milliseconds: number) {
+  return new Promise<void>((resolve) => {
+    window.setTimeout(resolve, milliseconds);
+  });
+}
+
 export function HistoryPage({ accessToken }: HistoryPageProps) {
   const [searchParams] = useSearchParams();
   const requestedCameraId = parsePositiveInt(searchParams.get("camera_id"));
@@ -55,9 +117,35 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
 
   const [workspace, setWorkspace] = useState<HistoryWorkspaceSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [exportStates, setExportStates] = useState<HistoryExportStateMap>(
+    createEmptyExportState,
+  );
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [replayMode, setReplayMode] = useState<HistoryReplayMode>("single");
   const requestSequenceRef = useRef(0);
+  const exportSequenceRef = useRef<Record<HistoryExportKind, number>>({
+    clip: 0,
+    snapshot: 0,
+  });
+
+  const updateExportState = useCallback(
+    (kind: HistoryExportKind, nextState: Partial<HistoryExportState>) => {
+      setExportStates((currentState) => ({
+        ...currentState,
+        [kind]: {
+          ...currentState[kind],
+          ...nextState,
+        },
+      }));
+    },
+    [],
+  );
+
+  const isCurrentExportRequest = useCallback(
+    (kind: HistoryExportKind, requestId: number) =>
+      exportSequenceRef.current[kind] === requestId,
+    [],
+  );
 
   const loadWorkspace = useCallback(
     async (request: HistoryWorkspaceRequest, options?: { clearWorkspace?: boolean }) => {
@@ -111,6 +199,52 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
     );
   }, [loadWorkspace, requestedAnchorAt, requestedCameraId]);
 
+  useEffect(() => {
+    setExportStates(createEmptyExportState());
+  }, [
+    workspace?.selection.anchor_at,
+    workspace?.selection.camera_ids,
+    workspace?.selection.primary_camera_id,
+    workspace?.selection.result_version_id,
+  ]);
+
+  const waitForHistoryExport = useCallback(
+    async (
+      kind: HistoryExportKind,
+      initialJob: HistoryExportJob,
+      requestId: number,
+    ) => {
+      let currentJob = initialJob;
+
+      while (isHistoryExportPending(currentJob.status)) {
+        updateExportState(kind, {
+          isBusy: true,
+          message: getExportProgressMessage(kind, currentJob.status),
+          tone: "neutral",
+        });
+
+        currentJob = await getHistoryExport(accessToken, currentJob.id);
+
+        if (!isCurrentExportRequest(kind, requestId)) {
+          return null;
+        }
+
+        if (!isHistoryExportPending(currentJob.status)) {
+          return currentJob;
+        }
+
+        await delayExportPoll(HISTORY_EXPORT_POLL_INTERVAL_MS);
+
+        if (!isCurrentExportRequest(kind, requestId)) {
+          return null;
+        }
+      }
+
+      return currentJob;
+    },
+    [accessToken, isCurrentExportRequest, updateExportState],
+  );
+
   const handleAnchorChange = useCallback(
     (anchorAt: string) => {
       if (workspace === null || anchorAt === workspace.selection.anchor_at) {
@@ -141,6 +275,94 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
       });
     },
     [loadWorkspace, workspace],
+  );
+
+  const handleExport = useCallback(
+    async (kind: HistoryExportKind) => {
+      if (workspace === null) {
+        return;
+      }
+
+      const requestId = exportSequenceRef.current[kind] + 1;
+      exportSequenceRef.current[kind] = requestId;
+
+      updateExportState(kind, {
+        isBusy: true,
+        message: getExportProgressMessage(kind, "pending"),
+        tone: "neutral",
+      });
+
+      try {
+        const createdJob = await createHistoryExport(accessToken, {
+          anchor_at: workspace.selection.anchor_at,
+          camera_ids: workspace.selection.camera_ids,
+          export_kind: kind,
+          include_overlays: true,
+          primary_camera_id: workspace.selection.primary_camera_id,
+          result_version_id: workspace.selection.result_version_id,
+          window_end: workspace.selection.window_end,
+          window_start: workspace.selection.window_start,
+        });
+
+        if (!isCurrentExportRequest(kind, requestId)) {
+          return;
+        }
+
+        const settledJob = await waitForHistoryExport(kind, createdJob, requestId);
+
+        if (settledJob === null || !isCurrentExportRequest(kind, requestId)) {
+          return;
+        }
+
+        if (settledJob.status === "failed") {
+          updateExportState(kind, {
+            isBusy: false,
+            message:
+              settledJob.failure_reason ?? "History export could not be completed.",
+            tone: "error",
+          });
+          return;
+        }
+
+        if (settledJob.status !== "ready" || settledJob.asset === null) {
+          updateExportState(kind, {
+            isBusy: false,
+            message: "History export finished without a downloadable asset.",
+            tone: "error",
+          });
+          return;
+        }
+
+        updateExportState(kind, {
+          isBusy: true,
+          message: `Downloading ${settledJob.asset.file_name}...`,
+          tone: "neutral",
+        });
+
+        await downloadHistoryExportAsset(accessToken, settledJob.id, settledJob.asset);
+
+        if (!isCurrentExportRequest(kind, requestId)) {
+          return;
+        }
+
+        updateExportState(kind, {
+          isBusy: false,
+          message: `${settledJob.asset.file_name} ready`,
+          tone: "success",
+        });
+      } catch (exportError: unknown) {
+        if (!isCurrentExportRequest(kind, requestId)) {
+          return;
+        }
+
+        updateExportState(kind, {
+          isBusy: false,
+          message: formatExportErrorMessage(exportError),
+          tone: "error",
+        });
+      }
+    },
+    [accessToken, isCurrentExportRequest, updateExportState, waitForHistoryExport, workspace],
   );
 
   const handleReplayModeChange = useCallback(
@@ -316,6 +538,13 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
             detailSummary={workspace.detail_summary}
             exportCapabilities={workspace.export_capabilities}
             serverTime={workspace.server_time}
+          />
+          <HistoryExportPanel
+            exportCapabilities={workspace.export_capabilities}
+            exportStates={exportStates}
+            onExport={handleExport}
+            primaryCameraId={workspace.selection.primary_camera_id}
+            primaryCameraName={workspace.detail_summary.primary_camera_name}
           />
         </aside>
       </div>

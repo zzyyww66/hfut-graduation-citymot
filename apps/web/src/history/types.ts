@@ -1,4 +1,6 @@
 export type HistoryReplayMode = "single" | "synchronized";
+export type HistoryExportKind = "snapshot" | "clip";
+export type HistoryExportStatus = "pending" | "processing" | "ready" | "failed";
 
 export type HistoryMediaDescriptor = {
   camera_id: number;
@@ -99,9 +101,39 @@ export type HistoryWorkspaceSnapshot = {
   timelines: HistoryTimeline[];
   overlays: HistoryOverlay[];
   media: HistoryMediaDescriptor[];
-  export_capabilities: {
-    snapshot: boolean;
-    clip: boolean;
-  };
+  export_capabilities: HistoryExportCapabilities;
   server_time: string;
+};
+
+export type HistoryExportCapabilities = {
+  snapshot: boolean;
+  clip: boolean;
+};
+
+export type HistoryExportRequest = {
+  export_kind: HistoryExportKind;
+  primary_camera_id: number;
+  camera_ids: number[];
+  anchor_at: string;
+  window_start: string;
+  window_end: string;
+  include_overlays: boolean;
+  result_version_id: number | null;
+};
+
+export type HistoryExportAsset = {
+  file_name: string;
+  content_type: string;
+  file_size_bytes: number;
+  expires_at: string | null;
+};
+
+export type HistoryExportJob = {
+  id: number;
+  export_kind: HistoryExportKind;
+  status: HistoryExportStatus;
+  failure_reason: string | null;
+  asset: HistoryExportAsset | null;
+  created_at: string;
+  updated_at: string;
 };

@@ -4,6 +4,8 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import { resetApiRuntimeConfigForTests } from "../lib/api";
 import type {
+  HistoryExportAsset,
+  HistoryExportJob,
   HistoryMediaDescriptor,
   HistoryOverlay,
   HistoryTimeline,
@@ -229,6 +231,36 @@ function createHistoryWorkspace(
   };
 }
 
+function createExportAsset(
+  fileName: string,
+  contentType: string,
+  overrides: Partial<HistoryExportAsset> = {},
+): HistoryExportAsset {
+  return {
+    content_type: contentType,
+    expires_at: "2026-03-30T08:10:00Z",
+    file_name: fileName,
+    file_size_bytes: 4096,
+    ...overrides,
+  };
+}
+
+function createExportJob(
+  exportKind: HistoryExportJob["export_kind"],
+  overrides: Partial<HistoryExportJob> = {},
+): HistoryExportJob {
+  return {
+    asset: null,
+    created_at: DEFAULT_ANCHOR,
+    export_kind: exportKind,
+    failure_reason: null,
+    id: 71,
+    status: "pending",
+    updated_at: DEFAULT_ANCHOR,
+    ...overrides,
+  };
+}
+
 function createDeferredPromise<T>() {
   let resolvePromise: ((value: T | PromiseLike<T>) => void) | undefined;
   let rejectPromise: ((reason?: unknown) => void) | undefined;
@@ -248,6 +280,49 @@ function createDeferredPromise<T>() {
   };
 }
 
+function installDownloadStubs() {
+  const originalCreateObjectUrl = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+  const originalRevokeObjectUrl = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+  const createObjectURL = vi.fn(() => "blob:history-export");
+  const revokeObjectURL = vi.fn();
+
+  Object.defineProperty(URL, "createObjectURL", {
+    configurable: true,
+    value: createObjectURL,
+    writable: true,
+  });
+  Object.defineProperty(URL, "revokeObjectURL", {
+    configurable: true,
+    value: revokeObjectURL,
+    writable: true,
+  });
+
+  const anchorClick = vi
+    .spyOn(HTMLAnchorElement.prototype, "click")
+    .mockImplementation(() => {});
+
+  return {
+    anchorClick,
+    createObjectURL,
+    restore() {
+      anchorClick.mockRestore();
+
+      if (originalCreateObjectUrl === undefined) {
+        Reflect.deleteProperty(URL, "createObjectURL");
+      } else {
+        Object.defineProperty(URL, "createObjectURL", originalCreateObjectUrl);
+      }
+
+      if (originalRevokeObjectUrl === undefined) {
+        Reflect.deleteProperty(URL, "revokeObjectURL");
+      } else {
+        Object.defineProperty(URL, "revokeObjectURL", originalRevokeObjectUrl);
+      }
+    },
+    revokeObjectURL,
+  };
+}
+
 function renderHistoryPage(initialEntry: string) {
   render(
     <MemoryRouter initialEntries={[initialEntry]}>
@@ -262,6 +337,7 @@ function renderHistoryPage(initialEntry: string) {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   resetApiRuntimeConfigForTests();
 });
@@ -643,6 +719,342 @@ test("promoting a secondary camera keeps the shared anchor unchanged", async () 
       name: "Camera 202",
     }),
   ).toBeInTheDocument();
+});
+
+test("exports a snapshot by creating a job, polling until ready, and downloading the asset", async () => {
+  const workspace = createHistoryWorkspace();
+  const pollResponses = [
+    createExportJob("snapshot", { id: 81, status: "processing" }),
+    createExportJob("snapshot", {
+      asset: createExportAsset("snapshot.jpg", "image/jpeg"),
+      id: 81,
+      status: "ready",
+      updated_at: SHIFTED_ANCHOR,
+    }),
+  ];
+  const createPayloads: Array<Record<string, unknown>> = [];
+  const downloadStubs = installDownloadStubs();
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+      url.includes("camera_ids=101")
+    ) {
+      return jsonResponse(workspace);
+    }
+
+    if (url.endsWith("/history/exports") && init?.method === "POST") {
+      createPayloads.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+      return jsonResponse(createExportJob("snapshot", { id: 81 }), { status: 202 });
+    }
+
+    if (url.endsWith("/history/exports/81")) {
+      return jsonResponse(pollResponses.shift() ?? createExportJob("snapshot", { id: 81 }));
+    }
+
+    if (url.endsWith("/history/exports/81/asset")) {
+      return new Response("snapshot-bytes", {
+        headers: {
+          "Content-Type": "image/jpeg",
+        },
+        status: 200,
+      });
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  await screen.findByTestId("history-anchor");
+
+  fireEvent.click(screen.getByRole("button", { name: "Export snapshot" }));
+
+  await waitFor(() => {
+    expect(createPayloads).toHaveLength(1);
+  });
+
+  expect(createPayloads[0]).toMatchObject({
+    anchor_at: DEFAULT_ANCHOR,
+    camera_ids: [101],
+    export_kind: "snapshot",
+    include_overlays: true,
+    primary_camera_id: 101,
+    result_version_id: null,
+    window_end: WINDOW_END,
+    window_start: WINDOW_START,
+  });
+
+  await waitFor(() => {
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        input.toString().endsWith("/history/exports/81/asset"),
+      ),
+    ).toBe(true);
+  });
+  expect(await screen.findByText("snapshot.jpg ready")).toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledWith(
+    expect.stringContaining("/history/exports/81/asset"),
+    expect.objectContaining({
+      headers: expect.objectContaining({
+        Authorization: "Bearer phase7-token",
+      }),
+    }),
+  );
+  expect(downloadStubs.createObjectURL).toHaveBeenCalledTimes(1);
+  expect(downloadStubs.anchorClick).toHaveBeenCalledTimes(1);
+
+  downloadStubs.restore();
+});
+
+test("exports a clip by creating a job, polling until ready, and downloading the asset", async () => {
+  const workspace = createHistoryWorkspace();
+  const pollResponses = [
+    createExportJob("clip", { id: 82, status: "processing" }),
+    createExportJob("clip", {
+      asset: createExportAsset("clip.mp4", "video/mp4"),
+      id: 82,
+      status: "ready",
+      updated_at: SHIFTED_ANCHOR,
+    }),
+  ];
+  const createPayloads: Array<Record<string, unknown>> = [];
+  const downloadStubs = installDownloadStubs();
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+      url.includes("camera_ids=101")
+    ) {
+      return jsonResponse(workspace);
+    }
+
+    if (url.endsWith("/history/exports") && init?.method === "POST") {
+      createPayloads.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+      return jsonResponse(createExportJob("clip", { id: 82 }), { status: 202 });
+    }
+
+    if (url.endsWith("/history/exports/82")) {
+      return jsonResponse(pollResponses.shift() ?? createExportJob("clip", { id: 82 }));
+    }
+
+    if (url.endsWith("/history/exports/82/asset")) {
+      return new Response("clip-bytes", {
+        headers: {
+          "Content-Type": "video/mp4",
+        },
+        status: 200,
+      });
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  await screen.findByTestId("history-anchor");
+
+  fireEvent.click(screen.getByRole("button", { name: "Export clip" }));
+
+  await waitFor(() => {
+    expect(createPayloads).toHaveLength(1);
+  });
+
+  expect(createPayloads[0]).toMatchObject({
+    export_kind: "clip",
+    primary_camera_id: 101,
+  });
+
+  await waitFor(() => {
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        input.toString().endsWith("/history/exports/82/asset"),
+      ),
+    ).toBe(true);
+  });
+  expect(await screen.findByText("clip.mp4 ready")).toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledWith(
+    expect.stringContaining("/history/exports/82/asset"),
+    expect.objectContaining({
+      headers: expect.objectContaining({
+        Authorization: "Bearer phase7-token",
+      }),
+    }),
+  );
+  expect(downloadStubs.anchorClick).toHaveBeenCalledTimes(1);
+
+  downloadStubs.restore();
+});
+
+test("promoting a secondary camera changes the default export target", async () => {
+  const firstWorkspace = createHistoryWorkspace({
+    media: [createMedia(101, "primary"), createMedia(202, "tile")],
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [createChannel(202, "tile")],
+    selection: {
+      ...createHistoryWorkspace().selection,
+      camera_ids: [101, 202],
+    },
+    timelines: [
+      createTimeline(101, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(202, createHistoryWorkspace().timelines[0]?.items ?? []),
+    ],
+  });
+  const promotedWorkspace = createHistoryWorkspace({
+    detail_summary: {
+      ...firstWorkspace.detail_summary,
+      primary_camera_id: 202,
+      primary_camera_name: "Camera 202",
+    },
+    media: [createMedia(202, "primary"), createMedia(101, "tile")],
+    overlays: [createOverlay(202), createOverlay(101)],
+    primary_channel: createChannel(202, "primary", { focused: true }),
+    secondary_channels: [createChannel(101, "tile", { focused: false })],
+    selection: {
+      ...firstWorkspace.selection,
+      primary_camera_id: 202,
+    },
+    timelines: [
+      createTimeline(202, firstWorkspace.timelines[0]?.items ?? []),
+      createTimeline(101, firstWorkspace.timelines[0]?.items ?? []),
+    ],
+  });
+  const createPayloads: Array<Record<string, unknown>> = [];
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+      url.includes("camera_ids=101") &&
+      !url.includes("camera_ids=202")
+    ) {
+      return jsonResponse(firstWorkspace);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+      url.includes("camera_ids=101") &&
+      url.includes("camera_ids=202") &&
+      url.includes("primary_camera_id=202")
+    ) {
+      return jsonResponse(promotedWorkspace);
+    }
+
+    if (url.endsWith("/history/exports") && init?.method === "POST") {
+      createPayloads.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+      return jsonResponse(createExportJob("snapshot", {
+        asset: createExportAsset("snapshot.jpg", "image/jpeg"),
+        id: 83,
+        status: "ready",
+      }), { status: 202 });
+    }
+
+    if (url.endsWith("/history/exports/83/asset")) {
+      return new Response("snapshot-bytes", {
+        headers: {
+          "Content-Type": "image/jpeg",
+        },
+        status: 200,
+      });
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const downloadStubs = installDownloadStubs();
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Promote Camera 202 to primary replay" }),
+  );
+  expect(
+    await within(screen.getByTestId("history-primary-playback")).findByRole("heading", {
+      name: "Camera 202",
+    }),
+  ).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Export snapshot" }));
+
+  await waitFor(() => {
+    expect(createPayloads).toHaveLength(1);
+  });
+
+  expect(createPayloads[0]).toMatchObject({
+    camera_ids: [101, 202],
+    primary_camera_id: 202,
+  });
+  expect(downloadStubs.anchorClick).toHaveBeenCalledTimes(1);
+
+  downloadStubs.restore();
+});
+
+test("shows clip export failure reasons without clearing the workspace", async () => {
+  const workspace = createHistoryWorkspace();
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+      url.includes("camera_ids=101")
+    ) {
+      return jsonResponse(workspace);
+    }
+
+    if (url.endsWith("/history/exports") && init?.method === "POST") {
+      return jsonResponse(createExportJob("clip", { id: 84 }), { status: 202 });
+    }
+
+    if (url.endsWith("/history/exports/84")) {
+      return jsonResponse(
+        createExportJob("clip", {
+          failure_reason: "Renderer could not materialize the clip window.",
+          id: 84,
+          status: "failed",
+        }),
+      );
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  await screen.findByTestId("history-anchor");
+
+  fireEvent.click(screen.getByRole("button", { name: "Export clip" }));
+
+  expect(
+    await screen.findByText("Renderer could not materialize the clip window."),
+  ).toBeInTheDocument();
+  expect(screen.getByTestId("history-anchor")).toHaveTextContent(DEFAULT_ANCHOR);
+  expect(screen.getByTestId("history-primary-playback")).toBeInTheDocument();
 });
 
 test("renders aligned overlays in single-camera replay", async () => {
