@@ -18,6 +18,19 @@
 
 **Locked requirements:**
 
+- Phase 8 should use the existing `/history` workspace as the main product surface rather than introducing a second competing historical-analysis UI.
+- `/history` should remain the primary replay workspace and gain:
+  - result-version selection
+  - offline re-analysis launch controls
+  - analysis job status visibility
+  - structured track search entry points
+- User-triggered offline re-analysis in Phase 8 should be limited to the frozen platform baseline and should not expose free detector, ReID, tracker, or threshold editing.
+- The lightweight track detail page should show:
+  - camera and result-version identity
+  - start and end time
+  - duration
+  - a small set of representative frames
+  - a direct handoff back into `/history`
 - `/history` becomes the Phase 8 history-analysis workspace, not only the Phase 7 replay console.
 - Users can create offline re-analysis jobs from selected camera and time windows inside the platform.
 - Analysis jobs are queued, processed, and surfaced through stable API and UI contracts.
@@ -27,6 +40,39 @@
 - A lightweight track detail page exists and can hand off back into the same `/history` replay workspace.
 - The resulting contracts remain extendable for Phase 9 event-query flows and Phase 10 thesis/demo case-study flows.
 - `/history` supports version-aware historical replay rather than only the implicit realtime result view.
+- users can create offline re-analysis jobs from the platform
+- job state and progress are surfaced through stable contracts rather than shell output
+- successful offline jobs create selectable `offline_reanalysis` result versions
+- the history workspace can switch between realtime and offline result versions for the same selection
+- structured track search works inside the selected history context and chosen result version
+- failed jobs and missing-coverage states are shown explicitly and truthfully
+- validate camera and time-window requests against recording coverage
+- claim queued jobs safely
+- resolve candidate segments through Phase 4 recording queries
+- read historical media through existing provider boundaries rather than frontend-style local path guessing
+- run the frozen detector + tracker + ReID baseline
+- use the cumulative Phase 7 worktree as the baseline branch/worktree for Phase 8 development
+- extend the existing `/history` route rather than creating a second competing history route
+- build a dedicated analysis-job orchestration boundary rather than teaching the frontend to orchestrate worker execution directly
+- build lightweight track query and detail contracts on top of the existing result tables rather than forcing full `track_snapshots` persistence into this phase
+- the UI must distinguish:
+  - no such version
+  - version exists but has no coverage for the selected window
+  - version exists but is incomplete or degraded
+- search must distinguish no matching tracks from no result coverage
+- track detail must distinguish missing track identity from missing permission or missing version
+- deep links back into `/history` should degrade gracefully to the nearest valid anchor rather than producing an empty replay surface
+- Failure states must preserve:
+  - where the failure happened
+  - a user-visible failure reason
+  - enough run-level detail to diagnose worker issues
+- Manual acceptance should demonstrate:
+  - launching offline re-analysis from `/history`
+  - observing job progress
+  - selecting the produced offline result version
+  - searching tracks under that version
+  - opening a track detail page
+  - returning to `/history` near the same track
 - the delivered phase is not a script launcher, not a hidden admin tool, and not a second competing history product surface
 
 **Locked non-goals:**
@@ -39,8 +85,13 @@
 - Phase 9 event-rule configuration or statistics pages
 - Phase 10 algorithm-lab explanation, defense exports, or curated demo flow management
 - replacing offline re-analysis with manual shell scripts as the primary product workflow
+- letting workers write directly to ad hoc frontend-only tables instead of the existing result ingest/query boundary
+- introducing free detector, tracker, ReID, or threshold editing into the Phase 8 UI
 - silently falling back from an explicitly chosen offline result version to realtime
 - implementing track search without result-version awareness
+- treating lightweight track detail as justification for building a second replay page
+- silently absorbing Phase 9 event or statistics product surfaces into Phase 8
+- silently absorbing Phase 10 algorithm-lab or defense-export scope into Phase 8
 
 ## File Structure
 
@@ -59,11 +110,13 @@
 - Create `apps/api/analysis/schemas.py`
   Responsibility: request and response DTOs for job creation, list, detail, and run summaries.
 - Create `apps/api/analysis/runner.py`
-  Responsibility: pluggable offline re-analysis runner contract plus the default runner entry point.
+  Responsibility: pluggable offline re-analysis runner contract that resolves media through history-provider boundaries and executes the frozen baseline.
 - Create `apps/api/analysis/worker.py`
   Responsibility: recover stale leases, claim queued jobs, run the offline worker flow, and activate/deactivate result versions truthfully.
+- Create `apps/api/analysis/runtime.py`
+  Responsibility: own the background queue loop lifecycle and bridge the worker into FastAPI app startup/shutdown.
 - Create `apps/api/analysis/service.py`
-  Responsibility: create/list/get/process analysis jobs, manage leases and progress, and ingest offline results.
+  Responsibility: create/list/get analysis jobs, validate recording coverage, and build queue-facing job DTOs.
 
 ### Existing history and result boundaries
 
@@ -76,9 +129,11 @@
 - Modify `apps/api/history/service.py`
   Responsibility: include available result versions, selected result-version metadata, and recent job summaries in `/history/workspace`.
 - Create `apps/api/history/tracks.py`
-  Responsibility: search/detail queries, stable track-key encode/decode helpers, and representative-frame selection.
+  Responsibility: search/detail queries, stable track-key encode/decode helpers, representative-frame selection, trajectory summary, and graceful handoff anchor resolution.
 - Modify `apps/api/routes/history.py`
   Responsibility: expose analysis-job routes and track-search/detail routes under `/history`.
+- Modify `apps/api/main.py`
+  Responsibility: start and stop the Phase 8 analysis runtime alongside existing app lifecycle services.
 
 ### Frontend history workspace and detail flow
 
@@ -89,17 +144,19 @@
 - Create `apps/web/src/history/HistoryResultVersionPanel.tsx`
   Responsibility: version selector UI bound to the active `/history` context.
 - Create `apps/web/src/history/HistoryAnalysisJobsPanel.tsx`
-  Responsibility: job creation + recent job state display inside `/history`.
+  Responsibility: job creation + recent job state display inside `/history`, with links into a secondary job detail surface.
 - Create `apps/web/src/history/HistoryTrackSearchPanel.tsx`
   Responsibility: structured search form and result list inside `/history`.
 - Modify `apps/web/src/pages/HistoryPage.tsx`
   Responsibility: wire version/job/search state into the existing Phase 7 workspace.
+- Create `apps/web/src/pages/HistoryAnalysisJobDetailPage.tsx`
+  Responsibility: secondary job-detail surface under the history domain for deeper inspection of one analysis job.
 - Create `apps/web/src/pages/HistoryTrackDetailPage.tsx`
-  Responsibility: lightweight track-detail view with deep links back into `/history`.
+  Responsibility: lightweight track-detail view with trajectory summary, differentiated missing-state messaging, and deep links back into `/history`.
 - Modify `apps/web/src/routes.tsx`
-  Responsibility: add the protected Phase 8 track-detail route under the history domain.
+  Responsibility: add the protected Phase 8 job-detail and track-detail routes under the history domain.
 - Modify `apps/web/src/styles.css`
-  Responsibility: add focused styles for the new Phase 8 panels and detail page.
+  Responsibility: add focused styles for the new Phase 8 panels, job-detail page, and track-detail page.
 - Modify `apps/web/src/layout/AppShell.tsx`
   Responsibility: update history section copy now that Phase 8 is real.
 
@@ -116,11 +173,13 @@
 - Modify `tests/system/test_results_service.py`
   Responsibility: cover result-version listing helpers used by history and analysis.
 - Modify `apps/web/src/pages/HistoryPage.test.tsx`
-  Responsibility: assert version selector, job panel, and track search behavior.
+  Responsibility: assert version selector, job panel, secondary job-detail links, and track search behavior.
+- Create `apps/web/src/pages/HistoryAnalysisJobDetailPage.test.tsx`
+  Responsibility: assert deeper job inspection routing and rendering.
 - Create `apps/web/src/pages/HistoryTrackDetailPage.test.tsx`
-  Responsibility: assert detail loading and `/history` handoff links.
+  Responsibility: assert detail loading, trajectory summary, differentiated errors, and `/history` handoff links.
 - Modify `apps/web/src/App.test.tsx`
-  Responsibility: cover the new protected history detail route and updated copy.
+  Responsibility: cover the new protected history job/track detail routes and updated copy.
 
 ## Task 1: Add Phase 8 Persistence and Settings Foundations
 
@@ -149,6 +208,8 @@ def test_phase_eight_analysis_tables_are_registered() -> None:
     assert {"analysis_jobs", "analysis_job_runs"} <= set(Base.metadata.tables)
     assert "target_result_version_id" in AnalysisJob.__table__.c
     assert "requested_camera_ids" in AnalysisJob.__table__.c
+    assert "failure_stage" in AnalysisJob.__table__.c
+    assert "failure_stage" in AnalysisJobRun.__table__.c
 
 
 def test_phase_eight_migration_creates_analysis_tables(monkeypatch, tmp_path) -> None:
@@ -169,6 +230,7 @@ def test_phase_eight_migration_creates_analysis_tables(monkeypatch, tmp_path) ->
             "requested_camera_ids",
             "target_result_version_id",
             "progress_percent",
+            "failure_stage",
         } <= job_columns
     finally:
         engine.dispose()
@@ -244,6 +306,7 @@ class AnalysisJob(Base):
     requested_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     progress_percent: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    failure_stage: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -268,6 +331,7 @@ class AnalysisJobRun(Base):
     status: Mapped[str] = mapped_column(analysis_job_run_status_enum, nullable=False, index=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    failure_stage: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -337,7 +401,7 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("requested_by_user_id", sa.Integer(), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
         sa.Column("job_type", sa.Enum("offline_reanalysis", name="analysis_job_type", native_enum=False), nullable=False),
-        sa.Column("status", sa.Enum("queued", "processing", "succeeded", "failed", "cancelled", name="analysis_job_status", native_enum=False), nullable=False),
+        sa.Column("status", sa.Enum("queued", "processing", "succeeded", "failed", name="analysis_job_status", native_enum=False), nullable=False),
         sa.Column("primary_camera_id", sa.Integer(), sa.ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False),
         sa.Column("requested_camera_ids", sa.JSON(), nullable=False),
         sa.Column("requested_anchor_at", sa.DateTime(timezone=True), nullable=False),
@@ -348,6 +412,7 @@ def upgrade() -> None:
         sa.Column("requested_note", sa.String(length=255), nullable=True),
         sa.Column("progress_percent", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("failure_reason", sa.Text(), nullable=True),
+        sa.Column("failure_stage", sa.String(length=64), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
@@ -363,9 +428,10 @@ def upgrade() -> None:
         sa.Column("analysis_job_id", sa.Integer(), sa.ForeignKey("analysis_jobs.id", ondelete="CASCADE"), nullable=False),
         sa.Column("attempt_number", sa.Integer(), nullable=False),
         sa.Column("worker_id", sa.String(length=128), nullable=False),
-        sa.Column("status", sa.Enum("processing", "succeeded", "failed", "cancelled", name="analysis_job_run_status", native_enum=False), nullable=False),
+        sa.Column("status", sa.Enum("processing", "succeeded", "failed", name="analysis_job_run_status", native_enum=False), nullable=False),
         sa.Column("heartbeat_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("failure_reason", sa.Text(), nullable=True),
+        sa.Column("failure_stage", sa.String(length=64), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
@@ -444,21 +510,40 @@ def test_history_analysis_job_routes_create_list_and_read_jobs(monkeypatch, tmp_
     detail_response = client.get(f"/api/v1/history/analysis-jobs/{created_job['id']}", headers=headers)
     assert detail_response.status_code == 200
     assert detail_response.json()["id"] == created_job["id"]
+
+
+def test_history_analysis_job_create_rejects_windows_without_recording_coverage(monkeypatch, tmp_path) -> None:
+    client, headers, camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    response = client.post(
+        "/api/v1/history/analysis-jobs",
+        headers=headers,
+        json={
+            "primary_camera_id": camera_id,
+            "camera_ids": [camera_id],
+            "anchor_at": _format_api_datetime(HISTORY_ANCHOR_AT),
+            "window_start": _format_api_datetime(HISTORY_ANCHOR_AT - timedelta(seconds=6)),
+            "window_end": _format_api_datetime(HISTORY_ANCHOR_AT + timedelta(seconds=6)),
+        },
+    )
+
+    assert response.status_code == 422
+    assert "recording coverage" in response.json()["detail"].lower()
 ```
 
 - [ ] **Step 2: Run the job-API tests and confirm they fail**
 
-Run: `uv run pytest tests/system/test_analysis_api.py::test_history_analysis_job_routes_create_list_and_read_jobs -v`
+Run: `uv run pytest tests/system/test_analysis_api.py::test_history_analysis_job_routes_create_list_and_read_jobs tests/system/test_analysis_api.py::test_history_analysis_job_create_rejects_windows_without_recording_coverage -v`
 
-Expected: FAIL with `404 Not Found` for `/api/v1/history/analysis-jobs` or with missing-schema import errors.
+Expected: FAIL with `404 Not Found` for `/api/v1/history/analysis-jobs`, missing-schema import errors, or missing recording-coverage validation.
 
 - [ ] **Step 3: Implement the create/list/detail contract**
 
 ```python
 # apps/api/analysis/__init__.py
 ANALYSIS_JOB_TYPES = ("offline_reanalysis",)
-ANALYSIS_JOB_STATUSES = ("queued", "processing", "succeeded", "failed", "cancelled")
-ANALYSIS_JOB_RUN_STATUSES = ("processing", "succeeded", "failed", "cancelled")
+ANALYSIS_JOB_STATUSES = ("queued", "processing", "succeeded", "failed")
+ANALYSIS_JOB_RUN_STATUSES = ("processing", "succeeded", "failed")
 
 __all__ = [
     "ANALYSIS_JOB_RUN_STATUSES",
@@ -511,9 +596,10 @@ class AnalysisJobRunRead(BaseModel):
     id: int
     attempt_number: int
     worker_id: str
-    status: Literal["processing", "succeeded", "failed", "cancelled"]
+    status: Literal["processing", "succeeded", "failed"]
     heartbeat_at: datetime | None
     failure_reason: str | None
+    failure_stage: str | None
     started_at: datetime | None
     finished_at: datetime | None
 
@@ -521,7 +607,7 @@ class AnalysisJobRunRead(BaseModel):
 class AnalysisJobRead(BaseModel):
     id: int
     job_type: Literal["offline_reanalysis"]
-    status: Literal["queued", "processing", "succeeded", "failed", "cancelled"]
+    status: Literal["queued", "processing", "succeeded", "failed"]
     primary_camera_id: int
     camera_ids: list[int]
     anchor_at: datetime
@@ -529,6 +615,7 @@ class AnalysisJobRead(BaseModel):
     window_end: datetime
     progress_percent: int
     failure_reason: str | None
+    failure_stage: str | None
     requested_note: str | None
     base_result_version_id: int | None
     target_result_version: AnalysisResultVersionSummaryRead
@@ -547,6 +634,30 @@ from sqlalchemy.orm import Session
 
 from apps.api.analysis.schemas import AnalysisJobCreate, AnalysisJobRead, AnalysisJobRunRead, AnalysisResultVersionSummaryRead
 from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, Camera
+from apps.api.recordings.service import list_recording_segments
+
+
+def _require_recording_coverage(
+    db: Session,
+    *,
+    camera_ids: list[int],
+    window_start: datetime,
+    window_end: datetime,
+) -> None:
+    for camera_id in camera_ids:
+        segments = list_recording_segments(
+            db,
+            camera_id=camera_id,
+            start=window_start,
+            end=window_end,
+        )
+        usable_segments = [
+            segment
+            for segment in segments
+            if segment.status == "finalized" and segment.integrity_flag == "ok"
+        ]
+        if not usable_segments:
+            raise ValueError(f"Camera {camera_id} has no finalized recording coverage in the requested window")
 
 
 def create_analysis_job(db: Session, *, user_id: int, payload: AnalysisJobCreate) -> AnalysisJobRead:
@@ -555,6 +666,12 @@ def create_analysis_job(db: Session, *, user_id: int, payload: AnalysisJobCreate
     missing_camera_ids = [camera_id for camera_id in camera_ids if camera_id not in existing_camera_ids]
     if missing_camera_ids:
         raise ValueError(f"Camera {missing_camera_ids[0]} does not exist")
+    _require_recording_coverage(
+        db,
+        camera_ids=camera_ids,
+        window_start=payload.window_start,
+        window_end=payload.window_end,
+    )
 
     version_slug = f"offline-reanalysis-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
     target_version = AnalysisResultVersion(
@@ -579,6 +696,7 @@ def create_analysis_job(db: Session, *, user_id: int, payload: AnalysisJobCreate
         requested_note=payload.requested_note,
         progress_percent=0,
         failure_reason=None,
+        failure_stage=None,
     )
     db.add(job)
     db.commit()
@@ -621,6 +739,7 @@ def _job_to_read(db: Session, job: AnalysisJob) -> AnalysisJobRead:
         window_end=job.window_end,
         progress_percent=job.progress_percent,
         failure_reason=job.failure_reason,
+        failure_stage=job.failure_stage,
         requested_note=job.requested_note,
         base_result_version_id=job.base_result_version_id,
         target_result_version=AnalysisResultVersionSummaryRead(
@@ -640,6 +759,7 @@ def _job_to_read(db: Session, job: AnalysisJob) -> AnalysisJobRead:
                 status=run.status,
                 heartbeat_at=run.heartbeat_at,
                 failure_reason=run.failure_reason,
+                failure_stage=run.failure_stage,
                 started_at=run.started_at,
                 finished_at=run.finished_at,
             )
@@ -663,7 +783,7 @@ def post_analysis_job(
     try:
         return create_analysis_job(db, user_id=user.id, payload=payload)
     except ValueError as error:
-        raise _not_found(error) from error
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from error
 
 
 @router.get("/analysis-jobs", response_model=list[AnalysisJobRead])
@@ -688,9 +808,9 @@ def get_analysis_job_route(
 
 - [ ] **Step 4: Re-run the job-API test**
 
-Run: `uv run pytest tests/system/test_analysis_api.py::test_history_analysis_job_routes_create_list_and_read_jobs -v`
+Run: `uv run pytest tests/system/test_analysis_api.py::test_history_analysis_job_routes_create_list_and_read_jobs tests/system/test_analysis_api.py::test_history_analysis_job_create_rejects_windows_without_recording_coverage -v`
 
-Expected: PASS with a queued job returned from create/list/detail.
+Expected: PASS with a queued job returned from create/list/detail and invalid uncovered windows rejected explicitly.
 
 - [ ] **Step 5: Commit the job-API slice**
 
@@ -708,12 +828,14 @@ git commit -m "feat: add phase8 analysis job api"
 **Files:**
 - Create: `apps/api/analysis/runner.py`
 - Create: `apps/api/analysis/worker.py`
+- Create: `apps/api/analysis/runtime.py`
 - Modify: `apps/api/analysis/service.py`
 - Modify: `apps/api/results/schemas.py`
 - Modify: `apps/api/results/service.py`
 - Modify: `apps/api/history/schemas.py`
 - Modify: `apps/api/history/service.py`
 - Modify: `apps/api/routes/history.py`
+- Modify: `apps/api/main.py`
 - Modify: `tests/system/test_analysis_api.py`
 - Modify: `tests/system/test_history_api.py`
 - Modify: `tests/system/test_results_service.py`
@@ -724,7 +846,7 @@ git commit -m "feat: add phase8 analysis job api"
 from datetime import UTC, datetime, timedelta
 
 from apps.api.analysis import runner as analysis_runner
-from apps.api.analysis.worker import recover_stale_analysis_jobs
+from apps.api.analysis.worker import recover_stale_analysis_jobs, run_analysis_queue_once
 from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion
 
 
@@ -774,6 +896,8 @@ def test_history_analysis_job_background_worker_succeeds_and_activates_result_ve
     created_job = create_response.json()
     assert created_job["status"] == "queued"
 
+    assert run_analysis_queue_once(worker_id="phase8-test-worker") == 1
+
     detail_response = client.get(f"/api/v1/history/analysis-jobs/{created_job['id']}", headers=headers)
     assert detail_response.status_code == 200
     assert detail_response.json()["status"] == "succeeded"
@@ -790,7 +914,8 @@ def test_history_analysis_job_background_worker_succeeds_and_activates_result_ve
     )
     assert workspace_response.status_code == 200
     assert workspace_response.json()["selected_result_version"]["id"] == created_job["target_result_version"]["id"]
-    assert workspace_response.json()["selected_result_version"]["coverage_status"] == "covered"
+    assert workspace_response.json()["selected_result_version"]["availability_state"] == "covered"
+    assert workspace_response.json()["overlays"][0]["result_version_id"] == created_job["target_result_version"]["id"]
     assert workspace_response.json()["recent_analysis_jobs"][0]["status"] == "succeeded"
 
 
@@ -817,10 +942,13 @@ def test_failed_analysis_job_keeps_target_version_unselectable(monkeypatch, tmp_
     )
     created_job = create_response.json()
 
+    assert run_analysis_queue_once(worker_id="phase8-test-worker") == 1
+
     detail_response = client.get(f"/api/v1/history/analysis-jobs/{created_job['id']}", headers=headers)
     assert detail_response.status_code == 200
     assert detail_response.json()["status"] == "failed"
     assert detail_response.json()["failure_reason"] == "offline worker failed"
+    assert detail_response.json()["failure_stage"] == "tracker_execution"
 
     workspace_response = client.get(
         "/api/v1/history/workspace",
@@ -834,8 +962,8 @@ def test_failed_analysis_job_keeps_target_version_unselectable(monkeypatch, tmp_
     body = workspace_response.json()
     assert body["selected_result_version"]["id"] == created_job["target_result_version"]["id"]
     assert body["selected_result_version"]["is_selectable"] is False
-    assert body["selected_result_version"]["coverage_status"] == "no_coverage"
-    assert "failed" in " ".join(body["detail_summary"]["notes"]).lower()
+    assert body["selected_result_version"]["availability_state"] == "incomplete"
+    assert "incomplete" in " ".join(body["detail_summary"]["notes"]).lower()
 
 
 def test_recover_stale_analysis_jobs_requeues_processing_runs(configured_db: str) -> None:
@@ -887,7 +1015,7 @@ def test_recover_stale_analysis_jobs_requeues_processing_runs(configured_db: str
     assert refreshed_job.progress_percent == 40
 
 
-def test_list_analysis_result_versions_returns_active_versions_with_coverage_status(configured_db: str) -> None:
+def test_list_analysis_result_versions_returns_version_truthfulness_states(configured_db: str) -> None:
     del configured_db
     camera_id, stream_session_id = seed_runtime_objects()
 
@@ -902,6 +1030,35 @@ def test_list_analysis_result_versions_returns_active_versions_with_coverage_sta
                 result_version_slug="offline-phase8-v1",
             ),
         )
+        degraded = ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                result_source_type="offline_reanalysis",
+                result_version_slug="offline-phase8-degraded",
+            ),
+        )
+        degraded_job = AnalysisJob(
+            requested_by_user_id=1,
+            job_type="offline_reanalysis",
+            status="failed",
+            primary_camera_id=camera_id,
+            requested_camera_ids=[camera_id],
+            requested_anchor_at=HISTORY_ANCHOR_AT,
+            window_start=HISTORY_BASE,
+            window_end=HISTORY_BASE + timedelta(seconds=30),
+            base_result_version_id=None,
+            target_result_version_id=degraded.result_version_id,
+            progress_percent=70,
+            failure_reason="partial ingest failure",
+        )
+        session.add(degraded_job)
+        session.flush()
+        degraded_version = session.get(AnalysisResultVersion, degraded.result_version_id)
+        assert degraded_version is not None
+        degraded_version.is_active = True
+        session.commit()
         versions = list_analysis_result_versions(
             session,
             camera_id=camera_id,
@@ -909,26 +1066,201 @@ def test_list_analysis_result_versions_returns_active_versions_with_coverage_sta
             window_end=HISTORY_BASE + timedelta(seconds=30),
         )
 
-    assert [version.id for version in versions] == [offline.result_version_id, realtime.result_version_id]
-    assert versions[0].coverage_status == "covered"
-    assert versions[1].slug == "realtime"
+    states_by_slug = {version.slug: version.availability_state for version in versions}
+    assert states_by_slug["offline-phase8-v1"] == "covered"
+    assert states_by_slug["offline-phase8-degraded"] == "degraded"
+    assert states_by_slug["realtime"] == "covered"
 ```
 
 - [ ] **Step 2: Run the new worker and workspace tests and confirm they fail**
 
-Run: `uv run pytest tests/system/test_analysis_api.py::test_history_analysis_job_background_worker_succeeds_and_activates_result_version tests/system/test_analysis_api.py::test_failed_analysis_job_keeps_target_version_unselectable tests/system/test_analysis_api.py::test_recover_stale_analysis_jobs_requeues_processing_runs tests/system/test_results_service.py::test_list_analysis_result_versions_returns_active_versions_with_coverage_status tests/system/test_history_api.py::test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker -v`
+Run: `uv run pytest tests/system/test_analysis_api.py::test_history_analysis_job_background_worker_succeeds_and_activates_result_version tests/system/test_analysis_api.py::test_failed_analysis_job_keeps_target_version_unselectable tests/system/test_analysis_api.py::test_recover_stale_analysis_jobs_requeues_processing_runs tests/system/test_results_service.py::test_list_analysis_result_versions_returns_version_truthfulness_states tests/system/test_history_api.py::test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker -v`
 
-Expected: FAIL because the create route does not schedule a background worker, stale processing jobs are never re-queued, `available_result_versions` is missing from the workspace payload, and result-version truthfulness is not implemented yet.
+Expected: FAIL because there is no claim-and-run queue worker, stale processing jobs are never re-queued, `available_result_versions` is missing from the workspace payload, and result-version truthfulness is not implemented yet.
 
 - [ ] **Step 3: Implement the background worker, stale recovery, and workspace/result-version extensions**
+
+```python
+# apps/api/analysis/runner.py
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from sqlalchemy.orm import Session
+
+from apps.api.history.provider import get_history_media_provider
+from apps.api.settings import get_settings
+
+
+@dataclass(frozen=True)
+class ReanalysisFrameRecord:
+    frame_index: int
+    frame_timestamp_ms: int
+    detections: list[dict[str, object]]
+    tracks: list[dict[str, object]]
+    track_points: list[dict[str, object]]
+    events: list[dict[str, object]]
+
+
+@dataclass(frozen=True)
+class ReanalysisBatch:
+    camera_id: int
+    camera_slug: str
+    stream_session_id: int
+    dataset_slug: str
+    dataset_started_at: datetime
+    batch_sequence: int
+    frames: list[ReanalysisFrameRecord]
+
+
+def run_offline_reanalysis_job(
+    *,
+    db: Session,
+    camera_id: int,
+    camera_slug: str,
+    stream_session_id: int | None,
+    window_start: datetime,
+    window_end: datetime,
+    target_result_version_id: int,
+    detector: str = "yolov8m_pretrain_crowdhuman",
+    reid: str = "osnet_x0_25_msmt17",
+    tracker: str = "bytetrack",
+) -> list[ReanalysisBatch]:
+    provider = get_history_media_provider()
+    provider_state = provider.materialize_window(
+        db,
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        window_start=window_start,
+        window_end=window_end,
+    )
+    playlist_path = provider.resolve_asset_path(
+        db,
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+        window_start=window_start,
+        window_end=window_end,
+        asset_name="index.m3u8",
+    )
+
+    analysis_root = get_settings().analysis_jobs_root / str(target_result_version_id) / str(camera_id)
+    frames_root = analysis_root / "frames"
+    if analysis_root.exists():
+        shutil.rmtree(analysis_root, ignore_errors=True)
+    frames_root.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix=f"phase8-history-media-{camera_id}-") as run_root:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(playlist_path),
+                str(frames_root / "%06d.jpg"),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [
+                "uv",
+                "run",
+                "python",
+                "-m",
+                "boxmot.engine.cli",
+                "track",
+                detector,
+                reid,
+                tracker,
+                "--source",
+                str(frames_root),
+                "--project",
+                run_root,
+                "--name",
+                "offline-reanalysis",
+                "--exist-ok",
+                "--save-txt",
+                "--device",
+                "cpu",
+            ],
+            check=True,
+        )
+        txt_files = sorted((Path(run_root) / "offline-reanalysis" / "labels").glob("*.txt"))
+        if not txt_files:
+            raise RuntimeError(f"BoxMOT tracking did not emit a txt result for camera {camera_id}")
+
+        tracks_by_frame: dict[int, list[dict[str, object]]] = {}
+        with txt_files[0].open("r", encoding="utf-8") as handle:
+            for raw_line in handle:
+                frame_token, track_token, x, y, w, h, score, class_id, *_rest = raw_line.strip().split(",")
+                frame_number = int(frame_token)
+                tracks_by_frame.setdefault(frame_number, []).append(
+                    {
+                        "track_id": int(track_token),
+                        "bbox": [
+                            float(x),
+                            float(y),
+                            float(x) + float(w),
+                            float(y) + float(h),
+                        ],
+                        "score": float(score),
+                        "class_id": int(class_id),
+                    }
+                )
+
+        frames: list[ReanalysisFrameRecord] = []
+        for frame_number, tracks in sorted(tracks_by_frame.items()):
+            frames.append(
+                ReanalysisFrameRecord(
+                    frame_index=frame_number,
+                    frame_timestamp_ms=int((frame_number - 1) * 1000),
+                    detections=[],
+                    tracks=tracks,
+                    track_points=[
+                        {
+                            "track_id": int(track["track_id"]),
+                            "anchor_x": float(track["bbox"][0] + track["bbox"][2]) / 2.0,
+                            "anchor_y": float(track["bbox"][1] + track["bbox"][3]) / 2.0,
+                        }
+                        for track in tracks
+                    ],
+                    events=[],
+                )
+            )
+
+    return [
+        ReanalysisBatch(
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id or provider_state.stream_session_id,
+            dataset_slug=f"offline-reanalysis-{camera_slug}",
+            dataset_started_at=window_start.astimezone(UTC),
+            batch_sequence=1,
+            frames=frames,
+        )
+    ]
+```
 
 ```python
 # apps/api/analysis/worker.py
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import contextlib
+import logging
+import threading
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from apps.api.analysis import runner as analysis_runner
@@ -937,6 +1269,16 @@ from apps.api.db.session import SessionLocal
 from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
 from apps.api.results.service import ingest_result_batch
 from apps.api.settings import get_settings
+
+LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class AnalysisJobLease:
+    job_id: int
+    run_id: int
+    worker_id: str
+    lease_token: datetime
 
 
 def recover_stale_analysis_jobs(db: Session, *, now: datetime | None = None) -> int:
@@ -964,29 +1306,80 @@ def recover_stale_analysis_jobs(db: Session, *, now: datetime | None = None) -> 
     return len(stale_runs)
 
 
-def run_analysis_job_in_background(job_id: int) -> None:
+def _claim_next_analysis_job(db: Session, *, worker_id: str) -> AnalysisJobLease | None:
+    queued_job = db.scalar(
+        select(AnalysisJob)
+        .where(AnalysisJob.status == "queued")
+        .order_by(AnalysisJob.created_at.asc(), AnalysisJob.id.asc())
+    )
+    if queued_job is None:
+        return None
+
+    claimed_at = datetime.now(UTC)
+    updated = db.execute(
+        update(AnalysisJob)
+        .where(AnalysisJob.id == queued_job.id, AnalysisJob.status == "queued")
+        .values(status="processing", started_at=queued_job.started_at or claimed_at, updated_at=claimed_at)
+    )
+    if not updated.rowcount:
+        db.rollback()
+        return None
+
+    run = AnalysisJobRun(
+        analysis_job_id=queued_job.id,
+        attempt_number=1 + len(db.scalars(select(AnalysisJobRun).where(AnalysisJobRun.analysis_job_id == queued_job.id)).all()),
+        worker_id=worker_id,
+        status="processing",
+        heartbeat_at=claimed_at,
+        started_at=claimed_at,
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return AnalysisJobLease(job_id=queued_job.id, run_id=run.id, worker_id=worker_id, lease_token=claimed_at)
+
+
+def _mark_job_terminal(
+    db: Session,
+    *,
+    lease: AnalysisJobLease,
+    status: str,
+    failure_reason: str | None = None,
+    failure_stage: str | None = None,
+    activate_target_version: bool = False,
+) -> None:
+    finished_at = datetime.now(UTC)
+    job = db.get(AnalysisJob, lease.job_id)
+    run = db.get(AnalysisJobRun, lease.run_id)
+    target_version = None if job is None else db.get(AnalysisResultVersion, job.target_result_version_id)
+    if job is None or run is None:
+        return
+    if target_version is not None:
+        target_version.is_active = activate_target_version
+    job.status = status
+    job.failure_reason = failure_reason
+    job.failure_stage = failure_stage
+    job.finished_at = finished_at
+    job.updated_at = finished_at
+    if status == "succeeded":
+        job.progress_percent = 100
+    run.status = status
+    run.failure_reason = failure_reason
+    run.failure_stage = failure_stage
+    run.heartbeat_at = finished_at
+    run.finished_at = finished_at
+    db.commit()
+
+
+def run_analysis_queue_once(*, worker_id: str) -> int:
     with SessionLocal() as db:
         recover_stale_analysis_jobs(db)
+        lease = _claim_next_analysis_job(db, worker_id=worker_id)
+        if lease is None:
+            return 0
 
-        job = db.get(AnalysisJob, job_id)
-        if job is None or job.status != "queued":
-            return
-
-        now = datetime.now(UTC)
-        run = AnalysisJobRun(
-            analysis_job_id=job.id,
-            attempt_number=1 + len(db.scalars(select(AnalysisJobRun).where(AnalysisJobRun.analysis_job_id == job.id)).all()),
-            worker_id="phase8-background-worker",
-            status="processing",
-            heartbeat_at=now,
-            started_at=now,
-        )
-        job.status = "processing"
-        job.started_at = job.started_at or now
-        job.updated_at = now
-        db.add(run)
-        db.commit()
-
+        job = db.get(AnalysisJob, lease.job_id)
+        assert job is not None
         target_version = db.get(AnalysisResultVersion, job.target_result_version_id)
         try:
             total_cameras = len(job.requested_camera_ids)
@@ -1031,29 +1424,68 @@ def run_analysis_job_in_background(job_id: int) -> None:
                     )
                 job.progress_percent = int(index / total_cameras * 100)
                 job.updated_at = datetime.now(UTC)
-                run.heartbeat_at = job.updated_at
                 db.commit()
 
-            target_version.is_active = True
-            job.status = "succeeded"
-            job.progress_percent = 100
-            job.finished_at = datetime.now(UTC)
-            run.status = "succeeded"
-            run.heartbeat_at = job.finished_at
-            run.finished_at = job.finished_at
+            _mark_job_terminal(
+                db,
+                lease=lease,
+                status="succeeded",
+                activate_target_version=True,
+            )
         except Exception as error:
-            if target_version is not None:
-                target_version.is_active = False
-            job.status = "failed"
-            job.failure_reason = str(error)
-            job.finished_at = datetime.now(UTC)
-            run.status = "failed"
-            run.failure_reason = str(error)
-            run.heartbeat_at = job.finished_at
-            run.finished_at = job.finished_at
-        finally:
-            job.updated_at = datetime.now(UTC)
-            db.commit()
+            _mark_job_terminal(
+                db,
+                lease=lease,
+                status="failed",
+                failure_reason=str(error),
+                failure_stage="tracker_execution",
+                activate_target_version=False,
+            )
+            LOGGER.exception("Phase 8 analysis job %s failed", lease.job_id)
+        return 1
+```
+
+```python
+# apps/api/analysis/runtime.py
+from __future__ import annotations
+
+import threading
+from time import sleep
+
+from apps.api.analysis.worker import run_analysis_queue_once
+from apps.api.settings import get_settings
+
+
+class AnalysisRuntimeManager:
+    def __init__(self) -> None:
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="phase8-analysis-runtime", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def _run_loop(self) -> None:
+        interval = max(get_settings().analysis_job_lease_seconds / 3.0, 1.0)
+        while not self._stop_event.is_set():
+            processed = run_analysis_queue_once(worker_id="phase8-runtime-worker")
+            if processed == 0:
+                sleep(interval)
+
+
+_ANALYSIS_RUNTIME_MANAGER = AnalysisRuntimeManager()
+
+
+def get_analysis_runtime_manager() -> AnalysisRuntimeManager:
+    return _ANALYSIS_RUNTIME_MANAGER
 ```
 
 ```python
@@ -1067,7 +1499,7 @@ class AnalysisResultVersionRead(BaseModel):
     source_type: str
     display_name: str
     is_active: bool
-    coverage_status: Literal["covered", "no_coverage"]
+    availability_state: Literal["covered", "no_coverage", "incomplete", "degraded"]
     created_at: datetime
 ```
 
@@ -1084,8 +1516,10 @@ def list_analysis_result_versions(
     rows = db.execute(
         select(
             AnalysisResultVersion,
+            AnalysisJob.status.label("job_status"),
             func.count(FrameResult.id).label("frame_count"),
         )
+        .outerjoin(AnalysisJob, AnalysisJob.target_result_version_id == AnalysisResultVersion.id)
         .outerjoin(
             FrameResult,
             (FrameResult.analysis_result_version_id == AnalysisResultVersion.id)
@@ -1104,6 +1538,18 @@ def list_analysis_result_versions(
             desc(AnalysisResultVersion.id),
         )
     ).all()
+
+    def _availability_state(*, is_active: bool, frame_count: int, job_status: str | None) -> str:
+        if is_active and job_status == "failed":
+            return "degraded"
+        if not is_active and job_status in {"queued", "processing", "failed"}:
+            return "incomplete"
+        if frame_count == 0:
+            return "no_coverage"
+        if is_active:
+            return "covered"
+        return "incomplete"
+
     return [
         AnalysisResultVersionRead(
             id=version.id,
@@ -1111,10 +1557,14 @@ def list_analysis_result_versions(
             source_type=version.source_type,
             display_name=version.display_name,
             is_active=version.is_active,
-            coverage_status="covered" if frame_count else "no_coverage",
+            availability_state=_availability_state(
+                is_active=version.is_active,
+                frame_count=int(frame_count or 0),
+                job_status=job_status,
+            ),
             created_at=version.created_at,
         )
-        for version, frame_count in rows
+        for version, job_status, frame_count in rows
     ]
 ```
 
@@ -1125,7 +1575,7 @@ class HistoryResultVersionOptionRead(BaseModel):
     slug: str
     source_type: str
     display_name: str
-    coverage_status: Literal["covered", "no_coverage"]
+    availability_state: Literal["covered", "no_coverage", "incomplete", "degraded"]
     is_selectable: bool
     selected: bool
 
@@ -1168,6 +1618,29 @@ from apps.api.results.service import list_analysis_result_versions
 selected_version_id = result_version_id if result_version_id is not None else (
     None if primary_overlay is None else primary_overlay.result_version_id
 )
+overlays = [
+    query_camera_result_overlay(
+        db,
+        camera.id,
+        start=window_start,
+        end=window_end,
+        result_version_id=selected_version_id,
+    )
+    for camera in selected_cameras
+]
+overlays_by_camera = {overlay.camera_id: overlay for overlay in overlays}
+timelines = [
+    query_history_timeline(
+        db,
+        camera_id=camera.id,
+        anchor_at=resolved_anchor_at,
+        start=window_start,
+        end=window_end,
+        result_version_id=selected_version_id,
+        overlay=overlays_by_camera[camera.id],
+    )
+    for camera in selected_cameras
+]
 version_rows = list_analysis_result_versions(
     db,
     camera_id=primary_camera.id,
@@ -1181,8 +1654,8 @@ available_versions = [
         slug=version.slug,
         source_type=version.source_type,
         display_name=version.display_name,
-        coverage_status=version.coverage_status,
-        is_selectable=version.is_active and version.coverage_status == "covered",
+        availability_state=version.availability_state,
+        is_selectable=version.is_active and version.availability_state in {"covered", "degraded"},
         selected=version.id == selected_version_id,
     )
     for version in version_rows
@@ -1192,68 +1665,53 @@ if result_version_id is not None and selected_version is None:
     raise ValueError(f"Requested history result version {result_version_id} does not exist")
 
 detail_notes = list(detail_notes)
-if selected_version is not None and selected_version.coverage_status == "no_coverage":
+if selected_version is not None and selected_version.availability_state == "no_coverage":
     detail_notes.append(f"Selected result version '{selected_version.slug}' has no coverage for this window.")
-if selected_version is not None and not selected_version.is_selectable:
+if selected_version is not None and selected_version.availability_state == "incomplete":
     detail_notes.append(f"Selected result version '{selected_version.slug}' is not complete yet.")
+if selected_version is not None and selected_version.availability_state == "degraded":
+    detail_notes.append(f"Selected result version '{selected_version.slug}' is degraded for this window.")
 ```
 
 ```python
-# apps/api/routes/history.py
-from fastapi import BackgroundTasks
-
-from apps.api.analysis.service import get_analysis_job
-from apps.api.analysis.worker import run_analysis_job_in_background
+# apps/api/main.py
+from apps.api.analysis.runtime import get_analysis_runtime_manager
 
 
-@router.post("/analysis-jobs", response_model=AnalysisJobRead, status_code=status.HTTP_202_ACCEPTED)
-def post_analysis_job(
-    payload: AnalysisJobCreate,
-    background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
-    user: User = Depends(require_permission("history:view")),
-) -> AnalysisJobRead:
+@asynccontextmanager
+async def app_lifespan(_: FastAPI):
+    get_ingestion_runtime_manager()
+    get_analysis_runtime_manager().start()
     try:
-        created = create_analysis_job(db, user_id=user.id, payload=payload)
-        background_tasks.add_task(run_analysis_job_in_background, created.id)
-        return created
-    except ValueError as error:
-        raise _not_found(error) from error
-
-
-@router.get("/analysis-jobs/{job_id}", response_model=AnalysisJobRead)
-def get_analysis_job_route(
-    job_id: int,
-    db: Session = Depends(get_db),
-    user: User = Depends(require_permission("history:view")),
-) -> AnalysisJobRead:
-    try:
-        return get_analysis_job(db, job_id=job_id, user_id=user.id)
-    except ValueError as error:
-        raise _not_found(error) from error
+        yield
+    finally:
+        get_analysis_runtime_manager().stop()
+        get_ingestion_runtime_manager().stop_all()
 ```
 
 - [ ] **Step 4: Re-run the worker and workspace tests**
 
-Run: `uv run pytest tests/system/test_analysis_api.py::test_history_analysis_job_background_worker_succeeds_and_activates_result_version tests/system/test_analysis_api.py::test_failed_analysis_job_keeps_target_version_unselectable tests/system/test_analysis_api.py::test_recover_stale_analysis_jobs_requeues_processing_runs tests/system/test_results_service.py::test_list_analysis_result_versions_returns_active_versions_with_coverage_status tests/system/test_history_api.py::test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker -v`
+Run: `uv run pytest tests/system/test_analysis_api.py::test_history_analysis_job_background_worker_succeeds_and_activates_result_version tests/system/test_analysis_api.py::test_failed_analysis_job_keeps_target_version_unselectable tests/system/test_analysis_api.py::test_recover_stale_analysis_jobs_requeues_processing_runs tests/system/test_results_service.py::test_list_analysis_result_versions_returns_version_truthfulness_states tests/system/test_history_api.py::test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker -v`
 
-Expected: PASS with the create route returning `queued`, the background worker settling the job to `succeeded` or `failed`, stale runs being re-queued, and the history workspace exposing version-aware truthfulness without silently falling back to realtime.
+Expected: PASS with the create route returning `queued`, the queue worker claiming and settling one job safely, stale runs being re-queued, the app lifespan owning the runtime loop, and the history workspace exposing `covered` vs `no_coverage` vs `incomplete`/`degraded` without silently falling back to realtime.
 
 - [ ] **Step 5: Commit the worker and workspace slice**
 
 ```bash
 git add apps/api/analysis/runner.py \
         apps/api/analysis/worker.py \
+        apps/api/analysis/runtime.py \
         apps/api/analysis/service.py \
         apps/api/results/schemas.py \
         apps/api/results/service.py \
         apps/api/history/schemas.py \
         apps/api/history/service.py \
         apps/api/routes/history.py \
+        apps/api/main.py \
         tests/system/test_analysis_api.py \
         tests/system/test_history_api.py \
         tests/system/test_results_service.py
-git commit -m "feat: add phase8 offline analysis processing"
+git commit -m "feat: add phase8 analysis worker runtime"
 ```
 
 ## Task 4: Add Track Search and Lightweight Track Detail APIs
@@ -1352,9 +1810,15 @@ def test_history_track_detail_returns_representative_frames_and_history_handoff(
 
     detail_response = client.get(f"/api/v1/history/tracks/{track_key}", headers=headers)
     assert detail_response.status_code == 200
+    assert detail_response.json()["camera_display_name"] == f"Camera {camera_id}"
+    assert detail_response.json()["start_timestamp"] == _format_api_datetime(HISTORY_ANCHOR_AT)
+    assert detail_response.json()["end_timestamp"] == _format_api_datetime(HISTORY_ANCHOR_AT + timedelta(seconds=6))
     assert len(detail_response.json()["representative_frames"]) == 3
+    assert detail_response.json()["representative_frames"][0]["preview_image_url"].endswith("/preview")
+    assert detail_response.json()["trajectory_summary"]["dominant_state"] == "tracked"
     assert detail_response.json()["history_handoff"]["camera_id"] == camera_id
     assert detail_response.json()["history_handoff"]["result_version_id"] == result_version_id
+    assert detail_response.json()["history_handoff"]["anchor_state"] in {"exact", "clamped"}
 
 
 def test_history_track_search_distinguishes_no_coverage_from_no_matches(monkeypatch, tmp_path) -> None:
@@ -1386,6 +1850,102 @@ def test_history_track_search_distinguishes_no_coverage_from_no_matches(monkeypa
     assert response.status_code == 200
     assert response.json()["coverage_state"] == "no_coverage"
     assert response.json()["items"] == []
+
+
+def test_history_track_search_returns_covered_empty_when_filters_eliminate_all_matches(monkeypatch, tmp_path) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    response = client.get(
+        "/api/v1/history/tracks/search",
+        headers=headers,
+        params={
+            "camera_ids": camera_id,
+            "window_start": _format_api_datetime(HISTORY_BASE),
+            "window_end": _format_api_datetime(HISTORY_BASE + timedelta(seconds=30)),
+            "result_version_id": result_version_id,
+            "min_duration_seconds": 999,
+            "limit": 20,
+            "offset": 0,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["coverage_state"] == "covered"
+    assert response.json()["items"] == []
+    assert response.json()["total"] == 0
+
+
+def test_history_track_detail_clamps_handoff_to_nearest_valid_anchor(monkeypatch, tmp_path) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    with SessionLocal() as session:
+        ingest_result_batch(
+            session,
+            ResultIngestBatchCreate(
+                camera_id=camera_id,
+                camera_slug=f"camera-{camera_id}",
+                stream_session_id=stream_session_id,
+                dataset_slug="offline-phase8-clamp",
+                dataset_started_at=HISTORY_BASE,
+                result_source_type="offline_reanalysis",
+                result_version_slug="offline-phase8-clamp",
+                batch_sequence=1,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=10_000,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=25, bbox=[10, 10, 30, 40], score=0.92, class_id=0)],
+                        track_points=[ResultTrackPointIngest(track_id=25, anchor_x=20, anchor_y=25)],
+                        events=[],
+                    ),
+                    ResultFrameIngest(
+                        frame_index=2,
+                        frame_timestamp_ms=18_000,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=25, bbox=[14, 14, 34, 44], score=0.87, class_id=0)],
+                        track_points=[ResultTrackPointIngest(track_id=25, anchor_x=24, anchor_y=29)],
+                        events=[],
+                    ),
+                ],
+            ),
+        )
+
+    workspace = client.get("/api/v1/history/workspace", headers=headers, params={"camera_ids": camera_id}).json()
+    clamp_version_id = next(
+        version["id"] for version in workspace["available_result_versions"] if version["slug"] == "offline-phase8-clamp"
+    )
+    detail_response = client.get(
+        f"/api/v1/history/tracks/{clamp_version_id}:{camera_id}:{stream_session_id}:25",
+        headers=headers,
+    )
+
+    assert detail_response.status_code == 200
+    assert detail_response.json()["history_handoff"]["anchor_state"] == "clamped"
+    assert detail_response.json()["history_handoff"]["anchor_at"] in {
+        _format_api_datetime(HISTORY_BASE + timedelta(seconds=10)),
+        _format_api_datetime(HISTORY_BASE + timedelta(seconds=18)),
+    }
+
+
+def test_history_track_detail_distinguishes_missing_track_from_missing_version(monkeypatch, tmp_path) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    missing_track_response = client.get(
+        f"/api/v1/history/tracks/{result_version_id}:{camera_id}:{stream_session_id}:99999",
+        headers=headers,
+    )
+    assert missing_track_response.status_code == 404
+    assert "track identity" in missing_track_response.json()["detail"].lower()
+
+    missing_version_response = client.get(
+        f"/api/v1/history/tracks/99999:{camera_id}:{stream_session_id}:1",
+        headers=headers,
+    )
+    assert missing_version_response.status_code == 404
+    assert "result version" in missing_version_response.json()["detail"].lower()
 ```
 
 - [ ] **Step 2: Run the track-search tests and confirm they fail**
@@ -1406,11 +1966,12 @@ from datetime import UTC, datetime
 from sqlalchemy import asc, desc, func, select
 from sqlalchemy.orm import Session
 
-from apps.api.db.models import AnalysisResultVersion, FrameResult, TrackObservation
+from apps.api.db.models import AnalysisResultVersion, Camera, FrameResult, TrackObservation
 from apps.api.history.schemas import (
     HistoryTrackDetailRead,
     HistoryTrackHandoffRead,
     HistoryTrackRepresentativeFrameRead,
+    HistoryTrackTrajectorySummaryRead,
     HistoryTrackSearchItemRead,
     HistoryTrackSearchRead,
 )
@@ -1441,6 +2002,35 @@ def decode_track_key(track_key: str) -> TrackIdentity:
     )
 
 
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _representative_frame_preview_url(*, track_key: str, frame_index: int) -> str:
+    return f"/api/v1/history/tracks/{track_key}/representative-frames/{frame_index}/preview"
+
+
+def _resolve_history_handoff_anchor(
+    *,
+    observed_timestamps: list[datetime],
+    preferred_anchor_at: datetime,
+) -> tuple[datetime, str]:
+    normalized_preferred = _normalize_utc(preferred_anchor_at)
+    normalized_observed = [_normalize_utc(timestamp) for timestamp in observed_timestamps]
+    if not normalized_observed:
+        raise ValueError("Track identity not found")
+    if normalized_preferred in normalized_observed:
+        return normalized_preferred, "exact"
+
+    nearest_timestamp = min(
+        normalized_observed,
+        key=lambda timestamp: abs((timestamp - normalized_preferred).total_seconds()),
+    )
+    return nearest_timestamp, "clamped"
+
+
 def search_history_tracks(
     db: Session,
     *,
@@ -1453,6 +2043,12 @@ def search_history_tracks(
     limit: int,
     offset: int,
 ) -> HistoryTrackSearchRead:
+    version = db.get(AnalysisResultVersion, result_version_id)
+    if version is None:
+        raise ValueError(f"Requested history result version {result_version_id} does not exist")
+    if not version.is_active:
+        return HistoryTrackSearchRead(items=[], total=0, coverage_state="incomplete")
+
     coverage_exists = (
         db.scalar(
             select(func.count(FrameResult.id))
@@ -1527,6 +2123,87 @@ def search_history_tracks(
         items = [item for item in items if item.state_summary == summary_state]
     paged_items = items[offset : offset + limit]
     return HistoryTrackSearchRead(items=paged_items, total=len(items), coverage_state="covered")
+
+
+def get_history_track_detail(db: Session, *, track_key: str) -> HistoryTrackDetailRead:
+    identity = decode_track_key(track_key)
+    version = db.get(AnalysisResultVersion, identity.result_version_id)
+    if version is None:
+        raise ValueError(f"Requested history result version {identity.result_version_id} does not exist")
+    camera = db.get(Camera, identity.camera_id)
+    if camera is None:
+        raise ValueError(f"Camera {identity.camera_id} does not exist")
+
+    rows = db.execute(
+        select(
+            FrameResult.absolute_timestamp,
+            TrackObservation.box_x1,
+            TrackObservation.box_y1,
+            TrackObservation.box_x2,
+            TrackObservation.box_y2,
+            TrackObservation.score,
+        )
+        .join(TrackObservation, TrackObservation.frame_result_id == FrameResult.id)
+        .where(
+            FrameResult.analysis_result_version_id == identity.result_version_id,
+            FrameResult.camera_id == identity.camera_id,
+            FrameResult.stream_session_id == identity.stream_session_id,
+            TrackObservation.track_id == identity.track_id,
+        )
+        .order_by(FrameResult.absolute_timestamp.asc())
+    ).all()
+    if not rows:
+        raise ValueError("Track identity not found")
+
+    first_row = rows[0]
+    middle_row = rows[len(rows) // 2]
+    last_row = rows[-1]
+    representative_rows = [first_row, middle_row, last_row]
+    start_timestamp = _normalize_utc(first_row[0])
+    end_timestamp = _normalize_utc(last_row[0])
+    preferred_anchor = start_timestamp + (end_timestamp - start_timestamp) / 2
+    history_anchor, anchor_state = _resolve_history_handoff_anchor(
+        observed_timestamps=[timestamp for timestamp, *_rest in rows],
+        preferred_anchor_at=preferred_anchor,
+    )
+
+    return HistoryTrackDetailRead(
+        track_key=track_key,
+        camera_id=identity.camera_id,
+        camera_display_name=camera.display_name,
+        stream_session_id=identity.stream_session_id,
+        track_id=identity.track_id,
+        result_version_id=identity.result_version_id,
+        result_version_slug=version.slug,
+        start_timestamp=start_timestamp,
+        end_timestamp=end_timestamp,
+        duration_seconds=max((end_timestamp - start_timestamp).total_seconds(), 0.0),
+        observation_count=len(rows),
+        state_summary="tracked",
+        trajectory_summary=HistoryTrackTrajectorySummaryRead(
+            dominant_state="tracked",
+            start_anchor=[float(first_row[1] + first_row[3]) / 2.0, float(first_row[2] + first_row[4]) / 2.0],
+            end_anchor=[float(last_row[1] + last_row[3]) / 2.0, float(last_row[2] + last_row[4]) / 2.0],
+        ),
+        representative_frames=[
+            HistoryTrackRepresentativeFrameRead(
+                frame_index=index,
+                absolute_timestamp=_normalize_utc(timestamp),
+                bbox=[float(x1), float(y1), float(x2), float(y2)],
+                score=float(score),
+                alignment_status="aligned",
+                preview_image_url=_representative_frame_preview_url(track_key=track_key, frame_index=index),
+            )
+            for index, (timestamp, x1, y1, x2, y2, score) in enumerate(representative_rows)
+        ],
+        history_handoff=HistoryTrackHandoffRead(
+            camera_id=identity.camera_id,
+            anchor_at=_normalize_utc(history_anchor),
+            anchor_state=anchor_state,
+            result_version_id=identity.result_version_id,
+            track_key=track_key,
+        ),
+    )
 ```
 
 ```python
@@ -1549,26 +2226,36 @@ class HistoryTrackSearchItemRead(BaseModel):
 class HistoryTrackSearchRead(BaseModel):
     items: list[HistoryTrackSearchItemRead]
     total: int
-    coverage_state: Literal["covered", "no_coverage"]
+    coverage_state: Literal["covered", "no_coverage", "incomplete", "degraded"]
 
 
 class HistoryTrackRepresentativeFrameRead(BaseModel):
+    frame_index: int
     absolute_timestamp: datetime
     bbox: list[float]
     score: float
     alignment_status: str
+    preview_image_url: str
 
 
 class HistoryTrackHandoffRead(BaseModel):
     camera_id: int
     anchor_at: datetime
+    anchor_state: Literal["exact", "clamped"]
     result_version_id: int
     track_key: str
+
+
+class HistoryTrackTrajectorySummaryRead(BaseModel):
+    dominant_state: str
+    start_anchor: list[float]
+    end_anchor: list[float]
 
 
 class HistoryTrackDetailRead(BaseModel):
     track_key: str
     camera_id: int
+    camera_display_name: str
     stream_session_id: int
     track_id: int
     result_version_id: int
@@ -1578,6 +2265,7 @@ class HistoryTrackDetailRead(BaseModel):
     duration_seconds: float
     observation_count: int
     state_summary: str
+    trajectory_summary: HistoryTrackTrajectorySummaryRead
     representative_frames: list[HistoryTrackRepresentativeFrameRead]
     history_handoff: HistoryTrackHandoffRead
 ```
@@ -1600,17 +2288,20 @@ def get_history_track_search(
     db: Session = Depends(get_db),
     _: User = Depends(require_permission("history:view")),
 ) -> HistoryTrackSearchRead:
-    return search_history_tracks(
-        db,
-        camera_ids=camera_ids,
-        window_start=window_start,
-        window_end=window_end,
-        result_version_id=result_version_id,
-        min_duration_seconds=min_duration_seconds,
-        summary_state=summary_state,
-        limit=limit,
-        offset=offset,
-    )
+    try:
+        return search_history_tracks(
+            db,
+            camera_ids=camera_ids,
+            window_start=window_start,
+            window_end=window_end,
+            result_version_id=result_version_id,
+            min_duration_seconds=min_duration_seconds,
+            summary_state=summary_state,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as error:
+        raise _not_found(error) from error
 
 
 @router.get("/tracks/{track_key}", response_model=HistoryTrackDetailRead)
@@ -1629,7 +2320,7 @@ def get_history_track_detail_route(
 
 Run: `uv run pytest tests/system/test_history_tracks_api.py -v`
 
-Expected: PASS with version-aware search results and a detail response containing representative frames plus a `/history` handoff payload.
+Expected: PASS with version-aware search results, explicit `no_coverage`/`incomplete` states, and a detail response containing representative frames, trajectory summary, differentiated 404s, and a `/history` handoff payload.
 
 - [ ] **Step 5: Commit the track-query slice**
 
@@ -1663,10 +2354,10 @@ test("renders available result versions and refetches the workspace when a new v
     jsonResponse(
       createHistoryWorkspace({
         available_result_versions: [
-          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", coverage_status: "covered", is_selectable: true, selected: true },
-          { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", coverage_status: "covered", is_selectable: true, selected: false },
+          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", availability_state: "covered", is_selectable: true, selected: true },
+          { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", availability_state: "covered", is_selectable: true, selected: false },
         ],
-        selected_result_version: { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", coverage_status: "covered", is_selectable: true, selected: true },
+        selected_result_version: { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", availability_state: "covered", is_selectable: true, selected: true },
         recent_analysis_jobs: [],
         analysis_job_capabilities: { create: true, poll: true },
         track_search_capabilities: { search: true, detail: true },
@@ -1679,10 +2370,10 @@ test("renders available result versions and refetches the workspace when a new v
         selection: { ...createHistoryWorkspace().selection, result_version_id: 2 },
         detail_summary: { ...createHistoryWorkspace().detail_summary, result_version_id: 2, result_version_slug: "offline-phase8-v1" },
         available_result_versions: [
-          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", coverage_status: "covered", is_selectable: true, selected: false },
-          { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", coverage_status: "covered", is_selectable: true, selected: true },
+          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", availability_state: "covered", is_selectable: true, selected: false },
+          { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", availability_state: "covered", is_selectable: true, selected: true },
         ],
-        selected_result_version: { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", coverage_status: "covered", is_selectable: true, selected: true },
+        selected_result_version: { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", availability_state: "covered", is_selectable: true, selected: true },
         recent_analysis_jobs: [],
         analysis_job_capabilities: { create: true, poll: true },
         track_search_capabilities: { search: true, detail: true },
@@ -1703,6 +2394,7 @@ test("renders available result versions and refetches the workspace when a new v
       expect.any(Object),
     );
   });
+  expect(await screen.findByText("offline-phase8-v1")).toBeInTheDocument();
 });
 
 
@@ -1713,9 +2405,9 @@ test("creates an analysis job and renders recent job state in the history sideba
     jsonResponse(
       createHistoryWorkspace({
         available_result_versions: [
-          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", coverage_status: "covered", is_selectable: true, selected: true },
+          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", availability_state: "covered", is_selectable: true, selected: true },
         ],
-        selected_result_version: { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", coverage_status: "covered", is_selectable: true, selected: true },
+        selected_result_version: { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", availability_state: "covered", is_selectable: true, selected: true },
         recent_analysis_jobs: [],
         analysis_job_capabilities: { create: true, poll: true },
         track_search_capabilities: { search: true, detail: true },
@@ -1734,6 +2426,7 @@ test("creates an analysis job and renders recent job state in the history sideba
       window_end: WINDOW_END,
       progress_percent: 0,
       failure_reason: null,
+      failure_stage: null,
       requested_note: null,
       base_result_version_id: 1,
       target_result_version: { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1" },
@@ -1755,6 +2448,7 @@ test("creates an analysis job and renders recent job state in the history sideba
       window_end: WINDOW_END,
       progress_percent: 100,
       failure_reason: null,
+      failure_stage: null,
       requested_note: null,
       base_result_version_id: 1,
       target_result_version: { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1" },
@@ -1771,6 +2465,7 @@ test("creates an analysis job and renders recent job state in the history sideba
   fireEvent.click(await screen.findByRole("button", { name: "Run offline re-analysis" }));
 
   expect(await screen.findByText("succeeded")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /Inspect job 41/i })).toHaveAttribute("href", "/history/jobs/41");
 });
 
 
@@ -1783,10 +2478,10 @@ test("submits a structured track search and renders result links", async () => {
         selection: { ...createHistoryWorkspace().selection, result_version_id: 2 },
         detail_summary: { ...createHistoryWorkspace().detail_summary, result_version_id: 2, result_version_slug: "offline-phase8-v1" },
         available_result_versions: [
-          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", coverage_status: "covered", is_selectable: true, selected: false },
-          { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", coverage_status: "covered", is_selectable: true, selected: true },
+          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", availability_state: "covered", is_selectable: true, selected: false },
+          { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", availability_state: "covered", is_selectable: true, selected: true },
         ],
-        selected_result_version: { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", coverage_status: "covered", is_selectable: true, selected: true },
+        selected_result_version: { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", availability_state: "covered", is_selectable: true, selected: true },
         recent_analysis_jobs: [],
         analysis_job_capabilities: { create: true, poll: true },
         track_search_capabilities: { search: true, detail: true },
@@ -1823,6 +2518,42 @@ test("submits a structured track search and renders result links", async () => {
 
   expect(await screen.findByRole("link", { name: /Track 17/i })).toBeInTheDocument();
 });
+
+
+test("shows a covered-empty state when the selected result version has coverage but no matching tracks", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        selection: { ...createHistoryWorkspace().selection, result_version_id: 2 },
+        detail_summary: { ...createHistoryWorkspace().detail_summary, result_version_id: 2, result_version_slug: "offline-phase8-v1" },
+        available_result_versions: [
+          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", availability_state: "covered", is_selectable: true, selected: false },
+          { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", availability_state: "covered", is_selectable: true, selected: true },
+        ],
+        selected_result_version: { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1", availability_state: "covered", is_selectable: true, selected: true },
+        recent_analysis_jobs: [],
+        analysis_job_capabilities: { create: true, poll: true },
+        track_search_capabilities: { search: true, detail: true },
+      }),
+    ),
+  );
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse({
+      coverage_state: "covered",
+      items: [],
+      total: 0,
+    }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(await screen.findByRole("button", { name: "Search tracks" }));
+
+  expect(await screen.findByText("No matching tracks for the selected filters.")).toBeInTheDocument();
+});
 ```
 
 - [ ] **Step 2: Run the history-page tests and confirm they fail**
@@ -1840,14 +2571,14 @@ export type HistoryResultVersionOption = {
   slug: string;
   source_type: "realtime" | "offline_reanalysis";
   display_name: string;
-  coverage_status: "covered" | "no_coverage";
+  availability_state: "covered" | "no_coverage" | "incomplete" | "degraded";
   is_selectable: boolean;
   selected: boolean;
 };
 
 export type HistoryAnalysisJobSummary = {
   id: number;
-  status: "queued" | "processing" | "succeeded" | "failed" | "cancelled";
+  status: "queued" | "processing" | "succeeded" | "failed";
   progress_percent: number;
   primary_camera_id: number;
   target_result_version_id: number;
@@ -1859,7 +2590,7 @@ export type HistoryAnalysisJobSummary = {
 export type HistoryAnalysisJob = {
   id: number;
   job_type: "offline_reanalysis";
-  status: "queued" | "processing" | "succeeded" | "failed" | "cancelled";
+  status: "queued" | "processing" | "succeeded" | "failed";
   primary_camera_id: number;
   camera_ids: number[];
   anchor_at: string;
@@ -1867,6 +2598,7 @@ export type HistoryAnalysisJob = {
   window_end: string;
   progress_percent: number;
   failure_reason: string | null;
+  failure_stage: string | null;
   requested_note: string | null;
   base_result_version_id: number | null;
   target_result_version: {
@@ -1882,9 +2614,10 @@ export type HistoryAnalysisJob = {
     id: number;
     attempt_number: number;
     worker_id: string;
-    status: "processing" | "succeeded" | "failed" | "cancelled";
+    status: "processing" | "succeeded" | "failed";
     heartbeat_at: string | null;
     failure_reason: string | null;
+    failure_stage: string | null;
     started_at: string | null;
     finished_at: string | null;
   }>;
@@ -1918,7 +2651,7 @@ export type HistoryTrackSearchItem = {
 export type HistoryTrackSearchResponse = {
   items: HistoryTrackSearchItem[];
   total: number;
-  coverage_state: "covered" | "no_coverage";
+  coverage_state: "covered" | "no_coverage" | "incomplete" | "degraded";
 };
 
 export type HistoryTrackSearchRequest = {
@@ -1935,6 +2668,7 @@ export type HistoryTrackSearchRequest = {
 export type HistoryTrackDetail = {
   track_key: string;
   camera_id: number;
+  camera_display_name: string;
   stream_session_id: number;
   track_id: number;
   result_version_id: number;
@@ -1944,15 +2678,23 @@ export type HistoryTrackDetail = {
   duration_seconds: number;
   observation_count: number;
   state_summary: string;
+  trajectory_summary: {
+    dominant_state: string;
+    start_anchor: [number, number];
+    end_anchor: [number, number];
+  };
   representative_frames: Array<{
+    frame_index: number;
     absolute_timestamp: string;
     bbox: [number, number, number, number];
     score: number;
     alignment_status: "aligned" | "unaligned";
+    preview_image_url: string;
   }>;
   history_handoff: {
     camera_id: number;
     anchor_at: string;
+    anchor_state: "exact" | "clamped";
     result_version_id: number;
     track_key: string;
   };
@@ -2055,7 +2797,7 @@ export function HistoryResultVersionPanel({
         >
           {options.map((option) => (
             <option disabled={!option.is_selectable} key={option.id} value={option.id}>
-              {option.display_name} {option.coverage_status === "no_coverage" ? "(no coverage)" : ""}
+              {option.display_name} {option.availability_state === "no_coverage" ? "(no coverage)" : ""}
             </option>
           ))}
         </select>
@@ -2067,6 +2809,8 @@ export function HistoryResultVersionPanel({
 
 ```tsx
 // apps/web/src/history/HistoryAnalysisJobsPanel.tsx
+import { Link } from "react-router-dom";
+
 export function HistoryAnalysisJobsPanel({
   controlsDisabled,
   jobs,
@@ -2087,6 +2831,7 @@ export function HistoryAnalysisJobsPanel({
             <span>{job.target_result_version_slug}</span>
             <strong>{job.status}</strong>
             <span>{job.progress_percent}%</span>
+            <Link to={`/history/jobs/${job.id}`}>Inspect job {job.id}</Link>
           </li>
         ))}
       </ul>
@@ -2102,6 +2847,7 @@ import { Link } from "react-router-dom";
 export function HistoryTrackSearchPanel({
   controlsDisabled,
   coverageState,
+  hasSearched,
   results,
   onSearch,
 }: HistoryTrackSearchPanelProps) {
@@ -2115,6 +2861,11 @@ export function HistoryTrackSearchPanel({
         Search tracks
       </button>
       {coverageState === "no_coverage" ? <p>No result coverage for the selected version and window.</p> : null}
+      {coverageState === "incomplete" ? <p>The selected result version is still incomplete.</p> : null}
+      {coverageState === "degraded" ? <p>The selected result version is degraded for this window.</p> : null}
+      {coverageState === "covered" && hasSearched && results.length === 0 ? (
+        <p>No matching tracks for the selected filters.</p>
+      ) : null}
       <ul className="history-phase8-panel__list">
         {results.map((item) => (
           <li key={item.track_key}>
@@ -2132,7 +2883,8 @@ export function HistoryTrackSearchPanel({
 ```tsx
 // apps/web/src/pages/HistoryPage.tsx
 const [trackSearchResults, setTrackSearchResults] = useState<HistoryTrackSearchItem[]>([]);
-const [trackSearchCoverageState, setTrackSearchCoverageState] = useState<"covered" | "no_coverage">("covered");
+const [trackSearchCoverageState, setTrackSearchCoverageState] = useState<"covered" | "no_coverage" | "incomplete" | "degraded">("covered");
+const [hasTrackSearchRun, setHasTrackSearchRun] = useState(false);
 const [jobPollState, setJobPollState] = useState<HistoryAnalysisJobSummary[]>([]);
 
 const handleResultVersionChange = useCallback(
@@ -2146,6 +2898,9 @@ const handleResultVersionChange = useCallback(
       primaryCameraId: workspace.selection.primary_camera_id,
       resultVersionId,
     });
+    setTrackSearchResults([]);
+    setTrackSearchCoverageState("covered");
+    setHasTrackSearchRun(false);
   },
   [loadWorkspace, workspace],
 );
@@ -2181,7 +2936,16 @@ const handleTrackSearch = useCallback(async () => {
   });
   setTrackSearchResults(response.items);
   setTrackSearchCoverageState(response.coverage_state);
+  setHasTrackSearchRun(true);
 }, [accessToken, workspace]);
+
+<HistoryTrackSearchPanel
+  controlsDisabled={workspace === null || workspace.selected_result_version === null}
+  coverageState={trackSearchCoverageState}
+  hasSearched={hasTrackSearchRun}
+  onSearch={handleTrackSearch}
+  results={trackSearchResults}
+/>
 ```
 
 - [ ] **Step 4: Re-run the history-page tests**
@@ -2204,9 +2968,11 @@ git add apps/web/src/history/types.ts \
 git commit -m "feat: add phase8 history workspace controls"
 ```
 
-## Task 6: Add the Lightweight Track-Detail Route
+## Task 6: Add the Secondary Job Detail and Lightweight Track-Detail Routes
 
 **Files:**
+- Create: `apps/web/src/pages/HistoryAnalysisJobDetailPage.tsx`
+- Create: `apps/web/src/pages/HistoryAnalysisJobDetailPage.test.tsx`
 - Create: `apps/web/src/pages/HistoryTrackDetailPage.tsx`
 - Create: `apps/web/src/pages/HistoryTrackDetailPage.test.tsx`
 - Modify: `apps/web/src/history/historyApi.ts`
@@ -2214,9 +2980,49 @@ git commit -m "feat: add phase8 history workspace controls"
 - Modify: `apps/web/src/App.test.tsx`
 - Modify: `apps/web/src/styles.css`
 
-- [ ] **Step 1: Write the failing track-detail page tests**
+- [ ] **Step 1: Write the failing job-detail and track-detail page tests**
 
 ```tsx
+test("loads a secondary analysis-job detail page from the history domain", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse({
+      id: 41,
+      job_type: "offline_reanalysis",
+      status: "failed",
+      primary_camera_id: 101,
+      camera_ids: [101],
+      anchor_at: DEFAULT_ANCHOR,
+      window_start: WINDOW_START,
+      window_end: WINDOW_END,
+      progress_percent: 55,
+      failure_reason: "Worker heartbeat expired",
+      failure_stage: "worker_lease",
+      requested_note: "phase8 retry",
+      base_result_version_id: 1,
+      target_result_version: { id: 2, slug: "offline-phase8-v1", source_type: "offline_reanalysis", display_name: "Offline Phase8 V1" },
+      created_at: DEFAULT_ANCHOR,
+      started_at: DEFAULT_ANCHOR,
+      finished_at: SHIFTED_ANCHOR,
+      runs: [{ id: 5, attempt_number: 1, worker_id: "phase8-runtime-worker", status: "failed", heartbeat_at: SHIFTED_ANCHOR, failure_reason: "Worker heartbeat expired", failure_stage: "worker_lease", started_at: DEFAULT_ANCHOR, finished_at: SHIFTED_ANCHOR }],
+    }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(
+    <MemoryRouter initialEntries={["/history/jobs/41"]}>
+      <Routes>
+        <Route path="/history/jobs/:jobId" element={<HistoryAnalysisJobDetailPage accessToken="phase8-token" />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  expect(await screen.findByRole("heading", { name: /Analysis job 41/i })).toBeInTheDocument();
+  expect(screen.getByText("Worker heartbeat expired")).toBeInTheDocument();
+  expect(screen.getByText("worker_lease")).toBeInTheDocument();
+});
+
 test("loads track detail and renders a handoff link back to /history", async () => {
   const fetchMock = vi.fn();
   fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
@@ -2224,6 +3030,7 @@ test("loads track detail and renders a handoff link back to /history", async () 
     jsonResponse({
       track_key: "2:101:1:17",
       camera_id: 101,
+      camera_display_name: "Camera 101",
       stream_session_id: 1,
       track_id: 17,
       result_version_id: 2,
@@ -2233,14 +3040,20 @@ test("loads track detail and renders a handoff link back to /history", async () 
       duration_seconds: 6,
       observation_count: 3,
       state_summary: "tracked",
+      trajectory_summary: {
+        dominant_state: "tracked",
+        start_anchor: [20, 25],
+        end_anchor: [24, 29],
+      },
       representative_frames: [
-        { absolute_timestamp: DEFAULT_ANCHOR, bbox: [10, 10, 30, 40], score: 0.92, alignment_status: "aligned" },
-        { absolute_timestamp: "2026-03-30T08:00:14Z", bbox: [12, 12, 32, 42], score: 0.9, alignment_status: "aligned" },
-        { absolute_timestamp: SHIFTED_ANCHOR, bbox: [14, 14, 34, 44], score: 0.88, alignment_status: "aligned" },
+        { frame_index: 0, absolute_timestamp: DEFAULT_ANCHOR, bbox: [10, 10, 30, 40], score: 0.92, alignment_status: "aligned", preview_image_url: "/api/v1/history/tracks/2:101:1:17/representative-frames/0/preview" },
+        { frame_index: 1, absolute_timestamp: "2026-03-30T08:00:14Z", bbox: [12, 12, 32, 42], score: 0.9, alignment_status: "aligned", preview_image_url: "/api/v1/history/tracks/2:101:1:17/representative-frames/1/preview" },
+        { frame_index: 2, absolute_timestamp: SHIFTED_ANCHOR, bbox: [14, 14, 34, 44], score: 0.88, alignment_status: "aligned", preview_image_url: "/api/v1/history/tracks/2:101:1:17/representative-frames/2/preview" },
       ],
       history_handoff: {
         camera_id: 101,
         anchor_at: "2026-03-30T08:00:14Z",
+        anchor_state: "clamped",
         result_version_id: 2,
         track_key: "2:101:1:17",
       },
@@ -2257,6 +3070,12 @@ test("loads track detail and renders a handoff link back to /history", async () 
   );
 
   expect(await screen.findByRole("heading", { name: "Track 17" })).toBeInTheDocument();
+  expect(screen.getByText("Camera 101")).toBeInTheDocument();
+  expect(screen.getByText(DEFAULT_ANCHOR)).toBeInTheDocument();
+  expect(screen.getByText(SHIFTED_ANCHOR)).toBeInTheDocument();
+  expect(screen.getByText("tracked")).toBeInTheDocument();
+  expect(screen.getAllByRole("img", { name: /Representative frame/i })).toHaveLength(3);
+  expect(screen.getByText("History handoff uses the nearest valid replay anchor for this track.")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "Open in history" })).toHaveAttribute(
     "href",
     expect.stringContaining("/history?camera_id=101"),
@@ -2264,13 +3083,13 @@ test("loads track detail and renders a handoff link back to /history", async () 
 });
 ```
 
-- [ ] **Step 2: Run the track-detail page tests and confirm they fail**
+- [ ] **Step 2: Run the job-detail and track-detail page tests and confirm they fail**
 
-Run: `npm test -- --run src/pages/HistoryTrackDetailPage.test.tsx`
+Run: `npm test -- --run src/pages/HistoryAnalysisJobDetailPage.test.tsx src/pages/HistoryTrackDetailPage.test.tsx`
 
-Expected: FAIL because the page component and route do not exist yet.
+Expected: FAIL because the page components and routes do not exist yet.
 
-- [ ] **Step 3: Implement the detail page and protected route**
+- [ ] **Step 3: Implement the detail pages and protected routes**
 
 ```ts
 // apps/web/src/history/historyApi.ts
@@ -2278,6 +3097,53 @@ export function getHistoryTrackDetail(accessToken: string, trackKey: string) {
   return apiRequest<HistoryTrackDetail>(`/history/tracks/${encodeURIComponent(trackKey)}`, {
     accessToken,
   });
+}
+```
+
+```tsx
+// apps/web/src/pages/HistoryAnalysisJobDetailPage.tsx
+import { Link, useParams } from "react-router-dom";
+
+export function HistoryAnalysisJobDetailPage({ accessToken }: { accessToken: string }) {
+  const { jobId = "" } = useParams();
+  const [job, setJob] = useState<HistoryAnalysisJob | null>(null);
+
+  useEffect(() => {
+    void getAnalysisJob(accessToken, Number.parseInt(jobId, 10)).then(setJob);
+  }, [accessToken, jobId]);
+
+  if (job === null) {
+    return <section className="page"><p>Loading analysis job...</p></section>;
+  }
+
+  return (
+    <section className="page history-analysis-job-detail">
+      <div className="history-analysis-job-detail__lead">
+        <p className="page__eyebrow">Phase 8 analysis job detail</p>
+        <h2 className="page__title">Analysis job {job.id}</h2>
+      </div>
+      <dl className="history-analysis-job-detail__summary">
+        <div><dt>Status</dt><dd>{job.status}</dd></div>
+        <div><dt>Progress</dt><dd>{job.progress_percent}%</dd></div>
+        <div><dt>Target version</dt><dd>{job.target_result_version.slug}</dd></div>
+        <div><dt>Failure stage</dt><dd>{job.failure_stage ?? "none"}</dd></div>
+      </dl>
+      <p>{job.failure_reason ?? "No failure recorded."}</p>
+      <ul className="history-analysis-job-detail__runs">
+        {job.runs.map((run) => (
+          <li key={run.id}>
+            <strong>Attempt {run.attempt_number}</strong>
+            <span>{run.worker_id}</span>
+            <span>{run.status}</span>
+            <span>{run.failure_stage ?? "no-stage"}</span>
+          </li>
+        ))}
+      </ul>
+      <Link to={`/history?camera_id=${job.primary_camera_id}&anchor_at=${encodeURIComponent(job.anchor_at)}&result_version_id=${job.target_result_version.id}`}>
+        Open in history
+      </Link>
+    </section>
+  );
 }
 ```
 
@@ -2314,19 +3180,35 @@ export function HistoryTrackDetailPage({ accessToken }: { accessToken: string })
         <h2 className="page__title">Track {detail.track_id}</h2>
       </div>
       <dl className="history-track-detail__summary">
+        <div><dt>Camera</dt><dd>{detail.camera_display_name}</dd></div>
         <div><dt>Version</dt><dd>{detail.result_version_slug}</dd></div>
+        <div><dt>Start</dt><dd>{detail.start_timestamp}</dd></div>
+        <div><dt>End</dt><dd>{detail.end_timestamp}</dd></div>
         <div><dt>Duration</dt><dd>{detail.duration_seconds.toFixed(1)}s</dd></div>
         <div><dt>Observations</dt><dd>{detail.observation_count}</dd></div>
+      </dl>
+      <dl className="history-track-detail__trajectory">
+        <div><dt>State</dt><dd>{detail.trajectory_summary.dominant_state}</dd></div>
+        <div><dt>Start anchor</dt><dd>{detail.trajectory_summary.start_anchor.join(", ")}</dd></div>
+        <div><dt>End anchor</dt><dd>{detail.trajectory_summary.end_anchor.join(", ")}</dd></div>
       </dl>
       <ul className="history-track-detail__frames">
         {detail.representative_frames.map((frame) => (
           <li key={frame.absolute_timestamp}>
+            <img
+              alt={`Representative frame ${frame.frame_index + 1}`}
+              className="history-track-detail__frame-preview"
+              src={frame.preview_image_url}
+            />
             <strong>{frame.absolute_timestamp}</strong>
             <span>{frame.score.toFixed(2)}</span>
             <span>{frame.alignment_status}</span>
           </li>
         ))}
       </ul>
+      {detail.history_handoff.anchor_state === "clamped" ? (
+        <p>History handoff uses the nearest valid replay anchor for this track.</p>
+      ) : null}
       <Link to={historyHref}>Open in history</Link>
     </section>
   );
@@ -2335,30 +3217,37 @@ export function HistoryTrackDetailPage({ accessToken }: { accessToken: string })
 
 ```tsx
 // apps/web/src/routes.tsx
+import { HistoryAnalysisJobDetailPage } from "./pages/HistoryAnalysisJobDetailPage";
 import { HistoryTrackDetailPage } from "./pages/HistoryTrackDetailPage";
 
+<Route
+  path="/history/jobs/:jobId"
+  element={<HistoryAnalysisJobDetailPage accessToken={accessToken} />}
+/>
 <Route
   path="/history/tracks/:trackKey"
   element={<HistoryTrackDetailPage accessToken={accessToken} />}
 />
 ```
 
-- [ ] **Step 4: Re-run the track-detail tests**
+- [ ] **Step 4: Re-run the job-detail and track-detail tests**
 
-Run: `npm test -- --run src/pages/HistoryTrackDetailPage.test.tsx src/App.test.tsx`
+Run: `npm test -- --run src/pages/HistoryAnalysisJobDetailPage.test.tsx src/pages/HistoryTrackDetailPage.test.tsx src/App.test.tsx`
 
-Expected: PASS with the detail page rendering and the protected route resolving under the history section.
+Expected: PASS with both detail pages rendering and the protected routes resolving under the history section.
 
 - [ ] **Step 5: Commit the detail-route slice**
 
 ```bash
 git add apps/web/src/history/historyApi.ts \
+        apps/web/src/pages/HistoryAnalysisJobDetailPage.tsx \
+        apps/web/src/pages/HistoryAnalysisJobDetailPage.test.tsx \
         apps/web/src/pages/HistoryTrackDetailPage.tsx \
         apps/web/src/pages/HistoryTrackDetailPage.test.tsx \
         apps/web/src/routes.tsx \
         apps/web/src/App.test.tsx \
         apps/web/src/styles.css
-git commit -m "feat: add phase8 track detail page"
+git commit -m "feat: add phase8 history detail routes"
 ```
 
 ## Task 7: Update History Copy and Run Full Phase 8 Verification
@@ -2378,9 +3267,9 @@ test("shows the Phase 8 history section copy after the workspace upgrade", async
     jsonResponse(
       createHistoryWorkspace({
         available_result_versions: [
-          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", coverage_status: "covered", is_selectable: true, selected: true },
+          { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", availability_state: "covered", is_selectable: true, selected: true },
         ],
-        selected_result_version: { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", coverage_status: "covered", is_selectable: true, selected: true },
+        selected_result_version: { id: 1, slug: "realtime", source_type: "realtime", display_name: "Realtime", availability_state: "covered", is_selectable: true, selected: true },
         recent_analysis_jobs: [],
         analysis_job_capabilities: { create: true, poll: true },
         track_search_capabilities: { search: true, detail: true },
@@ -2442,6 +3331,7 @@ uv run pytest \
 cd apps/web
 npm test -- --run \
   src/pages/HistoryPage.test.tsx \
+  src/pages/HistoryAnalysisJobDetailPage.test.tsx \
   src/pages/HistoryTrackDetailPage.test.tsx \
   src/App.test.tsx
 ```
@@ -2450,6 +3340,19 @@ Expected:
 
 - `pytest` reports all Phase 8 backend/system tests PASS
 - `vitest` reports all targeted history/frontend tests PASS
+
+Manual acceptance checklist:
+
+1. Open `/history` for a camera and historical anchor that has finalized recording coverage, then confirm the page copy reads `Phase 8 history analysis workspace`.
+2. Trigger `Run offline re-analysis` and confirm the recent-job panel transitions through `queued` or `processing` into a terminal state with visible `failure_stage` when a run fails.
+3. Open the secondary job detail page and confirm run attempts, worker identity, failure reason, and `failure_stage` render without reading server logs.
+4. Return to `/history`, select the newly produced offline result version, and confirm the workspace request includes `result_version_id=<offline-id>` and the rendered overlay/detail summary change to that version rather than only updating selector metadata.
+5. Run track search under the selected offline result version and confirm all three truthfulness states are visible:
+   - covered with at least one result link
+   - covered with zero items showing `No matching tracks for the selected filters.`
+   - no coverage showing `No result coverage for the selected version and window.`
+6. Open a track detail page and confirm camera identity, start time, end time, duration, and representative frame previews render.
+7. Use `Open in history` from a track detail page and confirm the link returns to `/history` with the same `camera_id` and `result_version_id`, plus a truthful `exact` or `clamped` handoff notice instead of an empty replay surface.
 
 - [ ] **Step 5: Commit the final Phase 8 slice**
 
@@ -2465,10 +3368,12 @@ git commit -m "feat: deliver phase8 history analysis workspace"
 **1. Spec coverage**
 
 - offline re-analysis jobs: Task 1, Task 2, Task 3
+- provider-bound historical media reads and frozen-baseline execution: Task 3
 - selectable result versions in `/history`: Task 3, Task 5
 - inactive/failed-version truthfulness and no-silent-fallback behavior: Task 3, Task 5
 - stale-worker recovery and retry-safe job orchestration: Task 1, Task 3
 - structured track search with coverage/no-coverage distinction and pagination hooks: Task 4, Task 5
+- secondary analysis-job inspection under the history domain: Task 5, Task 6
 - lightweight track detail and `/history` handoff: Task 4, Task 6
 - truthfulness of failure/progress states: Task 2, Task 3, Task 5
 - Phase 9/10-compatible boundaries: Task 3 and Task 4 keep result-version, job, and history handoff as reusable contracts
@@ -2480,7 +3385,7 @@ git commit -m "feat: deliver phase8 history analysis workspace"
 
 **3. Type consistency**
 
-- Analysis-job status names are fixed as `queued | processing | succeeded | failed | cancelled`.
+- Analysis-job status names are fixed as `queued | processing | succeeded | failed`.
 - Track identity is fixed as `result_version_id + camera_id + stream_session_id + track_id` encoded into `track_key`.
 - `/history` workspace additions use the same names everywhere:
   - `available_result_versions`
@@ -2488,5 +3393,5 @@ git commit -m "feat: deliver phase8 history analysis workspace"
   - `recent_analysis_jobs`
   - `analysis_job_capabilities`
   - `track_search_capabilities`
-- result-version truthfulness fields are fixed as `coverage_status` and `is_selectable`.
+- result-version truthfulness fields are fixed as `availability_state` and `is_selectable`.
 - track-search truthfulness is fixed as `coverage_state` plus required `resultVersionId`.
