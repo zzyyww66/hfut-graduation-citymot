@@ -2473,6 +2473,42 @@ def test_history_media_resolve_asset_path_reuses_cached_window_materialization(
     assert materialize_profile_calls == len(HISTORY_MEDIA_PROFILES)
 
 
+def test_history_media_materialization_releases_db_transaction_before_profile_work(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+    transaction_states: list[bool] = []
+    original_materialize_profile = provider._materialize_profile
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+
+        def record_transaction_state(*args: object, **kwargs: object):
+            transaction_states.append(session.in_transaction())
+            return original_materialize_profile(*args, **kwargs)
+
+        monkeypatch.setattr(provider, "_materialize_profile", record_transaction_state)
+
+        state = provider.materialize_window(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera.slug,
+            stream_session_id=None,
+            window_start=HISTORY_CLIP_READY_START,
+            window_end=HISTORY_CLIP_READY_END,
+        )
+
+    assert state.profiles["primary"].status == "ready"
+    assert transaction_states == [False] * len(HISTORY_MEDIA_PROFILES)
+
+
 def test_history_media_reuses_cached_window_materialization_after_realtime_ttl_age(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

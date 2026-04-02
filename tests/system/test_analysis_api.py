@@ -1152,7 +1152,7 @@ def test_history_media_materialization_uses_resolved_stream_session_for_cache_an
     assert cache_key in provider._state_cache
 
 
-def test_runner_uses_isolated_workspace_per_analysis_run_without_deleting_siblings(
+def test_runner_uses_isolated_workspace_per_analysis_run_and_cleans_extracted_frames(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1168,12 +1168,15 @@ def test_runner_uses_isolated_workspace_per_analysis_run_without_deleting_siblin
         def resolve_asset_path(self, *_args, **_kwargs):
             return playlist_path
 
+    extracted_frame_roots: list[Path] = []
+
     def fake_subprocess_run(args, **_kwargs):
         command = [str(token) for token in args]
         if command[0] == "ffprobe":
             return subprocess.CompletedProcess(args=args, returncode=0, stdout="0.000000\n", stderr="")
         if command[0] == "ffmpeg":
             frames_root = Path(command[-1]).parent
+            extracted_frame_roots.append(frames_root)
             frames_root.mkdir(parents=True, exist_ok=True)
             (frames_root / "000001.jpg").write_bytes(b"jpeg")
             return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
@@ -1227,8 +1230,13 @@ def test_runner_uses_isolated_workspace_per_analysis_run_without_deleting_siblin
         )
 
     assert sentinel.exists()
-    assert (camera_root / "run-101" / "frames" / "000001.jpg").exists()
-    assert (camera_root / "run-102" / "frames" / "000001.jpg").exists()
+    assert extracted_frame_roots == [
+        camera_root / "run-101" / "frames",
+        camera_root / "run-102" / "frames",
+    ]
+    assert extracted_frame_roots[0] != extracted_frame_roots[1]
+    assert not any(camera_root.rglob("*.jpg"))
+    assert not any(path.name == "frames" for path in camera_root.rglob("*"))
 
 
 def test_runner_parses_all_tracking_label_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1305,6 +1313,8 @@ def test_runner_tracker_failure_reports_truncated_stdout_stderr_context(
     playlist_path = tmp_path / "index.m3u8"
     playlist_path.write_text("#EXTM3U\n", encoding="utf-8")
 
+    extracted_frames_root: Path | None = None
+
     class FakeHistoryProvider:
         def materialize_window(self, *_args, **_kwargs):
             return SimpleNamespace(stream_session_id=333)
@@ -1313,11 +1323,13 @@ def test_runner_tracker_failure_reports_truncated_stdout_stderr_context(
             return playlist_path
 
     def fake_subprocess_run(args, **_kwargs):
+        nonlocal extracted_frames_root
         command = [str(token) for token in args]
         if command[0] == "ffprobe":
             return subprocess.CompletedProcess(args=args, returncode=0, stdout="0.000000\n", stderr="")
         if command[0] == "ffmpeg":
             frames_root = Path(command[-1]).parent
+            extracted_frames_root = frames_root
             frames_root.mkdir(parents=True, exist_ok=True)
             (frames_root / "000001.jpg").write_bytes(b"jpeg")
             return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
@@ -1354,9 +1366,12 @@ def test_runner_tracker_failure_reports_truncated_stdout_stderr_context(
                 window_start=HISTORY_BASE,
                 window_end=HISTORY_BASE + timedelta(milliseconds=40),
                 target_result_version_id=888,
+                analysis_job_run_id=14,
             )
 
     message = str(raised.value)
     assert "BoxMOT tracking failed with exit code 72" in message
+    assert extracted_frames_root is not None
+    assert not extracted_frames_root.exists()
     assert "stderr-context" in message
     assert "stdout-context" in message

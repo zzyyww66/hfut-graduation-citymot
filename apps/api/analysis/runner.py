@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import math
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from uuid import uuid4
@@ -215,6 +216,12 @@ def _analysis_workspace_root(
     return workspace_root
 
 
+def _cleanup_analysis_workspace(*, frames_root: Path, analysis_root: Path) -> None:
+    shutil.rmtree(frames_root, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        analysis_root.rmdir()
+
+
 def run_offline_reanalysis_job(
     *,
     db: Session,
@@ -275,115 +282,118 @@ def run_offline_reanalysis_job(
     )
     frames_root = analysis_root / "frames"
     frames_root.mkdir(parents=True, exist_ok=False)
+    tracks_by_frame: dict[int, list[dict[str, object]]] = {}
     try:
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-vsync",
-                "0",
-                "-i",
-                str(playlist_path),
-                str(frames_root / "%06d.jpg"),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except subprocess.CalledProcessError as error:
-        raise RunnerPreparationError(_format_subprocess_failure("ffmpeg extraction", error)) from error
-    extracted_frame_paths = sorted(frames_root.glob("*.jpg"))
-    if len(extracted_frame_paths) != len(base_frame_timestamps_ms):
-        raise RunnerPreparationError(
-            "Extracted frame count does not match probed history media timing for offline reanalysis"
-        )
-    leading_gap_offset_ms = max(
-        int(round((_normalize_utc(effective_media_start) - _normalize_utc(window_start)).total_seconds() * 1000.0)),
-        0,
-    )
-    frame_timestamps_ms = [
-        leading_gap_offset_ms + frame_timestamp_ms
-        for frame_timestamp_ms in base_frame_timestamps_ms
-    ]
-
-    with tempfile.TemporaryDirectory(prefix=f"phase8-offline-reanalysis-{camera_id}-") as run_root:
         try:
             subprocess.run(
                 [
-                    "uv",
-                    "run",
-                    "python",
-                    "-m",
-                    "boxmot.engine.cli",
-                    "track",
-                    str(baseline["detector"]),
-                    str(baseline["reid"]),
-                    str(baseline["tracker"]),
-                    "--source",
-                    str(frames_root),
-                    "--project",
-                    run_root,
-                    "--name",
-                    "offline-reanalysis",
-                    "--exist-ok",
-                    "--save-txt",
-                    "--device",
-                    "cpu",
-                    "--tracker-config",
-                    str(tracker_config_path),
+                    "ffmpeg",
+                    "-y",
+                    "-vsync",
+                    "0",
+                    "-i",
+                    str(playlist_path),
+                    str(frames_root / "%06d.jpg"),
                 ],
                 check=True,
                 capture_output=True,
                 text=True,
             )
         except subprocess.CalledProcessError as error:
-            raise TrackerExecutionError(_format_subprocess_failure("BoxMOT tracking", error)) from error
+            raise RunnerPreparationError(_format_subprocess_failure("ffmpeg extraction", error)) from error
+        extracted_frame_paths = sorted(frames_root.glob("*.jpg"))
+        if len(extracted_frame_paths) != len(base_frame_timestamps_ms):
+            raise RunnerPreparationError(
+                "Extracted frame count does not match probed history media timing for offline reanalysis"
+            )
+        leading_gap_offset_ms = max(
+            int(round((_normalize_utc(effective_media_start) - _normalize_utc(window_start)).total_seconds() * 1000.0)),
+            0,
+        )
+        frame_timestamps_ms = [
+            leading_gap_offset_ms + frame_timestamp_ms
+            for frame_timestamp_ms in base_frame_timestamps_ms
+        ]
 
-        tracks_by_frame: dict[int, list[dict[str, object]]] = {}
-        labels_root = Path(run_root) / "offline-reanalysis" / "labels"
-        if labels_root.exists() and not labels_root.is_dir():
-            raise TrackerExecutionError(f"Unexpected BoxMOT labels path (not a directory): {labels_root}")
-        txt_files = sorted(labels_root.glob("*.txt")) if labels_root.exists() else []
-        if labels_root.exists() and not txt_files and any(labels_root.iterdir()):
-            raise TrackerExecutionError(f"BoxMOT labels directory contained no parseable .txt files: {labels_root}")
-        if txt_files:
+        with tempfile.TemporaryDirectory(prefix=f"phase8-offline-reanalysis-{camera_id}-") as run_root:
             try:
-                for txt_file in txt_files:
-                    with txt_file.open("r", encoding="utf-8") as handle:
-                        for line_number, raw_line in enumerate(handle, start=1):
-                            line = raw_line.strip()
-                            if not line:
-                                continue
-                            values = line.split(",")
-                            if len(values) < 8:
-                                raise TrackerExecutionError(
-                                    f"Malformed BoxMOT label line in {txt_file.name}:{line_number}: {line}"
+                subprocess.run(
+                    [
+                        "uv",
+                        "run",
+                        "python",
+                        "-m",
+                        "boxmot.engine.cli",
+                        "track",
+                        str(baseline["detector"]),
+                        str(baseline["reid"]),
+                        str(baseline["tracker"]),
+                        "--source",
+                        str(frames_root),
+                        "--project",
+                        run_root,
+                        "--name",
+                        "offline-reanalysis",
+                        "--exist-ok",
+                        "--save-txt",
+                        "--device",
+                        "cpu",
+                        "--tracker-config",
+                        str(tracker_config_path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except subprocess.CalledProcessError as error:
+                raise TrackerExecutionError(_format_subprocess_failure("BoxMOT tracking", error)) from error
+
+            labels_root = Path(run_root) / "offline-reanalysis" / "labels"
+            if labels_root.exists() and not labels_root.is_dir():
+                raise TrackerExecutionError(f"Unexpected BoxMOT labels path (not a directory): {labels_root}")
+            txt_files = sorted(labels_root.glob("*.txt")) if labels_root.exists() else []
+            if labels_root.exists() and not txt_files and any(labels_root.iterdir()):
+                raise TrackerExecutionError(f"BoxMOT labels directory contained no parseable .txt files: {labels_root}")
+            if txt_files:
+                try:
+                    for txt_file in txt_files:
+                        with txt_file.open("r", encoding="utf-8") as handle:
+                            for line_number, raw_line in enumerate(handle, start=1):
+                                line = raw_line.strip()
+                                if not line:
+                                    continue
+                                values = line.split(",")
+                                if len(values) < 8:
+                                    raise TrackerExecutionError(
+                                        f"Malformed BoxMOT label line in {txt_file.name}:{line_number}: {line}"
+                                    )
+                                frame_token, track_token, x, y, w, h, score, class_id, *_rest = values
+                                frame_number = int(frame_token)
+                                if frame_number < 1 or frame_number > len(frame_timestamps_ms):
+                                    raise TrackerExecutionError(
+                                        f"BoxMOT tracking emitted out-of-range frame {frame_number} for camera {camera_id}"
+                                    )
+                                tracks_by_frame.setdefault(frame_number, []).append(
+                                    {
+                                        "track_id": int(track_token),
+                                        "bbox": [
+                                            float(x),
+                                            float(y),
+                                            float(x) + float(w),
+                                            float(y) + float(h),
+                                        ],
+                                        "score": float(score),
+                                        "class_id": int(class_id),
+                                    }
                                 )
-                            frame_token, track_token, x, y, w, h, score, class_id, *_rest = values
-                            frame_number = int(frame_token)
-                            if frame_number < 1 or frame_number > len(frame_timestamps_ms):
-                                raise TrackerExecutionError(
-                                    f"BoxMOT tracking emitted out-of-range frame {frame_number} for camera {camera_id}"
-                                )
-                            tracks_by_frame.setdefault(frame_number, []).append(
-                                {
-                                    "track_id": int(track_token),
-                                    "bbox": [
-                                        float(x),
-                                        float(y),
-                                        float(x) + float(w),
-                                        float(y) + float(h),
-                                    ],
-                                    "score": float(score),
-                                    "class_id": int(class_id),
-                                }
-                            )
-            except TrackerExecutionError:
-                raise
-            except Exception as error:
-                raise TrackerExecutionError(
-                    f"Failed to parse BoxMOT tracking output for camera {camera_id}: {error}"
-                ) from error
+                except TrackerExecutionError:
+                    raise
+                except Exception as error:
+                    raise TrackerExecutionError(
+                        f"Failed to parse BoxMOT tracking output for camera {camera_id}: {error}"
+                    ) from error
+    finally:
+        _cleanup_analysis_workspace(frames_root=frames_root, analysis_root=analysis_root)
 
     frames: list[ReanalysisFrameRecord] = []
     for frame_number, frame_timestamp_ms in enumerate(frame_timestamps_ms, start=1):
