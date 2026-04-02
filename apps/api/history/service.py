@@ -8,9 +8,12 @@ from sqlalchemy.orm import Session
 
 from apps.api.db.models import AnalysisResultVersion, Camera, FrameResult, RecordingSegment
 from apps.api.devices.service import list_cameras
+from apps.api.analysis.service import list_analysis_jobs
 from apps.api.history.schemas import (
+    HistoryAnalysisJobSummaryRead,
     HistoryCameraOptionRead,
     HistoryMediaDescriptorRead,
+    HistoryResultVersionOptionRead,
     HistorySelectionRead,
     HistoryTimelineItemRead,
     HistoryTimelineRead,
@@ -21,7 +24,11 @@ from apps.api.history.schemas import (
 from apps.api.history.tickets import history_media_ticket_expires_at, issue_history_media_ticket
 from apps.api.recordings.service import build_recording_gaps, ensure_camera_exists, list_recording_segments
 from apps.api.results.schemas import ResultCoverageRead, ResultOverlayRead
-from apps.api.results.service import query_camera_result_coverage, query_camera_result_overlay
+from apps.api.results.service import (
+    list_analysis_result_versions,
+    query_camera_result_coverage,
+    query_camera_result_overlay,
+)
 from apps.api.settings import get_settings
 
 RESULT_INTERVAL_PADDING = timedelta(milliseconds=250)
@@ -430,11 +437,43 @@ def build_history_workspace(
         (overlay for overlay in overlays if overlay.camera_id == primary_camera.id),
         None,
     )
+    selected_version_id = result_version_id if result_version_id is not None else (
+        None if primary_overlay is None else primary_overlay.result_version_id
+    )
+    version_rows = list_analysis_result_versions(
+        db,
+        camera_id=primary_camera.id,
+        window_start=window_start,
+        window_end=window_end,
+        include_selected_version_id=selected_version_id,
+    )
+    available_versions = [
+        HistoryResultVersionOptionRead(
+            id=version.id,
+            slug=version.slug,
+            source_type=version.source_type,
+            display_name=version.display_name,
+            availability_state=version.availability_state,
+            is_selectable=version.is_active and version.availability_state in {"covered", "degraded"},
+            selected=version.id == selected_version_id,
+        )
+        for version in version_rows
+    ]
+    selected_version = next((version for version in available_versions if version.selected), None)
+    if result_version_id is not None and selected_version is None:
+        raise ValueError(f"Requested history result version {result_version_id} does not exist")
     detail_notes = [
         f"{channel.display_name}: {channel.anchor_label}"
         for channel in channels
         if channel.channel_state != "ready"
     ]
+    if selected_version is not None and selected_version.availability_state == "no_coverage":
+        detail_notes.append(f"Selected result version '{selected_version.slug}' has no coverage for this window.")
+    if selected_version is not None and selected_version.availability_state == "incomplete":
+        detail_notes.append(f"Selected result version '{selected_version.slug}' is incomplete for this window.")
+    if selected_version is not None and selected_version.availability_state == "degraded":
+        detail_notes.append(f"Selected result version '{selected_version.slug}' is degraded for this window.")
+    recent_jobs = list_analysis_jobs(db, user_id=user_id, limit=get_settings().analysis_job_max_recent)
 
     return HistoryWorkspaceSnapshotRead(
         selection=HistorySelectionRead(
@@ -443,7 +482,7 @@ def build_history_workspace(
             window_end=window_end,
             primary_camera_id=primary_camera.id,
             camera_ids=[camera.id for camera in selected_cameras],
-            result_version_id=result_version_id,
+            result_version_id=selected_version_id,
         ),
         available_cameras=[
             HistoryCameraOptionRead(
@@ -453,6 +492,21 @@ def build_history_workspace(
             )
             for camera in available_cameras
         ],
+        available_result_versions=available_versions,
+        selected_result_version=selected_version,
+        recent_analysis_jobs=[
+            HistoryAnalysisJobSummaryRead(
+                id=job.id,
+                status=job.status,
+                progress_percent=job.progress_percent,
+                primary_camera_id=job.primary_camera_id,
+                target_result_version_id=job.target_result_version.id,
+                target_result_version_slug=job.target_result_version.slug,
+                created_at=job.created_at,
+                updated_at=job.finished_at or job.started_at or job.created_at,
+            )
+            for job in recent_jobs
+        ],
         primary_channel=primary_channel,
         secondary_channels=[channel for channel in channels if channel.camera_id != primary_camera.id],
         detail_summary=HistoryWorkspaceDetailSummaryRead(
@@ -461,8 +515,16 @@ def build_history_workspace(
             window_end=window_end,
             primary_camera_id=primary_channel.camera_id,
             primary_camera_name=primary_channel.display_name,
-            result_version_id=primary_overlay.result_version_id if primary_overlay is not None else result_version_id,
-            result_version_slug=None if primary_overlay is None else primary_overlay.result_version_slug,
+            result_version_id=(
+                selected_version.id
+                if selected_version is not None
+                else (primary_overlay.result_version_id if primary_overlay is not None else result_version_id)
+            ),
+            result_version_slug=(
+                selected_version.slug
+                if selected_version is not None
+                else (None if primary_overlay is None else primary_overlay.result_version_slug)
+            ),
             alignment_warning_count_total=sum(timeline.alignment_warning_count_total for timeline in timelines),
             notes=detail_notes,
         ),
@@ -470,6 +532,8 @@ def build_history_workspace(
         overlays=overlays,
         media=media_descriptors,
         export_capabilities={"snapshot": True, "clip": True},
+        analysis_job_capabilities={"create": True, "poll": True},
+        track_search_capabilities={"search": True, "detail": True},
         server_time=datetime.now(UTC),
     )
 

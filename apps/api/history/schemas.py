@@ -109,9 +109,33 @@ class HistoryWorkspaceDetailSummaryRead(BaseModel):
     notes: list[str]
 
 
+class HistoryResultVersionOptionRead(BaseModel):
+    id: int
+    slug: str
+    source_type: str
+    display_name: str
+    availability_state: Literal["covered", "no_coverage", "incomplete", "degraded"]
+    is_selectable: bool
+    selected: bool
+
+
+class HistoryAnalysisJobSummaryRead(BaseModel):
+    id: int
+    status: str
+    progress_percent: int
+    primary_camera_id: int
+    target_result_version_id: int
+    target_result_version_slug: str
+    created_at: datetime
+    updated_at: datetime
+
+
 class HistoryWorkspaceSnapshotRead(BaseModel):
     selection: HistorySelectionRead
     available_cameras: list[HistoryCameraOptionRead]
+    available_result_versions: list[HistoryResultVersionOptionRead]
+    selected_result_version: HistoryResultVersionOptionRead | None
+    recent_analysis_jobs: list[HistoryAnalysisJobSummaryRead]
     primary_channel: HistoryWorkspaceChannelRead
     secondary_channels: list[HistoryWorkspaceChannelRead]
     detail_summary: HistoryWorkspaceDetailSummaryRead
@@ -119,6 +143,8 @@ class HistoryWorkspaceSnapshotRead(BaseModel):
     overlays: list[ResultOverlayRead]
     media: list[HistoryMediaDescriptorRead]
     export_capabilities: dict[str, bool]
+    analysis_job_capabilities: dict[str, bool]
+    track_search_capabilities: dict[str, bool]
     server_time: datetime
 
 

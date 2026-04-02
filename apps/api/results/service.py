@@ -3,14 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Mapping
+from typing import Iterator, Mapping
 
 from sqlalchemy import and_, asc, case, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from apps.api.db.models import Camera, RecordingSegment, StreamSession
+from apps.api.db.models import AnalysisJob, Camera, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal
 from apps.api.db.models.results import (
     AnalysisResultVersion,
@@ -24,6 +25,7 @@ from apps.api.realtime.event_hub import publish_overlay_updated, publish_result_
 from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.realtime.schemas import RealtimeEventRead
 from apps.api.results.schemas import (
+    AnalysisResultVersionRead,
     CameraResultStatusRead,
     ResultCoverageRead,
     ResultFrameIngest,
@@ -59,6 +61,15 @@ def _insert_result_version_row(db: Session, version: AnalysisResultVersion) -> A
         db.add(version)
         db.flush()
     return version
+
+
+@contextmanager
+def _write_transaction(db: Session) -> Iterator[None]:
+    """Open a write scope that also works when the session already autobegan."""
+
+    transaction = db.begin_nested() if db.in_transaction() else db.begin()
+    with transaction:
+        yield
 
 
 def ensure_analysis_result_version(
@@ -360,7 +371,7 @@ def _record_failed_batch_delivery(
     error_detail: str,
 ) -> None:
     received_at = datetime.now(UTC)
-    with db.begin():
+    with _write_transaction(db):
         batch = _find_batch(
             db,
             version_id=version_id,
@@ -408,7 +419,7 @@ def _record_conflict_batch_delivery(
     error_detail: str,
 ) -> None:
     received_at = datetime.now(UTC)
-    with db.begin():
+    with _write_transaction(db):
         batch = _find_batch(
             db,
             version_id=version_id,
@@ -464,6 +475,69 @@ def _resolve_effective_version_id_for_camera(
     )
 
 
+def list_analysis_result_versions(
+    db: Session,
+    *,
+    camera_id: int,
+    window_start: datetime,
+    window_end: datetime,
+    include_selected_version_id: int | None = None,
+) -> list[AnalysisResultVersionRead]:
+    rows = db.execute(
+        select(
+            AnalysisResultVersion,
+            AnalysisJob.status.label("job_status"),
+            func.count(FrameResult.id).label("frame_count"),
+        )
+        .outerjoin(AnalysisJob, AnalysisJob.target_result_version_id == AnalysisResultVersion.id)
+        .outerjoin(
+            FrameResult,
+            (FrameResult.analysis_result_version_id == AnalysisResultVersion.id)
+            & (FrameResult.camera_id == camera_id)
+            & (FrameResult.absolute_timestamp >= window_start)
+            & (FrameResult.absolute_timestamp < window_end),
+        )
+        .where(
+            (AnalysisResultVersion.is_active.is_(True))
+            | (AnalysisResultVersion.id == include_selected_version_id)
+        )
+        .group_by(AnalysisResultVersion.id, AnalysisJob.status)
+        .order_by(
+            desc(case((AnalysisResultVersion.source_type == "offline_reanalysis", 1), else_=0)),
+            desc(AnalysisResultVersion.created_at),
+            desc(AnalysisResultVersion.id),
+        )
+    ).all()
+
+    def _availability_state(*, is_active: bool, frame_count: int, job_status: str | None) -> str:
+        if is_active and job_status == "failed":
+            return "degraded"
+        if not is_active and job_status in {"queued", "processing", "failed"}:
+            return "incomplete"
+        if frame_count == 0:
+            return "no_coverage"
+        if is_active:
+            return "covered"
+        return "incomplete"
+
+    return [
+        AnalysisResultVersionRead(
+            id=version.id,
+            slug=version.slug,
+            source_type=version.source_type,
+            display_name=version.display_name,
+            is_active=version.is_active,
+            availability_state=_availability_state(
+                is_active=version.is_active,
+                frame_count=int(frame_count or 0),
+                job_status=job_status,
+            ),
+            created_at=_ensure_utc_timestamp(version.created_at),
+        )
+        for version, job_status, frame_count in rows
+    ]
+
+
 def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> ResultIngestBatchRead:
     """Persist a versioned analysis result batch with batch and record idempotency."""
 
@@ -475,7 +549,7 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
     version_id: int | None = None
     diagnostics_allowed = False
     try:
-        with db.begin():
+        with _write_transaction(db):
             version = ensure_analysis_result_version(db, payload.result_source_type, payload.result_version_slug)
             version_id = version.id
             camera = db.get(Camera, payload.camera_id)

@@ -120,8 +120,19 @@ class ResultCoverageRead(BaseModel):
     unaligned_frame_count: int
 
 
+class AnalysisResultVersionRead(BaseModel):
+    id: int
+    slug: str
+    source_type: str
+    display_name: str
+    is_active: bool
+    availability_state: Literal["covered", "no_coverage", "incomplete", "degraded"]
+    created_at: datetime
+
+
 __all__ = [
     "CameraResultStatusRead",
+    "AnalysisResultVersionRead",
     "ResultCoverageRead",
     "ResultFrameIngest",
     "ResultIngestBatchCreate",

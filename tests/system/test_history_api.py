@@ -617,6 +617,12 @@ def test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker
     assert any(item["kind"] == "result_coverage" for item in body["timelines"][0]["items"])
     assert body["secondary_channels"][0]["channel_state"] == "no_overlay"
     assert body["detail_summary"]["primary_camera_id"] == camera_id
+    assert body["selected_result_version"]["id"] == result_version_id
+    assert body["selected_result_version"]["availability_state"] == "covered"
+    assert any(version["slug"] == "realtime" for version in body["available_result_versions"])
+    assert body["recent_analysis_jobs"] == []
+    assert body["analysis_job_capabilities"] == {"create": True, "poll": True}
+    assert body["track_search_capabilities"] == {"search": True, "detail": True}
     assert any(media["playlist_url"].startswith("/api/v1/history/media/cameras/") for media in body["media"])
 
 

@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from apps.api.analysis.runtime import get_analysis_runtime_manager
 from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.routes.auth import router as auth_router
 from apps.api.routes.devices import router as devices_router
@@ -18,9 +19,11 @@ from apps.api.settings import get_settings
 @asynccontextmanager
 async def app_lifespan(_: FastAPI):
     get_ingestion_runtime_manager()
+    get_analysis_runtime_manager().start()
     try:
         yield
     finally:
+        get_analysis_runtime_manager().stop()
         get_ingestion_runtime_manager().stop_all()
 
 
