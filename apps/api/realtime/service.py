@@ -579,8 +579,7 @@ def build_media_descriptors(
                 )
                 status = "degraded"
             else:
-                profile_state = media_state.profiles.get(profile)
-                status = "unavailable" if profile_state is None else profile_state.status
+                status = media_state.profiles[profile].status
         descriptors.append(
             RealtimeMediaDescriptorRead(
                 camera_id=channel.camera_id,

@@ -191,6 +191,51 @@ def test_realtime_dashboard_uses_media_provider_accessor(
     assert all(item["status"] == "ready" for item in body["media"])
 
 
+def test_realtime_dashboard_requires_requested_profile_from_media_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    from apps.api.realtime.media import RealtimeHlsProfileState, RealtimeHlsSessionState
+
+    class StubProvider:
+        def materialize(
+            self,
+            _db: object,
+            *,
+            camera_id: int,
+            camera_slug: str,
+            stream_session_id: int | None,
+            profile: str,
+        ) -> RealtimeHlsSessionState:
+            wrong_profile = "tile" if profile == "primary" else "primary"
+            return RealtimeHlsSessionState(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                stream_root=None,
+                profiles={
+                    wrong_profile: RealtimeHlsProfileState(
+                        profile=wrong_profile,
+                        status="ready",
+                        playlist_path=tmp_path / f"{camera_slug}-{wrong_profile}.m3u8",
+                        asset_names=(),
+                    )
+                },
+                latest_segment_end=None,
+                error=None,
+            )
+
+    monkeypatch.setattr(
+        "apps.api.realtime.service.get_realtime_media_provider",
+        lambda: StubProvider(),
+    )
+
+    with pytest.raises(KeyError):
+        client.get("/api/v1/realtime/dashboard", headers=headers)
+
+
 def test_realtime_dashboard_snapshot_marks_unusable_primary_media_unavailable_and_emits_platform_event(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
