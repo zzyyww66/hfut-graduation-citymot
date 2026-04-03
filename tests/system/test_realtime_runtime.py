@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from sqlalchemy import select
 
-from apps.api.db.models import PlatformRuntimeEvent, RecordingSegment
+from apps.api.db.models import PlatformRuntimeEvent, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from apps.api.settings import get_settings
@@ -66,14 +66,46 @@ def _write_real_segment_artifacts(segment: RecordingSegment, *, camera_slug: str
     (segment_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
 
+def _write_source_video(
+    path: Path,
+    *,
+    fps: float,
+    frame_count: int,
+    size: tuple[int, int] = (72, 48),
+) -> None:
+    writer = cv2.VideoWriter(
+        str(path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        size,
+    )
+    assert writer.isOpened(), f"Failed to open video writer for {path}"
+    for frame_index in range(frame_count):
+        frame = np.full((size[1], size[0], 3), 24 + frame_index, dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+
+
 def test_realtime_dashboard_snapshot_exposes_usable_primary_hls_and_runtime_media_events(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
     client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    source_path = tmp_path / "demo-01-source.mp4"
+    _write_source_video(source_path, fps=12.0, frame_count=48)
 
     with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.normalized_source = {
+            "source_type": "simulated_edge",
+            "resolved_uri": str(source_path),
+            "health_state": "healthy",
+            "last_error": None,
+        }
+        session.add(stream_session)
+
         segment = session.scalar(
             select(RecordingSegment).where(
                 RecordingSegment.camera_id == camera_id,
@@ -122,6 +154,11 @@ def test_realtime_dashboard_snapshot_exposes_usable_primary_hls_and_runtime_medi
     playlist_response = client.get(primary_media["playlist_url"])
     assert playlist_response.status_code == 200
     assert "#EXTM3U" in playlist_response.text
+
+    direct_playlist_path = tmp_path / "hls" / "_direct" / "demo-01" / str(stream_session_id) / "primary" / "index.m3u8"
+    recording_playlist_path = tmp_path / "hls" / "demo-01" / str(stream_session_id) / "primary" / "index.m3u8"
+    assert direct_playlist_path.exists()
+    assert not recording_playlist_path.exists()
 
     focused_channel = next(item for item in body["channels"] if item["camera_id"] == camera_id)
     history_query = parse_qs(urlparse(focused_channel["history_handoff_url"]).query)

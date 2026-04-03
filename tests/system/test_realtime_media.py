@@ -1043,6 +1043,43 @@ def test_realtime_media_routes_reuse_materialized_state_for_unchanged_source_win
     assert materialize_source_calls == 1
 
 
+def test_realtime_media_routes_resolve_primary_assets_through_mixed_provider_direct_primary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers = build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+    _write_source_video(tmp_path / "hls-cam-01.mp4", fps=12.0, frame_count=36)
+    ticket = issue_media_ticket(
+        user_id=1,
+        camera_id=camera_id,
+        profile="primary",
+        stream_session_id=stream_session_id,
+    )
+
+    playlist_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": ticket},
+    )
+
+    assert playlist_response.status_code == 200
+    asset_reference = next(
+        line for line in playlist_response.text.splitlines() if line and not line.startswith("#")
+    )
+    assert asset_reference.startswith("segment-")
+    assert "ticket=" in asset_reference
+
+    asset_response = client.get(urljoin(str(playlist_response.request.url), asset_reference))
+
+    direct_playlist_path = tmp_path / "hls" / "_direct" / camera_slug / str(stream_session_id) / "primary" / "index.m3u8"
+    recording_playlist_path = tmp_path / "hls" / camera_slug / str(stream_session_id) / "primary" / "index.m3u8"
+
+    assert asset_response.status_code == 200
+    assert direct_playlist_path.exists()
+    assert not recording_playlist_path.exists()
+
+
 def test_realtime_media_routes_reject_rolled_off_transport_segments(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
