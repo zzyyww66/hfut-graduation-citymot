@@ -4,7 +4,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from pydantic import ValidationError
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 
 from apps.api.analysis import ANALYSIS_JOB_TYPES
 from apps.api.db.base import Base
@@ -46,6 +46,12 @@ def test_auto_startup_analysis_contract_is_registered() -> None:
     assert ANALYSIS_JOB_TYPES == ("offline_reanalysis", "auto_startup")
     assert AnalysisJob.__table__.c.job_type.type.enums == list(ANALYSIS_JOB_TYPES)
     assert AnalysisJob.__table__.c.requested_by_user_id.nullable is True
+    assert next(iter(AnalysisJob.__table__.c.requested_by_user_id.foreign_keys)).ondelete == "SET NULL"
+    assert StreamSession.__table__.c.analysis_state.nullable is False
+    assert StreamSession.__table__.c.analysis_state.default is not None
+    assert StreamSession.__table__.c.analysis_state.default.arg == "stopped"
+    assert StreamSession.__table__.c.analysis_state.server_default is not None
+    assert str(StreamSession.__table__.c.analysis_state.server_default.arg) == "stopped"
     assert {
         "analysis_state",
         "analysis_origin",
@@ -134,10 +140,56 @@ def test_phase_eight_auto_realtime_migration_adds_stream_session_analysis_column
     monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
     get_settings.cache_clear()
 
-    command.upgrade(Config("alembic.ini"), "head")
+    alembic_config = Config("alembic.ini")
+    command.upgrade(alembic_config, "20260402_0012")
 
     engine = create_engine(database_url)
     try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO cameras (slug, name, source_type, source_uri)
+                    VALUES (:slug, :name, :source_type, :source_uri)
+                    """
+                ),
+                {
+                    "slug": "camera-01",
+                    "name": "Camera 01",
+                    "source_type": "rtsp",
+                    "source_uri": "rtsp://camera-01",
+                },
+            )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO stream_sessions (
+                        camera_id,
+                        status,
+                        health_state,
+                        reconnect_backoff_seconds,
+                        normalized_source
+                    )
+                    VALUES (
+                        :camera_id,
+                        :status,
+                        :health_state,
+                        :reconnect_backoff_seconds,
+                        :normalized_source
+                    )
+                    """
+                ),
+                {
+                    "camera_id": 1,
+                    "status": "running",
+                    "health_state": "healthy",
+                    "reconnect_backoff_seconds": 5,
+                    "normalized_source": '{"uri": "rtsp://camera-01"}',
+                },
+            )
+
+        command.upgrade(alembic_config, "head")
+
         inspector = inspect(engine)
         analysis_job_columns = {
             column["name"]: column for column in inspector.get_columns("analysis_jobs")
@@ -145,8 +197,14 @@ def test_phase_eight_auto_realtime_migration_adds_stream_session_analysis_column
         stream_session_columns = {
             column["name"]: column for column in inspector.get_columns("stream_sessions")
         }
+        requested_by_user_fk = next(
+            foreign_key
+            for foreign_key in inspector.get_foreign_keys("analysis_jobs")
+            if foreign_key["constrained_columns"] == ["requested_by_user_id"]
+        )
 
         assert analysis_job_columns["requested_by_user_id"]["nullable"] is True
+        assert requested_by_user_fk["options"].get("ondelete") == "SET NULL"
         assert {
             "analysis_state",
             "analysis_origin",
@@ -155,10 +213,32 @@ def test_phase_eight_auto_realtime_migration_adds_stream_session_analysis_column
             "analysis_failure_stage",
             "analysis_failure_reason",
         } <= set(stream_session_columns)
+        assert stream_session_columns["analysis_state"]["nullable"] is False
+        assert "stopped" in str(stream_session_columns["analysis_state"]["default"]).lower()
         assert any(
             "auto_startup" in (constraint.get("sqltext") or "")
             for constraint in inspector.get_check_constraints("analysis_jobs")
         )
+        with engine.connect() as connection:
+            analysis_states = connection.execute(text("SELECT analysis_state FROM stream_sessions")).scalars().all()
+        assert analysis_states == ["stopped"]
     finally:
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_phase_eight_auto_realtime_migration_rejects_unsafe_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase8_auto_realtime_downgrade.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+
+    alembic_config = Config("alembic.ini")
+    command.upgrade(alembic_config, "head")
+
+    with pytest.raises(RuntimeError, match="irreversible"):
+        command.downgrade(alembic_config, "20260402_0012")
+
+    get_settings.cache_clear()

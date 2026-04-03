@@ -28,10 +28,18 @@ _NEW_ANALYSIS_JOB_TYPE = sa.Enum(
 
 def upgrade() -> None:
     with op.batch_alter_table("analysis_jobs", recreate="always") as batch_op:
+        batch_op.drop_constraint("fk_analysis_jobs_requested_by_user_id_users", type_="foreignkey")
         batch_op.alter_column(
             "requested_by_user_id",
             existing_type=sa.Integer(),
             nullable=True,
+        )
+        batch_op.create_foreign_key(
+            "fk_analysis_jobs_requested_by_user_id_users",
+            "users",
+            ["requested_by_user_id"],
+            ["id"],
+            ondelete="SET NULL",
         )
         batch_op.alter_column(
             "job_type",
@@ -41,7 +49,14 @@ def upgrade() -> None:
         )
 
     with op.batch_alter_table("stream_sessions") as batch_op:
-        batch_op.add_column(sa.Column("analysis_state", sa.String(length=32), nullable=True))
+        batch_op.add_column(
+            sa.Column(
+                "analysis_state",
+                sa.String(length=32),
+                nullable=False,
+                server_default="stopped",
+            )
+        )
         batch_op.add_column(sa.Column("analysis_origin", sa.String(length=32), nullable=True))
         batch_op.add_column(sa.Column("active_result_version_id", sa.Integer(), nullable=True))
         batch_op.add_column(sa.Column("active_analysis_job_id", sa.Integer(), nullable=True))
@@ -64,25 +79,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("stream_sessions") as batch_op:
-        batch_op.drop_constraint("fk_stream_sessions_active_analysis_job_id", type_="foreignkey")
-        batch_op.drop_constraint("fk_stream_sessions_active_result_version_id", type_="foreignkey")
-        batch_op.drop_column("analysis_failure_reason")
-        batch_op.drop_column("analysis_failure_stage")
-        batch_op.drop_column("active_analysis_job_id")
-        batch_op.drop_column("active_result_version_id")
-        batch_op.drop_column("analysis_origin")
-        batch_op.drop_column("analysis_state")
-
-    with op.batch_alter_table("analysis_jobs", recreate="always") as batch_op:
-        batch_op.alter_column(
-            "job_type",
-            existing_type=_NEW_ANALYSIS_JOB_TYPE,
-            type_=_OLD_ANALYSIS_JOB_TYPE,
-            existing_nullable=False,
-        )
-        batch_op.alter_column(
-            "requested_by_user_id",
-            existing_type=sa.Integer(),
-            nullable=False,
-        )
+    raise RuntimeError(
+        "Downgrade from revision 20260403_0013 is irreversible: analysis_jobs may contain "
+        "NULL requested_by_user_id values or auto_startup rows that cannot be represented "
+        "by revision 20260402_0012."
+    )
