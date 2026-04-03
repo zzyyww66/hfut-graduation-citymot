@@ -11,6 +11,10 @@ type HlsVideoProps = Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> & {
 
 const HLS_MIME_TYPE = "application/vnd.apple.mpegurl";
 
+function canUseNativeHls(video: HTMLVideoElement) {
+  return video.canPlayType(HLS_MIME_TYPE) === "probably";
+}
+
 export function HlsVideo({ media, ...videoProps }: HlsVideoProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const mediaStatus = media?.status ?? null;
@@ -36,7 +40,7 @@ export function HlsVideo({ media, ...videoProps }: HlsVideoProps) {
         return;
       }
 
-      if (video.canPlayType(HLS_MIME_TYPE) !== "") {
+      if (canUseNativeHls(video)) {
         video.src = resolvedSrc;
         return;
       }

@@ -78,6 +78,16 @@ describe("HlsVideo", () => {
     expect(hlsSpies.attachMedia).not.toHaveBeenCalled();
   });
 
+  test("prefers hls.js when native HLS support is only reported as maybe", () => {
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("maybe");
+    hlsSpies.isSupported.mockReturnValue(true);
+
+    render(<HlsVideo data-testid="player" media={readyPrimaryMedia} />);
+
+    expect(hlsSpies.loadSource).toHaveBeenCalledWith(readyPrimaryMedia.playlist_url);
+    expect(hlsSpies.attachMedia).toHaveBeenCalledWith(screen.getByTestId("player"));
+  });
+
   test("falls back to hls.js when native HLS playback is unavailable", () => {
     vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
     hlsSpies.isSupported.mockReturnValue(true);
