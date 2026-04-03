@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import StreamSession
-from apps.api.realtime.direct_media import SourceDirectPrimaryHlsProvider
+from apps.api.realtime.direct_media import SourceDirectPrimaryHlsProvider, _DIRECT_SOURCE_TYPES
 from apps.api.realtime.media import RecordingSegmentHlsProvider, RealtimeHlsSessionState
 from apps.api.settings import get_settings
-
-_DIRECT_PRIMARY_SOURCE_TYPES = frozenset({"file", "simulated_edge"})
 
 
 class RealtimeMediaProvider(Protocol):
@@ -37,6 +35,8 @@ class RealtimeMediaProvider(Protocol):
 
 
 class MixedRealtimeMediaProvider:
+    _pinned_state_cache: ClassVar[dict[tuple[object, ...], RealtimeHlsSessionState]] = {}
+
     def __init__(
         self,
         *,
@@ -64,6 +64,13 @@ class MixedRealtimeMediaProvider:
             stream_session_id=stream_session_id,
             profile=profile,
         )
+        self._pin_materialized_state(
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile=profile,
+            media_state=media_state,
+        )
         return media_state
 
     def resolve_asset_path(
@@ -76,13 +83,21 @@ class MixedRealtimeMediaProvider:
         profile: str,
         asset_name: str,
     ) -> Path:
-        _selected_provider, media_state = self._materialize_with_provider(
-            db,
+        media_state = self._lookup_pinned_state(
             camera_id=camera_id,
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
             profile=profile,
+            asset_name=asset_name,
         )
+        if media_state is None:
+            media_state = self.materialize(
+                db,
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                profile=profile,
+            )
         return self._resolve_asset_path_from_state(
             media_state,
             camera_id=camera_id,
@@ -174,7 +189,68 @@ class MixedRealtimeMediaProvider:
             return False
 
         source_type = str(normalized_source.get("source_type", "")).strip()
-        return source_type in _DIRECT_PRIMARY_SOURCE_TYPES
+        return source_type in _DIRECT_SOURCE_TYPES
+
+    def _selection_key(
+        self,
+        *,
+        camera_id: int,
+        camera_slug: str,
+        stream_session_id: int | None,
+        profile: str,
+    ) -> tuple[object, ...]:
+        return (camera_id, camera_slug, stream_session_id, profile)
+
+    def _pin_materialized_state(
+        self,
+        *,
+        camera_id: int,
+        camera_slug: str,
+        stream_session_id: int | None,
+        profile: str,
+        media_state: RealtimeHlsSessionState,
+    ) -> None:
+        cache_key = self._selection_key(
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile=profile,
+        )
+        profile_state = media_state.profiles.get(profile)
+        if profile_state is None or profile_state.status != "ready":
+            self._pinned_state_cache.pop(cache_key, None)
+            return
+        self._pinned_state_cache[cache_key] = media_state
+
+    def _lookup_pinned_state(
+        self,
+        *,
+        camera_id: int,
+        camera_slug: str,
+        stream_session_id: int | None,
+        profile: str,
+        asset_name: str,
+    ) -> RealtimeHlsSessionState | None:
+        if asset_name == "index.m3u8":
+            return None
+
+        cache_key = self._selection_key(
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile=profile,
+        )
+        pinned_state = self._pinned_state_cache.get(cache_key)
+        if pinned_state is None:
+            return None
+
+        profile_state = pinned_state.profiles.get(profile)
+        if profile_state is None or profile_state.status != "ready":
+            self._pinned_state_cache.pop(cache_key, None)
+            return None
+        if asset_name not in profile_state.asset_names:
+            return None
+        return pinned_state
 
     def _resolve_asset_path_from_state(
         self,

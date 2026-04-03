@@ -41,6 +41,19 @@ def reset_runtime_manager() -> None:
     reset_ingestion_runtime_manager()
 
 
+@pytest.fixture(autouse=True)
+def clear_mixed_realtime_provider_pins() -> None:
+    from apps.api.realtime.provider import MixedRealtimeMediaProvider
+
+    pinned_state_cache = getattr(MixedRealtimeMediaProvider, "_pinned_state_cache", None)
+    if pinned_state_cache is not None:
+        pinned_state_cache.clear()
+    yield
+    pinned_state_cache = getattr(MixedRealtimeMediaProvider, "_pinned_state_cache", None)
+    if pinned_state_cache is not None:
+        pinned_state_cache.clear()
+
+
 def _write_segment_frames(
     segment_dir: Path,
     *,
@@ -334,6 +347,38 @@ class _StubRealtimeProvider:
         if asset_name == "index.m3u8":
             return profile_state.playlist_path
         return profile_state.playlist_path.parent / asset_name
+
+
+class _SequencedStubRealtimeProvider:
+    def __init__(
+        self,
+        *,
+        name: str,
+        states: list[RealtimeHlsSessionState],
+        calls: list[tuple[str, str, str]],
+    ) -> None:
+        self._name = name
+        self._states = states
+        self._calls = calls
+        self._materialize_calls = 0
+
+    def materialize(
+        self,
+        _db: object,
+        *,
+        camera_id: int,
+        camera_slug: str,
+        stream_session_id: int | None,
+        profile: str,
+    ) -> RealtimeHlsSessionState:
+        state_index = min(self._materialize_calls, len(self._states) - 1)
+        state = self._states[state_index]
+        assert camera_id == state.camera_id
+        assert camera_slug == state.camera_slug
+        assert stream_session_id == state.stream_session_id
+        self._calls.append(("materialize", self._name, profile))
+        self._materialize_calls += 1
+        return state
 
 
 def test_recording_segment_hls_provider_materializes_requested_profile_only(
@@ -739,8 +784,6 @@ def test_mixed_realtime_media_provider_falls_back_to_recording_when_direct_prima
     assert calls == [
         ("materialize", "direct", "primary"),
         ("materialize", "recording", "primary"),
-        ("materialize", "direct", "primary"),
-        ("materialize", "recording", "primary"),
     ]
 
 
@@ -843,6 +886,78 @@ def test_mixed_realtime_media_provider_skips_direct_primary_for_unsupported_sour
 
     assert media_state == recording_state
     assert calls == [("materialize", "recording", "primary")]
+
+
+def test_mixed_realtime_media_provider_pins_segment_resolution_to_playlist_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    from apps.api.realtime.provider import MixedRealtimeMediaProvider
+
+    calls: list[tuple[str, str, str]] = []
+    degraded_direct_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="direct-degraded",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+        status="degraded",
+        error="warming up",
+    )
+    ready_direct_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="direct-ready",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+    )
+    recording_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="recording",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+    )
+    provider = MixedRealtimeMediaProvider(
+        recording_provider=_StubRealtimeProvider(name="recording", state=recording_state, calls=calls),
+        direct_primary_provider=_SequencedStubRealtimeProvider(
+            name="direct",
+            states=[degraded_direct_state, ready_direct_state],
+            calls=calls,
+        ),
+    )
+
+    with SessionLocal() as session:
+        playlist_path = provider.resolve_asset_path(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+            asset_name="index.m3u8",
+        )
+        segment_path = provider.resolve_asset_path(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+            asset_name="segment-000001.ts",
+        )
+
+    assert playlist_path == recording_state.profiles["primary"].playlist_path
+    assert segment_path == recording_state.profiles["primary"].playlist_path.parent / "segment-000001.ts"
+    assert calls == [
+        ("materialize", "direct", "primary"),
+        ("materialize", "recording", "primary"),
+    ]
 
 
 def test_realtime_media_routes_serve_ticket_scoped_playlist_and_assets(
