@@ -141,12 +141,17 @@ class RecordingSegmentHlsProvider:
         camera_id: int,
         camera_slug: str,
         stream_session_id: int | None,
+        profile: str,
     ) -> RealtimeHlsSessionState:
+        if profile not in HLS_MEDIA_PROFILES:
+            raise ValueError(f"Unsupported realtime media profile: {profile}")
+
         if stream_session_id is None:
             return self._empty_state(
                 camera_id=camera_id,
                 camera_slug=camera_slug,
                 stream_session_id=None,
+                profile=profile,
                 status="unavailable",
                 error="No active stream session is available for realtime media",
             )
@@ -155,6 +160,7 @@ class RecordingSegmentHlsProvider:
             camera_id=camera_id,
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
+            profile=profile,
         )
         source_rows = self._list_source_segment_rows(
             db,
@@ -181,6 +187,7 @@ class RecordingSegmentHlsProvider:
                 camera_id=camera_id,
                 camera_slug=camera_slug,
                 stream_session_id=stream_session_id,
+                profile=profile,
                 status="degraded",
                 error=str(error),
             )
@@ -197,6 +204,7 @@ class RecordingSegmentHlsProvider:
                 camera_id=camera_id,
                 camera_slug=camera_slug,
                 stream_session_id=stream_session_id,
+                profile=profile,
                 status="unavailable",
                 error="No recording segments are available for realtime media",
             )
@@ -222,6 +230,7 @@ class RecordingSegmentHlsProvider:
                 camera_id=camera_id,
                 camera_slug=camera_slug,
                 stream_session_id=stream_session_id,
+                profile=profile,
                 status="degraded",
                 error=str(error),
             )
@@ -234,32 +243,29 @@ class RecordingSegmentHlsProvider:
             )
             return state
 
-        profiles: dict[str, RealtimeHlsProfileState] = {}
-        errors: list[str] = []
-        for profile in HLS_MEDIA_PROFILES:
-            profile_root = stream_root / profile
-            try:
-                profiles[profile] = self._materialize_profile(
-                    profile_root=profile_root,
-                    profile=profile,
-                    output_segments=output_segments,
-                )
-            except (OSError, RuntimeError) as error:
-                LOGGER.exception(
-                    "Failed to materialize realtime %s HLS for camera %s stream session %s",
-                    profile,
-                    camera_id,
-                    stream_session_id,
-                )
-                playlist_path = profile_root / "index.m3u8"
-                profiles[profile] = RealtimeHlsProfileState(
-                    profile=profile,
-                    status="degraded",
-                    playlist_path=playlist_path,
-                    asset_names=(),
-                    error=str(error),
-                )
-                errors.append(str(error))
+        profile_root = stream_root / profile
+        error_message: str | None = None
+        try:
+            profile_state = self._materialize_profile(
+                profile_root=profile_root,
+                profile=profile,
+                output_segments=output_segments,
+            )
+        except (OSError, RuntimeError) as error:
+            LOGGER.exception(
+                "Failed to materialize realtime %s HLS for camera %s stream session %s",
+                profile,
+                camera_id,
+                stream_session_id,
+            )
+            error_message = str(error)
+            profile_state = RealtimeHlsProfileState(
+                profile=profile,
+                status="degraded",
+                playlist_path=profile_root / "index.m3u8",
+                asset_names=(),
+                error=error_message,
+            )
 
         latest_segment_end = max(
             (self._normalize_utc(segment.row.end_timestamp) for segment in source_segments),
@@ -270,9 +276,9 @@ class RecordingSegmentHlsProvider:
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
             stream_root=stream_root,
-            profiles=profiles,
+            profiles={profile: profile_state},
             latest_segment_end=latest_segment_end,
-            error="; ".join(errors) if errors else None,
+            error=error_message,
         )
         self._state_cache[cache_key] = _CachedMaterialization(
             signature=source_signature,
@@ -301,6 +307,7 @@ class RecordingSegmentHlsProvider:
             camera_id=camera_id,
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
+            profile=profile,
         )
         profile_state = media_state.profiles.get(profile)
         if profile_state is None:
@@ -578,16 +585,17 @@ class RecordingSegmentHlsProvider:
         camera_id: int,
         camera_slug: str,
         stream_session_id: int,
+        profile: str,
     ) -> tuple[object, ...]:
         return (
             str(self._hls_root),
             camera_id,
             camera_slug,
             stream_session_id,
+            profile,
             self._playlist_length,
             self._segment_seconds,
-            self._profile_dimensions["tile"],
-            self._profile_dimensions["primary"],
+            self._profile_dimensions[profile],
         )
 
     def _cached_state_usable(self, state: RealtimeHlsSessionState) -> bool:
@@ -622,6 +630,7 @@ class RecordingSegmentHlsProvider:
         camera_id: int,
         camera_slug: str,
         stream_session_id: int | None,
+        profile: str,
         status: str,
         error: str,
     ) -> RealtimeHlsSessionState:
@@ -634,7 +643,6 @@ class RecordingSegmentHlsProvider:
                 asset_names=(),
                 error=error,
             )
-            for profile in HLS_MEDIA_PROFILES
         }
         return RealtimeHlsSessionState(
             camera_id=camera_id,

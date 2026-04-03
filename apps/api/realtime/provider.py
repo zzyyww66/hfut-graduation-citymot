@@ -16,6 +16,7 @@ class RealtimeMediaProvider(Protocol):
         camera_id: int,
         camera_slug: str,
         stream_session_id: int | None,
+        profile: str,
     ) -> RealtimeHlsSessionState: ...
 
     def resolve_asset_path(

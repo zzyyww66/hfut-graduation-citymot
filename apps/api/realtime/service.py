@@ -569,6 +569,7 @@ def build_media_descriptors(
                     camera_id=channel.camera_id,
                     camera_slug=channel.camera_slug,
                     stream_session_id=channel.active_stream_session_id,
+                    profile=profile,
                 )
             except Exception:
                 LOGGER.exception(
@@ -578,7 +579,8 @@ def build_media_descriptors(
                 )
                 status = "degraded"
             else:
-                status = media_state.profiles[profile].status
+                profile_state = media_state.profiles.get(profile)
+                status = "unavailable" if profile_state is None else profile_state.status
         descriptors.append(
             RealtimeMediaDescriptorRead(
                 camera_id=channel.camera_id,

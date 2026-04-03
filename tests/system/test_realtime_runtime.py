@@ -145,7 +145,7 @@ def test_realtime_dashboard_uses_media_provider_accessor(
 
     from apps.api.realtime.media import RealtimeHlsProfileState, RealtimeHlsSessionState
 
-    calls: list[tuple[int, str, int | None]] = []
+    calls: list[tuple[int, str, int | None, str]] = []
 
     class StubProvider:
         def materialize(
@@ -155,24 +155,19 @@ def test_realtime_dashboard_uses_media_provider_accessor(
             camera_id: int,
             camera_slug: str,
             stream_session_id: int | None,
+            profile: str,
         ) -> RealtimeHlsSessionState:
-            calls.append((camera_id, camera_slug, stream_session_id))
+            calls.append((camera_id, camera_slug, stream_session_id, profile))
             return RealtimeHlsSessionState(
                 camera_id=camera_id,
                 camera_slug=camera_slug,
                 stream_session_id=stream_session_id,
                 stream_root=None,
                 profiles={
-                    "tile": RealtimeHlsProfileState(
-                        profile="tile",
+                    profile: RealtimeHlsProfileState(
+                        profile=profile,
                         status="ready",
-                        playlist_path=tmp_path / f"{camera_slug}-tile.m3u8",
-                        asset_names=(),
-                    ),
-                    "primary": RealtimeHlsProfileState(
-                        profile="primary",
-                        status="ready",
-                        playlist_path=tmp_path / f"{camera_slug}-primary.m3u8",
+                        playlist_path=tmp_path / f"{camera_slug}-{profile}.m3u8",
                         asset_names=(),
                     ),
                 },
@@ -188,8 +183,12 @@ def test_realtime_dashboard_uses_media_provider_accessor(
     response = client.get("/api/v1/realtime/dashboard", headers=headers)
 
     assert response.status_code == 200
-    assert {camera_id for camera_id, _camera_slug, _stream_session_id in calls} == set(camera_ids)
-    assert all(item["status"] == "ready" for item in response.json()["media"])
+    body = response.json()
+    assert {camera_id for camera_id, _camera_slug, _stream_session_id, _profile in calls} == set(camera_ids)
+    assert {(camera_id, profile) for camera_id, _camera_slug, _stream_session_id, profile in calls} == {
+        (item["camera_id"], item["profile"]) for item in body["media"]
+    }
+    assert all(item["status"] == "ready" for item in body["media"])
 
 
 def test_realtime_dashboard_snapshot_marks_unusable_primary_media_unavailable_and_emits_platform_event(

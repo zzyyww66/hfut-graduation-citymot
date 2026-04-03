@@ -214,7 +214,7 @@ def _playlist_assets_from_response(response_text: str) -> list[str]:
     return [line for line in response_text.splitlines() if line and not line.startswith("#")]
 
 
-def test_recording_segment_hls_provider_materializes_tile_and_primary_playlists(
+def test_recording_segment_hls_provider_materializes_requested_profile_only(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -233,14 +233,15 @@ def test_recording_segment_hls_provider_materializes_tile_and_primary_playlists(
             camera_id=camera.id,
             camera_slug=camera.slug,
             stream_session_id=stream_session_id,
+            profile="primary",
         )
 
     stream_root = tmp_path / "hls" / camera_slug / str(stream_session_id)
     assert media_state.stream_root == stream_root
-    assert media_state.profiles["tile"].status == "ready"
+    assert set(media_state.profiles) == {"primary"}
     assert media_state.profiles["primary"].status == "ready"
-    assert (stream_root / "tile" / "index.m3u8").exists()
     assert (stream_root / "primary" / "index.m3u8").exists()
+    assert not (stream_root / "tile" / "index.m3u8").exists()
     assert "#EXTM3U" in (stream_root / "primary" / "index.m3u8").read_text(encoding="utf-8")
 
 
@@ -270,6 +271,7 @@ def test_recording_segment_hls_provider_writes_live_refreshable_window(
             camera_id=camera.id,
             camera_slug=camera.slug,
             stream_session_id=stream_session_id,
+            profile="primary",
         )
 
     playlist_path = tmp_path / "hls" / camera_slug / str(stream_session_id) / "primary" / "index.m3u8"
@@ -322,6 +324,7 @@ def test_recording_segment_hls_provider_advances_media_sequence_when_source_wind
             camera_id=camera.id,
             camera_slug=camera.slug,
             stream_session_id=stream_session_id,
+            profile="primary",
         )
 
     first_sequence = _playlist_media_sequence(playlist_path)
@@ -342,6 +345,7 @@ def test_recording_segment_hls_provider_advances_media_sequence_when_source_wind
             camera_id=camera.id,
             camera_slug=camera.slug,
             stream_session_id=stream_session_id,
+            profile="primary",
         )
 
     second_sequence = _playlist_media_sequence(playlist_path)
@@ -372,11 +376,12 @@ def test_recording_segment_hls_provider_rejects_failed_or_corrupt_segments(
             camera_id=camera.id,
             camera_slug=camera.slug,
             stream_session_id=stream_session_id,
+            profile="primary",
         )
 
     stream_root = tmp_path / "hls" / camera_slug / str(stream_session_id)
     assert media_state.stream_root == stream_root
-    assert media_state.profiles["tile"].status == "unavailable"
+    assert set(media_state.profiles) == {"primary"}
     assert media_state.profiles["primary"].status == "unavailable"
     assert media_state.profiles["primary"].asset_names == ()
     assert not (stream_root / "primary" / "index.m3u8").exists()
