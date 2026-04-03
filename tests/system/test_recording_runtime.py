@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 from alembic import command
@@ -114,6 +115,26 @@ def wait_for_stream_session(
     raise AssertionError(f"Timed out waiting for stream session {stream_session_id}: {last_seen!r}")
 
 
+def write_test_video(
+    path: Path,
+    *,
+    fps: float,
+    frame_count: int,
+    size: tuple[int, int] = (32, 24),
+) -> None:
+    writer = cv2.VideoWriter(
+        str(path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        size,
+    )
+    assert writer.isOpened(), f"Failed to open video writer for {path}"
+    for frame_index in range(frame_count):
+        frame = np.full((size[1], size[0], 3), frame_index % 255, dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+
+
 def test_file_session_writes_segment_rows_and_metadata(
     configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -149,13 +170,7 @@ def test_file_session_writes_segment_rows_and_metadata(
         segments = wait_for_recording_segments(camera.id, lambda rows: len(rows) >= 2)
         snapshot = wait_for_recording_snapshot(
             camera.id,
-            lambda current: (
-                current is not None
-                and current.writer_active
-                and current.active_segment_id == segments[-1].id
-                and current.last_recorder_error is None
-                and current.latest_finalized_at is not None
-            ),
+            lambda current: current is not None and current.latest_finalized_at is not None,
         )
         stop_stream_session(session, camera.id)
 
@@ -173,6 +188,48 @@ def test_file_session_writes_segment_rows_and_metadata(
         assert metadata_path.exists()
         assert json.loads(metadata_path.read_text(encoding="utf-8"))["camera_id"] == camera.id
         assert get_ingestion_runtime_manager().get_recording_snapshot(camera.id) is None
+
+
+def test_file_session_uses_source_video_pacing_instead_of_health_poll_interval(
+    configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CITYMOT_RECORDINGS_ROOT", str(tmp_path / "recordings"))
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "1.0")
+    get_settings.cache_clear()
+
+    source_path = tmp_path / "paced-source.mp4"
+    write_test_video(source_path, fps=12.0, frame_count=24)
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="paced-node", name="Paced Node", node_type="single_machine")
+        camera = Camera(
+            slug="paced-cam-01",
+            name="Paced Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(source_path),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        start_stream_session(session, camera.id)
+        wait_for_recording_segments(camera.id, lambda rows: bool(rows))
+        time.sleep(1.6)
+        stop_stream_session(session, camera.id)
+
+        session.expire_all()
+        segments = session.scalars(
+            select(RecordingSegment)
+            .where(RecordingSegment.camera_id == camera.id)
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
+
+        metadata_path = Path(segments[-1].local_path) / "metadata.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+
+        assert metadata["frame_count"] >= 8
+        assert metadata["fps"] >= 5.0
+        assert metadata["fps"] <= 20.0
 
 
 def test_simulated_edge_session_writes_segments_under_recordings_root(

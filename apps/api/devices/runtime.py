@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -221,6 +222,24 @@ class _SessionWorker:
             return now
         return self._result_replayer.recording_timestamp_for(now) or now
 
+    def _wait_for_next_frame(
+        self,
+        *,
+        frame_interval_seconds: float | None,
+        next_frame_due_monotonic: float | None,
+    ) -> tuple[float | None, bool]:
+        if frame_interval_seconds is None or frame_interval_seconds <= 0:
+            return next_frame_due_monotonic, self._stop_event.is_set()
+
+        now = time.monotonic()
+        if next_frame_due_monotonic is None:
+            next_frame_due_monotonic = now
+        next_frame_due_monotonic = max(next_frame_due_monotonic + frame_interval_seconds, now)
+        remaining = next_frame_due_monotonic - now
+        if remaining > 0 and self._stop_event.wait(timeout=remaining):
+            return next_frame_due_monotonic, True
+        return next_frame_due_monotonic, False
+
     def _set_recording_snapshot(self, *, last_recorder_error: str | None) -> None:
         self._recording_snapshot = RecordingRuntimeSnapshot(
             camera_id=self.descriptor.camera_id,
@@ -345,6 +364,8 @@ class _SessionWorker:
 
     def _run(self) -> None:
         active_stream = None
+        active_frame_interval_seconds: float | None = None
+        next_frame_due_monotonic: float | None = None
 
         try:
             while not self._stop_event.is_set():
@@ -358,6 +379,8 @@ class _SessionWorker:
                         continue
 
                     active_stream = iter(probe.stream)
+                    active_frame_interval_seconds = probe.frame_interval_seconds
+                    next_frame_due_monotonic = time.monotonic()
                     if self._result_replayer is not None:
                         self._recorder.prepare_for_capture(self._recording_timestamp_for(datetime.now(UTC)))
                         self._set_recording_snapshot(last_recorder_error=None)
@@ -368,6 +391,8 @@ class _SessionWorker:
                     frame = next(active_stream)
                 except StopIteration:
                     active_stream = None
+                    active_frame_interval_seconds = None
+                    next_frame_due_monotonic = None
                     self._reconnect_attempts += 1
                     exhausted_probe = self.descriptor.adapter.exhausted_probe(self.descriptor.normalized_source)
                     finished_at = self._recording_timestamp_for(datetime.now(UTC))
@@ -387,6 +412,8 @@ class _SessionWorker:
                     continue
                 except OSError as error:
                     active_stream = None
+                    active_frame_interval_seconds = None
+                    next_frame_due_monotonic = None
                     self._reconnect_attempts += 1
                     finished_at = self._recording_timestamp_for(datetime.now(UTC))
                     recorder_error = self._finalize_recorder(
@@ -408,6 +435,8 @@ class _SessionWorker:
                     continue
                 except Exception as error:  # pragma: no cover - defensive path
                     active_stream = None
+                    active_frame_interval_seconds = None
+                    next_frame_due_monotonic = None
                     self._reconnect_attempts += 1
                     LOGGER.exception(
                         "Camera %s stream session %s hit an unexpected runtime error",
@@ -484,7 +513,11 @@ class _SessionWorker:
                         last_heartbeat_at=heartbeat_at,
                     )
                 self._mark_initial_state_ready()
-                if self._stop_event.wait(timeout=self.descriptor.health_poll_interval_seconds):
+                next_frame_due_monotonic, should_stop = self._wait_for_next_frame(
+                    frame_interval_seconds=active_frame_interval_seconds,
+                    next_frame_due_monotonic=next_frame_due_monotonic,
+                )
+                if should_stop:
                     break
         finally:
             finished_at = self._recording_timestamp_for(datetime.now(UTC))

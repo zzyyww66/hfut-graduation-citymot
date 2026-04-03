@@ -4,14 +4,20 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from itertools import chain
+import math
 from pathlib import Path
 from threading import Lock, Thread
 
+import cv2
 from boxmot.utils.dataloaders.video import LazyDataLoader
 
 from apps.api.db.models.devices import Camera
 from apps.api.devices import SOURCE_TYPES
 from apps.api.settings import get_settings
+
+
+DEFAULT_FILE_REPLAY_FPS = 30.0
+MIN_MEDIA_PROBE_FILE_SIZE_BYTES = 128
 
 
 @dataclass(frozen=True)
@@ -31,6 +37,7 @@ class SourceProbe:
     health_state: str
     last_error: str | None
     stream: Iterator[object] | None = None
+    frame_interval_seconds: float | None = None
 
 
 @dataclass
@@ -75,6 +82,9 @@ class SourceAdapter(ABC):
     def _unavailable_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
         raise NotImplementedError
 
+    def _resolve_frame_interval_seconds(self, normalized_source: NormalizedSource) -> float | None:
+        return None
+
 
 class FileSourceAdapter(SourceAdapter):
     source_type = "file"
@@ -95,11 +105,25 @@ class FileSourceAdapter(SourceAdapter):
             last_error=f"File replay reached the end of stream: {normalized_source.resolved_uri}",
         )
 
+    def _probe_source(self, normalized_source: NormalizedSource) -> SourceProbe:
+        probe = super()._probe_source(normalized_source)
+        if probe.stream is None:
+            return probe
+        return SourceProbe(
+            health_state=probe.health_state,
+            last_error=probe.last_error,
+            stream=probe.stream,
+            frame_interval_seconds=self._resolve_frame_interval_seconds(normalized_source),
+        )
+
     def _unavailable_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
         return SourceProbe(
             health_state="source_unavailable",
             last_error=f"File source could not be opened: {normalized_source.resolved_uri}",
         )
+
+    def _resolve_frame_interval_seconds(self, normalized_source: NormalizedSource) -> float | None:
+        return _probe_file_frame_interval_seconds(normalized_source.resolved_uri)
 
 
 class SimulatedEdgeSourceAdapter(SourceAdapter):
@@ -148,6 +172,7 @@ class SimulatedEdgeSourceAdapter(SourceAdapter):
             health_state="healthy",
             last_error=None,
             stream=iter(LazyDataLoader(normalized_source.resolved_uri)),
+            frame_interval_seconds=self._resolve_frame_interval_seconds(normalized_source),
         )
 
     def _unavailable_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
@@ -155,6 +180,9 @@ class SimulatedEdgeSourceAdapter(SourceAdapter):
             health_state="source_unavailable",
             last_error=f"Simulated edge source could not be opened: {normalized_source.resolved_uri}",
         )
+
+    def _resolve_frame_interval_seconds(self, normalized_source: NormalizedSource) -> float | None:
+        return _probe_file_frame_interval_seconds(normalized_source.resolved_uri)
 
 
 class RtspSourceAdapter(SourceAdapter):
@@ -265,6 +293,31 @@ SOURCE_ADAPTERS: dict[str, SourceAdapter] = {
     "simulated_edge": SimulatedEdgeSourceAdapter(),
     "rtsp": RtspSourceAdapter(),
 }
+
+
+def _probe_file_frame_interval_seconds(source_uri: str) -> float:
+    source_path = Path(source_uri)
+    if not source_path.exists() or not source_path.is_file():
+        return 1.0 / DEFAULT_FILE_REPLAY_FPS
+
+    try:
+        if source_path.stat().st_size < MIN_MEDIA_PROBE_FILE_SIZE_BYTES:
+            return 1.0 / DEFAULT_FILE_REPLAY_FPS
+    except OSError:
+        return 1.0 / DEFAULT_FILE_REPLAY_FPS
+
+    capture = cv2.VideoCapture(source_uri)
+    if not capture.isOpened():
+        return 1.0 / DEFAULT_FILE_REPLAY_FPS
+
+    try:
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+    finally:
+        capture.release()
+
+    if not math.isfinite(fps) or fps <= 0:
+        return 1.0 / DEFAULT_FILE_REPLAY_FPS
+    return 1.0 / fps
 
 
 def get_source_adapter(source_type: str) -> SourceAdapter:
