@@ -55,7 +55,7 @@ class AnalysisJobRunRead(BaseModel):
 
 class AnalysisJobRead(BaseModel):
     id: int
-    job_type: Literal["offline_reanalysis"]
+    job_type: Literal["offline_reanalysis", "auto_startup"]
     status: Literal["queued", "processing", "succeeded", "failed"]
     primary_camera_id: int
     camera_ids: list[int]

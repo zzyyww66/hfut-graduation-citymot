@@ -528,6 +528,7 @@ def build_channel_summaries(
             result_status.latest_error if result_status is not None else None,
             recording_status.get("latest_error"),
         )
+        analysis_state = "stopped" if active_session is None else active_session.analysis_state
         summaries.append(
             RealtimeChannelSummaryRead(
                 camera_id=camera.id,
@@ -542,6 +543,12 @@ def build_channel_summaries(
                 latest_track_count=int(latest_frame_summary["latest_track_count"]),
                 focus_recommended=camera.id in focus_recommended_cameras,
                 latest_error=latest_error,
+                analysis_state=analysis_state,
+                analysis_origin=None if active_session is None else active_session.analysis_origin,
+                active_result_version_id=None if active_session is None else active_session.active_result_version_id,
+                active_analysis_job_id=None if active_session is None else active_session.active_analysis_job_id,
+                analysis_failure_stage=None if active_session is None else active_session.analysis_failure_stage,
+                analysis_failure_reason=None if active_session is None else active_session.analysis_failure_reason,
                 history_handoff_url=build_history_handoff(camera.id, anchor_at=anchor_at),
                 focused=camera.id == focus_camera_id,
             )

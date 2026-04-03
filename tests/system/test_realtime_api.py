@@ -7,6 +7,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from apps.api.db.models import (
+    AnalysisJob,
+    AnalysisResultVersion,
     Camera,
     EdgeNode,
     PlatformRuntimeEvent,
@@ -222,11 +224,49 @@ def insert_platform_runtime_event(
         session.commit()
 
 
+def seed_session_analysis_link(
+    *,
+    camera_id: int,
+    suffix: str,
+) -> tuple[int, int]:
+    with SessionLocal() as session:
+        target_version = AnalysisResultVersion(
+            slug=f"realtime-analysis-{suffix}",
+            source_type="offline_reanalysis",
+            display_name=f"Realtime Analysis {suffix}",
+            is_active=False,
+        )
+        session.add(target_version)
+        session.flush()
+
+        analysis_job = AnalysisJob(
+            requested_by_user_id=None,
+            job_type="auto_startup",
+            status="processing",
+            primary_camera_id=camera_id,
+            requested_camera_ids=[camera_id],
+            requested_anchor_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            window_start=datetime(2026, 3, 30, 8, 29, tzinfo=UTC),
+            window_end=datetime(2026, 3, 30, 8, 31, tzinfo=UTC),
+            base_result_version_id=None,
+            target_result_version_id=target_version.id,
+            progress_percent=40,
+        )
+        session.add(analysis_job)
+        session.flush()
+        session.commit()
+        return target_version.id, analysis_job.id
+
+
 def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_handoffs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     client, headers, camera_id, stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    target_result_version_id, active_analysis_job_id = seed_session_analysis_link(
+        camera_id=camera_id,
+        suffix="focused",
+    )
     payload = build_ingest_payload(camera_id, stream_session_id)
     payload["frames"][0]["events"] = [
         {
@@ -245,6 +285,16 @@ def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_han
     )
     assert ingest_response.status_code == 202
     insert_platform_runtime_event(camera_id=camera_id, stream_session_id=stream_session_id)
+    with SessionLocal() as session:
+        active_session = session.get(StreamSession, stream_session_id)
+        assert active_session is not None
+        active_session.analysis_state = "ready_with_overlay"
+        active_session.analysis_origin = "auto_startup"
+        active_session.active_result_version_id = target_result_version_id
+        active_session.active_analysis_job_id = active_analysis_job_id
+        active_session.analysis_failure_stage = None
+        active_session.analysis_failure_reason = None
+        session.commit()
 
     response = client.get("/api/v1/realtime/dashboard", headers=headers)
 
@@ -258,12 +308,57 @@ def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_han
     focused_channel = next(item for item in body["channels"] if item["focused"])
     assert focused_channel["camera_id"] == camera_id
     assert focused_channel["history_handoff_url"].startswith("/history?")
+    assert focused_channel["analysis_state"] == "ready_with_overlay"
+    assert focused_channel["analysis_origin"] == "auto_startup"
+    assert focused_channel["active_result_version_id"] == target_result_version_id
+    assert focused_channel["active_analysis_job_id"] == active_analysis_job_id
+    assert focused_channel["analysis_failure_stage"] is None
+    assert focused_channel["analysis_failure_reason"] is None
 
     assert {item["source_kind"] for item in body["events"]} >= {"result", "platform"}
     assert sum(1 for item in body["media"] if item["profile"] == "primary") == 1
     assert sum(1 for item in body["media"] if item["profile"] == "tile") == len(body["channels"]) - 1
     assert {item["camera_id"] for item in body["media"]} == set(camera_ids)
     assert isinstance(body["ws_ticket"], str) and body["ws_ticket"]
+
+
+def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_handoffs_without_active_session_uses_stopped_analysis_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    stopped_camera_id = camera_ids[1]
+    stopped_session_id = lookup_active_stream_session_id(stopped_camera_id)
+    target_result_version_id, active_analysis_job_id = seed_session_analysis_link(
+        camera_id=stopped_camera_id,
+        suffix="stopped",
+    )
+
+    with SessionLocal() as session:
+        stopped_session = session.get(StreamSession, stopped_session_id)
+        assert stopped_session is not None
+        stopped_session.status = "stopped"
+        stopped_session.stopped_at = datetime(2026, 3, 30, 8, 31, tzinfo=UTC)
+        stopped_session.analysis_state = "video_only_degraded"
+        stopped_session.analysis_origin = "auto_startup"
+        stopped_session.active_result_version_id = target_result_version_id
+        stopped_session.active_analysis_job_id = active_analysis_job_id
+        stopped_session.analysis_failure_stage = "result_ingest"
+        stopped_session.analysis_failure_reason = "publisher stalled"
+        session.commit()
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    stopped_channel = next(item for item in body["channels"] if item["camera_id"] == stopped_camera_id)
+    assert stopped_channel["active_stream_session_id"] is None
+    assert stopped_channel["analysis_state"] == "stopped"
+    assert stopped_channel["analysis_origin"] is None
+    assert stopped_channel["active_result_version_id"] is None
+    assert stopped_channel["active_analysis_job_id"] is None
+    assert stopped_channel["analysis_failure_stage"] is None
+    assert stopped_channel["analysis_failure_reason"] is None
 
 
 def test_realtime_dashboard_snapshot_synthesizes_platform_runtime_events_from_current_state(

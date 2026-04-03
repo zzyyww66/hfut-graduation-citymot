@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect, text
 
 from apps.api.analysis import ANALYSIS_JOB_TYPES
+from apps.api.analysis.schemas import AnalysisJobRead
 from apps.api.db.base import Base
 from apps.api.db.models import AnalysisJob, AnalysisJobRun, StreamSession
 from apps.api.devices.schemas import StreamSessionRead
@@ -51,10 +52,41 @@ def test_phase_eight_analysis_tables_are_registered() -> None:
 
 
 def test_auto_startup_analysis_contract_is_registered() -> None:
+    validated_job = AnalysisJobRead.model_validate(
+        {
+            "id": 1,
+            "job_type": "auto_startup",
+            "status": "queued",
+            "primary_camera_id": 3,
+            "camera_ids": [3],
+            "anchor_at": "2026-04-03T00:00:00Z",
+            "window_start": "2026-04-02T23:59:00Z",
+            "window_end": "2026-04-03T00:01:00Z",
+            "progress_percent": 0,
+            "failure_reason": None,
+            "failure_stage": None,
+            "requested_note": None,
+            "base_result_version_id": None,
+            "target_result_version": {
+                "id": 10,
+                "slug": "auto-startup-20260403",
+                "source_type": "offline_reanalysis",
+                "display_name": "Auto Startup 20260403",
+            },
+            "created_at": "2026-04-03T00:00:00Z",
+            "started_at": None,
+            "finished_at": None,
+            "runs": [],
+        }
+    )
+
     assert ANALYSIS_JOB_TYPES == ("offline_reanalysis", "auto_startup")
     assert AnalysisJob.__table__.c.job_type.type.enums == list(ANALYSIS_JOB_TYPES)
     assert AnalysisJob.__table__.c.requested_by_user_id.nullable is True
     assert next(iter(AnalysisJob.__table__.c.requested_by_user_id.foreign_keys)).ondelete == "SET NULL"
+    assert get_origin(AnalysisJobRead.model_fields["job_type"].annotation) is Literal
+    assert get_args(AnalysisJobRead.model_fields["job_type"].annotation) == ANALYSIS_JOB_TYPES
+    assert validated_job.job_type == "auto_startup"
     assert StreamSession.__table__.c.analysis_state.nullable is False
     assert StreamSession.__table__.c.analysis_state.default is not None
     assert StreamSession.__table__.c.analysis_state.default.arg == "stopped"
