@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import App from "./App";
 import type { SessionPayload } from "./auth/types";
+import { SHELL_SECTIONS } from "./layout/AppShell";
 import { resetApiRuntimeConfigForTests } from "./lib/api";
 
 const SESSION_STORAGE_KEY = "citymot.auth.session";
@@ -170,6 +171,9 @@ function createHistoryWorkspace() {
         display_name: "Camera 101",
       },
     ],
+    available_result_versions: [],
+    selected_result_version: null,
+    recent_analysis_jobs: [],
     primary_channel: {
       camera_id: 101,
       camera_slug: "camera-101",
@@ -230,7 +234,94 @@ function createHistoryWorkspace() {
       snapshot: true,
       clip: true,
     },
+    analysis_job_capabilities: {
+      create: true,
+      poll: true,
+    },
+    track_search_capabilities: {
+      detail: true,
+      search: true,
+    },
     server_time: "2026-03-30T08:00:12Z",
+  };
+}
+
+function createHistoryAnalysisJob() {
+  return {
+    id: 41,
+    job_type: "offline_reanalysis",
+    status: "failed",
+    primary_camera_id: 101,
+    camera_ids: [101],
+    anchor_at: "2026-03-30T08:00:12Z",
+    window_start: "2026-03-30T08:00:00Z",
+    window_end: "2026-03-30T08:00:30Z",
+    progress_percent: 55,
+    failure_reason: "Worker heartbeat expired",
+    failure_stage: "worker_lease",
+    requested_note: "phase8 retry",
+    base_result_version_id: 1,
+    target_result_version: {
+      id: 2,
+      slug: "offline-phase8-v1",
+      source_type: "offline_reanalysis",
+      display_name: "Offline Phase8 V1",
+    },
+    created_at: "2026-03-30T08:00:12Z",
+    started_at: "2026-03-30T08:00:12Z",
+    finished_at: "2026-03-30T08:00:18Z",
+    runs: [
+      {
+        id: 5,
+        attempt_number: 1,
+        worker_id: "phase8-runtime-worker",
+        status: "failed",
+        heartbeat_at: "2026-03-30T08:00:18Z",
+        failure_reason: "Worker heartbeat expired",
+        failure_stage: "worker_lease",
+        started_at: "2026-03-30T08:00:12Z",
+        finished_at: "2026-03-30T08:00:18Z",
+      },
+    ],
+  };
+}
+
+function createHistoryTrackDetail() {
+  return {
+    track_key: "2:101:1:17",
+    camera_id: 101,
+    camera_display_name: "Camera 101",
+    stream_session_id: 1,
+    track_id: 17,
+    result_version_id: 2,
+    result_version_slug: "offline-phase8-v1",
+    start_timestamp: "2026-03-30T08:00:12Z",
+    end_timestamp: "2026-03-30T08:00:18Z",
+    duration_seconds: 6,
+    observation_count: 3,
+    state_summary: "tracked",
+    trajectory_summary: {
+      dominant_state: "tracked",
+      start_anchor: [20, 25] as [number, number],
+      end_anchor: [24, 29] as [number, number],
+    },
+    representative_frames: [
+      {
+        frame_index: 0,
+        absolute_timestamp: "2026-03-30T08:00:12Z",
+        bbox: [10, 10, 30, 40] as [number, number, number, number],
+        score: 0.92,
+        alignment_status: "aligned" as const,
+        preview_image_url: "/api/v1/history/tracks/2:101:1:17/representative-frames/0/preview",
+      },
+    ],
+    history_handoff: {
+      camera_id: 101,
+      anchor_at: "2026-03-30T08:00:14Z",
+      anchor_state: "clamped" as const,
+      result_version_id: 2,
+      track_key: "2:101:1:17",
+    },
   };
 }
 
@@ -466,6 +557,94 @@ describe("frontend auth shell", () => {
       ),
       expect.any(Object),
     );
+  });
+
+  test("defines Phase 8 shell copy for the history workspace", () => {
+    expect(SHELL_SECTIONS).toContainEqual(
+      expect.objectContaining({
+        key: "history",
+        navPhase: "Phase 8",
+        phaseTag: "Phase 8 history analysis workspace",
+        description: expect.stringContaining("offline re-analysis"),
+      }),
+    );
+
+    const historySection = SHELL_SECTIONS.find((section) => section.key === "history");
+
+    expect(historySection?.description).toContain("result-version switching");
+    expect(historySection?.description).toContain("track search");
+    expect(historySection?.description).toContain("replay handoff");
+    expect(historySection?.futurePhases).toEqual(["Event-query handoff in Phase 9"]);
+  });
+
+  test("resolves the protected history job detail route for authorized users", async () => {
+    const session = createSession({
+      permissions: ["overview:view", "history:view"],
+      sections: ["overview", "history"],
+    });
+
+    const fetchMock = mockFetch((input) => {
+      const url = input.toString();
+
+      if (url.includes("/auth/me")) {
+        return jsonResponse(session);
+      }
+
+      if (url.includes("/history/analysis-jobs/41")) {
+        return jsonResponse(createHistoryAnalysisJob());
+      }
+
+      throw new Error(`Unhandled request: ${url}`);
+    });
+
+    renderApp(["/history/jobs/41"], { initialSession: session });
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Historical Analysis",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: /Analysis job 41/i }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(countRequests(fetchMock, "/history/analysis-jobs/41")).toBe(1);
+    });
+  });
+
+  test("resolves the protected history track detail route for authorized users", async () => {
+    const session = createSession({
+      permissions: ["overview:view", "history:view"],
+      sections: ["overview", "history"],
+    });
+
+    const fetchMock = mockFetch((input) => {
+      const url = input.toString();
+
+      if (url.includes("/auth/me")) {
+        return jsonResponse(session);
+      }
+
+      if (url.includes("/history/tracks/2%3A101%3A1%3A17")) {
+        return jsonResponse(createHistoryTrackDetail());
+      }
+
+      throw new Error(`Unhandled request: ${url}`);
+    });
+
+    renderApp(["/history/tracks/2:101:1:17"], { initialSession: session });
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Historical Analysis",
+      }),
+    ).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Track 17" })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(countRequests(fetchMock, "/history/tracks/2%3A101%3A1%3A17")).toBe(1);
+    });
   });
 
   test("restores an authenticated session and filters navigation to allowed sections", async () => {

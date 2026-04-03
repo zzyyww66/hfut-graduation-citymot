@@ -46,15 +46,11 @@ export const SHELL_SECTIONS: ShellSection[] = [
     key: "history",
     path: "/history",
     label: "Historical Analysis",
-    navPhase: "Phase 7",
+    navPhase: "Phase 8",
     description:
-      "Phase 7 replay workspace with anchored playback, synchronized channels, overlays, and evidence export.",
-    phaseTag: "Phase 7 history workspace",
-    futurePhases: [
-      "Result-version selection in Phase 8",
-      "Track search handoff in Phase 8",
-      "Event-query handoff in Phase 9",
-    ],
+      "Phase 8 history analysis workspace with offline re-analysis, result-version switching, track search, and replay handoff.",
+    phaseTag: "Phase 8 history analysis workspace",
+    futurePhases: ["Event-query handoff in Phase 9"],
   },
   {
     key: "algorithm-lab",

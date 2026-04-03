@@ -1,10 +1,15 @@
-import { ApiError, apiRequest, buildApiUrl } from "../lib/api";
+import { ApiError, apiRequest, buildApiUrl, resolveRuntimeUrl } from "../lib/api";
 
 import type {
+  HistoryAnalysisJob,
+  HistoryAnalysisJobCreateRequest,
   HistoryExportAsset,
   HistoryExportAssetPayload,
   HistoryExportJob,
   HistoryExportRequest,
+  HistoryTrackDetail,
+  HistoryTrackSearchRequest,
+  HistoryTrackSearchResponse,
   HistoryWorkspaceSnapshot,
 } from "./types";
 
@@ -62,6 +67,97 @@ export function getHistoryExport(accessToken: string, exportJobId: number) {
   return apiRequest<HistoryExportJob>(`/history/exports/${exportJobId}`, {
     accessToken,
   });
+}
+
+export function createAnalysisJob(
+  accessToken: string,
+  payload: HistoryAnalysisJobCreateRequest,
+) {
+  return apiRequest<HistoryAnalysisJob>("/history/analysis-jobs", {
+    accessToken,
+    body: payload,
+    method: "POST",
+  });
+}
+
+export function getAnalysisJob(accessToken: string, jobId: number) {
+  return apiRequest<HistoryAnalysisJob>(`/history/analysis-jobs/${jobId}`, {
+    accessToken,
+  });
+}
+
+export function searchHistoryTracks(
+  accessToken: string,
+  params: HistoryTrackSearchRequest,
+) {
+  const query = new URLSearchParams();
+
+  for (const cameraId of params.cameraIds) {
+    query.append("camera_ids", String(cameraId));
+  }
+  query.set("window_start", params.windowStart);
+  query.set("window_end", params.windowEnd);
+  query.set("result_version_id", String(params.resultVersionId));
+  if (params.minDurationSeconds > 0) {
+    query.set("min_duration_seconds", String(params.minDurationSeconds));
+  }
+  if (params.summaryState !== undefined && params.summaryState !== null) {
+    query.set("summary_state", params.summaryState);
+  }
+  query.set("limit", String(params.limit));
+  query.set("offset", String(params.offset));
+
+  return apiRequest<HistoryTrackSearchResponse>(`/history/tracks/search?${query.toString()}`, {
+    accessToken,
+  });
+}
+
+export function getHistoryTrackDetail(accessToken: string, trackKey: string) {
+  return apiRequest<HistoryTrackDetail>(
+    `/history/tracks/${encodeURIComponent(trackKey)}`,
+    {
+      accessToken,
+    },
+  );
+}
+
+export async function fetchHistoryTrackPreviewUrl(
+  accessToken: string,
+  previewImageUrl: string,
+  signal?: AbortSignal,
+) {
+  const resolvedPreviewUrl = new URL(await resolveRuntimeUrl(previewImageUrl));
+  const apiBaseUrl = new URL(await buildApiUrl("/"));
+  const apiBasePath = apiBaseUrl.pathname.endsWith("/")
+    ? apiBaseUrl.pathname
+    : `${apiBaseUrl.pathname}/`;
+  const isUnderApiBasePath =
+    resolvedPreviewUrl.pathname === apiBasePath.slice(0, -1) ||
+    resolvedPreviewUrl.pathname.startsWith(apiBasePath);
+
+  if (resolvedPreviewUrl.origin !== apiBaseUrl.origin || !isUnderApiBasePath) {
+    throw new Error(
+      "History track preview URL must use the configured API base path.",
+    );
+  }
+
+  const response = await fetch(resolvedPreviewUrl.toString(), {
+    headers: {
+      Accept: "image/*",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    signal,
+  });
+
+  if (!response.ok) {
+    const rawBody = await response.text();
+    throw new ApiError(
+      response.status,
+      getErrorDetail(rawBody, response.statusText || "Request failed"),
+    );
+  }
+
+  return URL.createObjectURL(await response.blob());
 }
 
 function getErrorDetail(rawBody: string, fallback: string) {

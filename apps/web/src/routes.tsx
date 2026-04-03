@@ -8,7 +8,9 @@ import {
   type ShellSection,
 } from "./layout/AppShell";
 import { DevicesPage } from "./pages/DevicesPage";
+import { HistoryAnalysisJobDetailPage } from "./pages/HistoryAnalysisJobDetailPage";
 import { HistoryPage } from "./pages/HistoryPage";
+import { HistoryTrackDetailPage } from "./pages/HistoryTrackDetailPage";
 import { LoginPage } from "./pages/LoginPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 import { RealtimePage } from "./pages/RealtimePage";
@@ -72,6 +74,7 @@ export function AppRoutes() {
   const visibleSections =
     session === null ? [] : getVisibleShellSections(session.sections);
   const hasVisibleSections = visibleSections.length > 0;
+  const hasHistorySection = visibleSections.some((section) => section.key === "history");
   const defaultPath = getDefaultShellPath(session?.sections ?? []);
   const accessToken = session?.access_token ?? "";
   const canManageDevices = session?.permissions.includes("devices:manage") ?? false;
@@ -82,6 +85,18 @@ export function AppRoutes() {
 
       <Route element={<ProtectedShell />}>
         {!hasVisibleSections ? <Route index element={null} /> : null}
+        {hasHistorySection ? (
+          <Route
+            path="/history/jobs/:jobId"
+            element={<HistoryAnalysisJobDetailPage accessToken={accessToken} />}
+          />
+        ) : null}
+        {hasHistorySection ? (
+          <Route
+            path="/history/tracks/:trackKey"
+            element={<HistoryTrackDetailPage accessToken={accessToken} />}
+          />
+        ) : null}
         {visibleSections.map((section) =>
           section.path === "/" ? (
             <Route

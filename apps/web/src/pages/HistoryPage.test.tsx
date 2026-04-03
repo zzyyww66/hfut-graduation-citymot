@@ -1,13 +1,17 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { resetApiRuntimeConfigForTests } from "../lib/api";
 import type {
+  HistoryAnalysisJob,
+  HistoryAnalysisJobSummary,
   HistoryExportAsset,
   HistoryExportJob,
   HistoryMediaDescriptor,
   HistoryOverlay,
+  HistoryResultVersionOption,
+  HistoryTrackSearchResponse,
   HistoryTimeline,
   HistoryWorkspaceChannel,
   HistoryWorkspaceSnapshot,
@@ -177,7 +181,12 @@ function createHistoryWorkspace(
   ];
 
   return {
+    analysis_job_capabilities: overrides.analysis_job_capabilities ?? {
+      create: true,
+      poll: true,
+    },
     available_cameras: availableCameras,
+    available_result_versions: overrides.available_result_versions ?? [],
     detail_summary: overrides.detail_summary ?? {
       alignment_warning_count_total: 0,
       anchor_at: DEFAULT_ANCHOR,
@@ -199,6 +208,8 @@ function createHistoryWorkspace(
     ],
     overlays: overrides.overlays ?? [createOverlay(primaryChannel.camera_id)],
     primary_channel: primaryChannel,
+    recent_analysis_jobs: overrides.recent_analysis_jobs ?? [],
+    selected_result_version: overrides.selected_result_version ?? null,
     secondary_channels: secondaryChannels,
     selection: overrides.selection ?? {
       anchor_at: DEFAULT_ANCHOR,
@@ -227,6 +238,10 @@ function createHistoryWorkspace(
           },
         ]),
       ],
+    track_search_capabilities: overrides.track_search_capabilities ?? {
+      detail: true,
+      search: true,
+    },
     ...overrides,
   };
 }
@@ -257,6 +272,79 @@ function createExportJob(
     id: 71,
     status: "pending",
     updated_at: DEFAULT_ANCHOR,
+    ...overrides,
+  };
+}
+
+function createResultVersionOption(
+  overrides: Partial<HistoryResultVersionOption> = {},
+): HistoryResultVersionOption {
+  return {
+    availability_state: "covered",
+    display_name: "Realtime",
+    id: 1,
+    is_selectable: true,
+    selected: true,
+    slug: "realtime",
+    source_type: "realtime",
+    ...overrides,
+  };
+}
+
+function createAnalysisJobSummary(
+  overrides: Partial<HistoryAnalysisJobSummary> = {},
+): HistoryAnalysisJobSummary {
+  return {
+    created_at: DEFAULT_ANCHOR,
+    id: 41,
+    primary_camera_id: 101,
+    progress_percent: 0,
+    status: "queued",
+    target_result_version_id: 2,
+    target_result_version_slug: "offline-phase8-v1",
+    updated_at: DEFAULT_ANCHOR,
+    ...overrides,
+  };
+}
+
+function createAnalysisJob(
+  overrides: Partial<HistoryAnalysisJob> = {},
+): HistoryAnalysisJob {
+  return {
+    anchor_at: DEFAULT_ANCHOR,
+    base_result_version_id: 1,
+    camera_ids: [101],
+    created_at: DEFAULT_ANCHOR,
+    failure_reason: null,
+    failure_stage: null,
+    finished_at: null,
+    id: 41,
+    job_type: "offline_reanalysis",
+    primary_camera_id: 101,
+    progress_percent: 0,
+    requested_note: null,
+    runs: [],
+    started_at: null,
+    status: "queued",
+    target_result_version: {
+      display_name: "Offline Phase8 V1",
+      id: 2,
+      slug: "offline-phase8-v1",
+      source_type: "offline_reanalysis",
+    },
+    window_end: WINDOW_END,
+    window_start: WINDOW_START,
+    ...overrides,
+  };
+}
+
+function createTrackSearchResponse(
+  overrides: Partial<HistoryTrackSearchResponse> = {},
+): HistoryTrackSearchResponse {
+  return {
+    coverage_state: "covered",
+    items: [],
+    total: 0,
     ...overrides,
   };
 }
@@ -367,11 +455,1085 @@ test("loads a default history workspace when /history is opened directly", async
 
   renderHistoryPage("/history");
 
+  expect(
+    await screen.findByText("Phase 8 history analysis workspace"),
+  ).toBeInTheDocument();
   expect(await screen.findByTestId("history-anchor")).toHaveTextContent(DEFAULT_ANCHOR);
   expect(fetchMock).toHaveBeenCalledWith(
     expect.stringContaining("/history/workspace"),
     expect.any(Object),
   );
+});
+
+test("loads a requested result version from /history query params", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          createResultVersionOption({ selected: false }),
+          createResultVersionOption({
+            display_name: "Offline Phase8 V1",
+            id: 2,
+            selected: true,
+            slug: "offline-phase8-v1",
+            source_type: "offline_reanalysis",
+          }),
+        ],
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          result_version_id: 2,
+          result_version_slug: "offline-phase8-v1",
+        },
+        selected_result_version: createResultVersionOption({
+          display_name: "Offline Phase8 V1",
+          id: 2,
+          selected: true,
+          slug: "offline-phase8-v1",
+          source_type: "offline_reanalysis",
+        }),
+        selection: {
+          ...createHistoryWorkspace().selection,
+          result_version_id: 2,
+        },
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage(
+    "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z&result_version_id=2",
+  );
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(DEFAULT_ANCHOR);
+  expect(fetchMock).toHaveBeenCalledWith(
+    expect.stringContaining("result_version_id=2"),
+    expect.any(Object),
+  );
+});
+
+test("renders available result versions and refetches the workspace when a new version is selected", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          createResultVersionOption(),
+          createResultVersionOption({
+            display_name: "Offline Phase8 V1",
+            id: 2,
+            selected: false,
+            slug: "offline-phase8-v1",
+            source_type: "offline_reanalysis",
+          }),
+          createResultVersionOption({
+            availability_state: "no_coverage",
+            display_name: "Offline No Coverage",
+            id: 3,
+            is_selectable: false,
+            selected: false,
+            slug: "offline-no-coverage",
+            source_type: "offline_reanalysis",
+          }),
+          createResultVersionOption({
+            availability_state: "incomplete",
+            display_name: "Offline Incomplete",
+            id: 4,
+            is_selectable: false,
+            selected: false,
+            slug: "offline-incomplete",
+            source_type: "offline_reanalysis",
+          }),
+          createResultVersionOption({
+            availability_state: "degraded",
+            display_name: "Offline Degraded",
+            id: 5,
+            is_selectable: false,
+            selected: false,
+            slug: "offline-degraded",
+            source_type: "offline_reanalysis",
+          }),
+        ],
+        selected_result_version: createResultVersionOption(),
+      }),
+    ),
+  );
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          createResultVersionOption({ selected: false }),
+          createResultVersionOption({
+            display_name: "Offline Phase8 V1",
+            id: 2,
+            selected: true,
+            slug: "offline-phase8-v1",
+            source_type: "offline_reanalysis",
+          }),
+        ],
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          result_version_id: 2,
+          result_version_slug: "offline-phase8-v1",
+        },
+        selected_result_version: createResultVersionOption({
+          display_name: "Offline Phase8 V1",
+          id: 2,
+          selected: true,
+          slug: "offline-phase8-v1",
+          source_type: "offline_reanalysis",
+        }),
+        selection: {
+          ...createHistoryWorkspace().selection,
+          result_version_id: 2,
+        },
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  function LocationProbe() {
+    const location = useLocation();
+
+    return <output data-testid="history-location-search">{location.search}</output>;
+  }
+
+  render(
+    <MemoryRouter initialEntries={["/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z"]}>
+      <Routes>
+        <Route
+          path="/history"
+          element={
+            <>
+              <LocationProbe />
+              <HistoryPage accessToken="phase7-token" />
+            </>
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  const versionSelect = await screen.findByLabelText("Result version");
+
+  expect(await screen.findByText("no_coverage")).toBeInTheDocument();
+  expect(screen.getByText("incomplete")).toBeInTheDocument();
+  expect(screen.getByText("degraded")).toBeInTheDocument();
+
+  fireEvent.change(versionSelect, { target: { value: "2" } });
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("result_version_id=2"),
+      expect.any(Object),
+    );
+  });
+  expect(screen.getByTestId("history-location-search")).toHaveTextContent(
+    "result_version_id=2",
+  );
+  expect(await screen.findByText("offline-phase8-v1")).toBeInTheDocument();
+});
+
+test("changing result version in synchronized replay preserves the current camera_ids", async () => {
+  const secondaryChannel = createChannel(202, "secondary", {
+    camera_slug: "camera-202",
+    display_name: "Camera 202",
+  });
+  const initialWorkspace = createHistoryWorkspace({
+    available_result_versions: [
+      createResultVersionOption(),
+      createResultVersionOption({
+        display_name: "Offline Phase8 V1",
+        id: 2,
+        selected: false,
+        slug: "offline-phase8-v1",
+        source_type: "offline_reanalysis",
+      }),
+    ],
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [secondaryChannel],
+    selected_result_version: createResultVersionOption(),
+  });
+  const updatedWorkspace = createHistoryWorkspace({
+    available_result_versions: [
+      createResultVersionOption({ selected: false }),
+      createResultVersionOption({
+        display_name: "Offline Phase8 V1",
+        id: 2,
+        selected: true,
+        slug: "offline-phase8-v1",
+        source_type: "offline_reanalysis",
+      }),
+    ],
+    detail_summary: {
+      ...initialWorkspace.detail_summary,
+      result_version_id: 2,
+      result_version_slug: "offline-phase8-v1",
+    },
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [secondaryChannel],
+    selected_result_version: createResultVersionOption({
+      display_name: "Offline Phase8 V1",
+      id: 2,
+      selected: true,
+      slug: "offline-phase8-v1",
+      source_type: "offline_reanalysis",
+    }),
+    selection: {
+      ...initialWorkspace.selection,
+      result_version_id: 2,
+    },
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(initialWorkspace));
+  fetchMock.mockResolvedValueOnce(jsonResponse(updatedWorkspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.change(await screen.findByLabelText("Result version"), {
+    target: { value: "2" },
+  });
+
+  await waitFor(() => {
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("camera_ids=101&camera_ids=202"),
+      expect.any(Object),
+    );
+  });
+  expect(fetchMock).toHaveBeenCalledWith(
+    expect.stringContaining("result_version_id=2"),
+    expect.any(Object),
+  );
+});
+
+test("creates an analysis job and renders recent job state in the history sidebar", async () => {
+  const initialWorkspace = createHistoryWorkspace({
+    available_result_versions: [createResultVersionOption()],
+    selected_result_version: createResultVersionOption(),
+  });
+  const refreshedWorkspace = createHistoryWorkspace({
+    available_result_versions: [
+      createResultVersionOption({ selected: true }),
+      createResultVersionOption({
+        display_name: "Offline Phase8 V1",
+        id: 2,
+        selected: false,
+        slug: "offline-phase8-v1",
+        source_type: "offline_reanalysis",
+      }),
+    ],
+    recent_analysis_jobs: [
+      createAnalysisJobSummary({
+        progress_percent: 100,
+        status: "succeeded",
+        updated_at: SHIFTED_ANCHOR,
+      }),
+    ],
+    selected_result_version: createResultVersionOption(),
+  });
+  let workspaceRequestCount = 0;
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (url.includes("/history/workspace?")) {
+      workspaceRequestCount += 1;
+      return jsonResponse(
+        workspaceRequestCount === 1 ? initialWorkspace : refreshedWorkspace,
+      );
+    }
+
+    if (url.endsWith("/history/analysis-jobs") && init?.method === "POST") {
+      return jsonResponse(createAnalysisJob(), { status: 202 });
+    }
+
+    if (url.endsWith("/history/analysis-jobs/41")) {
+      return jsonResponse(
+        createAnalysisJob({
+          finished_at: SHIFTED_ANCHOR,
+          progress_percent: 100,
+          started_at: DEFAULT_ANCHOR,
+          status: "succeeded",
+        }),
+      );
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(await screen.findByRole("button", { name: "Run offline re-analysis" }));
+
+  expect(await screen.findByText("succeeded")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /Inspect job 41/i })).toHaveAttribute(
+    "href",
+    "/history/jobs/41",
+  );
+});
+
+test("surfaces failed analysis job stage details in the history sidebar", async () => {
+  const workspace = createHistoryWorkspace({
+    available_result_versions: [createResultVersionOption()],
+    selected_result_version: createResultVersionOption(),
+  });
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (url.includes("/history/workspace?")) {
+      return jsonResponse(workspace);
+    }
+
+    if (url.endsWith("/history/analysis-jobs") && init?.method === "POST") {
+      return jsonResponse(createAnalysisJob(), { status: 202 });
+    }
+
+    if (url.endsWith("/history/analysis-jobs/41")) {
+      return jsonResponse(
+        createAnalysisJob({
+          failure_reason: "Offline tracker execution failed.",
+          failure_stage: "tracker_execution",
+          finished_at: SHIFTED_ANCHOR,
+          started_at: DEFAULT_ANCHOR,
+          status: "failed",
+        }),
+      );
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(await screen.findByRole("button", { name: "Run offline re-analysis" }));
+
+  expect(await screen.findByText("Offline tracker execution failed.")).toBeInTheDocument();
+  expect(screen.getByText("tracker_execution")).toBeInTheDocument();
+});
+
+test("submits a structured track search and renders result links", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          createResultVersionOption({ selected: false }),
+          createResultVersionOption({
+            display_name: "Offline Phase8 V1",
+            id: 2,
+            selected: true,
+            slug: "offline-phase8-v1",
+            source_type: "offline_reanalysis",
+          }),
+        ],
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          result_version_id: 2,
+          result_version_slug: "offline-phase8-v1",
+        },
+        selected_result_version: createResultVersionOption({
+          display_name: "Offline Phase8 V1",
+          id: 2,
+          selected: true,
+          slug: "offline-phase8-v1",
+          source_type: "offline_reanalysis",
+        }),
+        selection: {
+          ...createHistoryWorkspace().selection,
+          result_version_id: 2,
+        },
+      }),
+    ),
+  );
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createTrackSearchResponse({
+        items: [
+          {
+            camera_id: 101,
+            duration_seconds: 6,
+            end_timestamp: SHIFTED_ANCHOR,
+            max_score: 0.93,
+            observation_count: 3,
+            result_version_id: 2,
+            result_version_slug: "offline-phase8-v1",
+            start_timestamp: DEFAULT_ANCHOR,
+            state_summary: "tracked",
+            stream_session_id: 1,
+            track_id: 17,
+            track_key: "2:101:1:17",
+          },
+        ],
+        total: 1,
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(await screen.findByRole("button", { name: "Search tracks" }));
+
+  expect(await screen.findByRole("link", { name: /Track 17/i })).toBeInTheDocument();
+});
+
+test("disables track search filters while a search is in flight", async () => {
+  const workspace = createHistoryWorkspace({
+    available_result_versions: [
+      createResultVersionOption({ selected: false }),
+      createResultVersionOption({
+        display_name: "Offline Phase8 V1",
+        id: 2,
+        selected: true,
+        slug: "offline-phase8-v1",
+        source_type: "offline_reanalysis",
+      }),
+    ],
+    detail_summary: {
+      ...createHistoryWorkspace().detail_summary,
+      result_version_id: 2,
+      result_version_slug: "offline-phase8-v1",
+    },
+    selected_result_version: createResultVersionOption({
+      display_name: "Offline Phase8 V1",
+      id: 2,
+      selected: true,
+      slug: "offline-phase8-v1",
+      source_type: "offline_reanalysis",
+    }),
+    selection: {
+      ...createHistoryWorkspace().selection,
+      result_version_id: 2,
+    },
+  });
+  const deferredSearchResponse = createDeferredPromise<Response>();
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (url.includes("/history/workspace?")) {
+      return jsonResponse(workspace);
+    }
+
+    if (url.includes("/history/tracks/search?")) {
+      return deferredSearchResponse.promise;
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  const minDurationInput = await screen.findByLabelText("Minimum duration (seconds)");
+  const summaryStateSelect = screen.getByLabelText("Summary state");
+
+  fireEvent.click(screen.getByRole("button", { name: "Search tracks" }));
+
+  expect(minDurationInput).toBeDisabled();
+  expect(summaryStateSelect).toBeDisabled();
+
+  await act(async () => {
+    deferredSearchResponse.resolve(jsonResponse(createTrackSearchResponse()));
+    await Promise.resolve();
+  });
+
+  await waitFor(() => {
+    expect(minDurationInput).not.toBeDisabled();
+  });
+  expect(summaryStateSelect).not.toBeDisabled();
+});
+
+test("shows the rendered-vs-total count when track search results are truncated", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          createResultVersionOption({ selected: false }),
+          createResultVersionOption({
+            display_name: "Offline Phase8 V1",
+            id: 2,
+            selected: true,
+            slug: "offline-phase8-v1",
+            source_type: "offline_reanalysis",
+          }),
+        ],
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          result_version_id: 2,
+          result_version_slug: "offline-phase8-v1",
+        },
+        selected_result_version: createResultVersionOption({
+          display_name: "Offline Phase8 V1",
+          id: 2,
+          selected: true,
+          slug: "offline-phase8-v1",
+          source_type: "offline_reanalysis",
+        }),
+        selection: {
+          ...createHistoryWorkspace().selection,
+          result_version_id: 2,
+        },
+      }),
+    ),
+  );
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createTrackSearchResponse({
+        items: [
+          {
+            camera_id: 101,
+            duration_seconds: 6,
+            end_timestamp: SHIFTED_ANCHOR,
+            max_score: 0.93,
+            observation_count: 3,
+            result_version_id: 2,
+            result_version_slug: "offline-phase8-v1",
+            start_timestamp: DEFAULT_ANCHOR,
+            state_summary: "tracked",
+            stream_session_id: 1,
+            track_id: 17,
+            track_key: "2:101:1:17",
+          },
+        ],
+        total: 41,
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(await screen.findByRole("button", { name: "Search tracks" }));
+
+  expect(await screen.findByText("Showing 1 of 41 matching tracks.")).toBeInTheDocument();
+});
+
+test("clears stale track search results while a new same-workspace search is loading", async () => {
+  const workspace = createHistoryWorkspace({
+    available_result_versions: [
+      createResultVersionOption({ selected: false }),
+      createResultVersionOption({
+        display_name: "Offline Phase8 V1",
+        id: 2,
+        selected: true,
+        slug: "offline-phase8-v1",
+        source_type: "offline_reanalysis",
+      }),
+    ],
+    detail_summary: {
+      ...createHistoryWorkspace().detail_summary,
+      result_version_id: 2,
+      result_version_slug: "offline-phase8-v1",
+    },
+    selected_result_version: createResultVersionOption({
+      display_name: "Offline Phase8 V1",
+      id: 2,
+      selected: true,
+      slug: "offline-phase8-v1",
+      source_type: "offline_reanalysis",
+    }),
+    selection: {
+      ...createHistoryWorkspace().selection,
+      result_version_id: 2,
+    },
+  });
+  const deferredSecondSearchResponse = createDeferredPromise<Response>();
+  let searchRequestCount = 0;
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (url.includes("/history/workspace?")) {
+      return jsonResponse(workspace);
+    }
+
+    if (url.includes("/history/tracks/search?")) {
+      searchRequestCount += 1;
+
+      if (searchRequestCount === 1) {
+        return jsonResponse(
+          createTrackSearchResponse({
+            items: [
+              {
+                camera_id: 101,
+                duration_seconds: 6,
+                end_timestamp: SHIFTED_ANCHOR,
+                max_score: 0.93,
+                observation_count: 3,
+                result_version_id: 2,
+                result_version_slug: "offline-phase8-v1",
+                start_timestamp: DEFAULT_ANCHOR,
+                state_summary: "tracked",
+                stream_session_id: 1,
+                track_id: 17,
+                track_key: "2:101:1:17",
+              },
+            ],
+            total: 1,
+          }),
+        );
+      }
+
+      return deferredSecondSearchResponse.promise;
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(await screen.findByRole("button", { name: "Search tracks" }));
+  expect(await screen.findByRole("link", { name: /Track 17/i })).toBeInTheDocument();
+
+  fireEvent.change(screen.getByLabelText("Minimum duration (seconds)"), {
+    target: { value: "5" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Search tracks" }));
+
+  expect(screen.queryByRole("link", { name: /Track 17/i })).not.toBeInTheDocument();
+
+  await act(async () => {
+    deferredSecondSearchResponse.resolve(jsonResponse(createTrackSearchResponse()));
+    await Promise.resolve();
+  });
+
+  expect(await screen.findByText("covered-empty")).toBeInTheDocument();
+});
+
+test("shows a covered-empty state when the selected result version has coverage but no matching tracks", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          createResultVersionOption({ selected: false }),
+          createResultVersionOption({
+            display_name: "Offline Phase8 V1",
+            id: 2,
+            selected: true,
+            slug: "offline-phase8-v1",
+            source_type: "offline_reanalysis",
+          }),
+        ],
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          result_version_id: 2,
+          result_version_slug: "offline-phase8-v1",
+        },
+        selected_result_version: createResultVersionOption({
+          display_name: "Offline Phase8 V1",
+          id: 2,
+          selected: true,
+          slug: "offline-phase8-v1",
+          source_type: "offline_reanalysis",
+        }),
+        selection: {
+          ...createHistoryWorkspace().selection,
+          result_version_id: 2,
+        },
+      }),
+    ),
+  );
+  fetchMock.mockResolvedValueOnce(jsonResponse(createTrackSearchResponse()));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  fireEvent.click(await screen.findByRole("button", { name: "Search tracks" }));
+
+  expect(await screen.findByText("covered-empty")).toBeInTheDocument();
+  expect(
+    screen.getByText("No matching tracks for the selected filters."),
+  ).toBeInTheDocument();
+});
+
+test.each([
+  [
+    "no_coverage",
+    createTrackSearchResponse({
+      coverage_state: "no_coverage",
+    }),
+    "No result coverage for the selected version and window.",
+  ],
+  [
+    "incomplete",
+    createTrackSearchResponse({
+      coverage_state: "incomplete",
+    }),
+    "The selected result version is incomplete for this window.",
+  ],
+  [
+    "degraded",
+    createTrackSearchResponse({
+      coverage_state: "degraded",
+    }),
+    "The selected result version is degraded for this window.",
+  ],
+])(
+  "shows truthful track search state for %s coverage",
+  async (_coverageState, searchResponse, expectedMessage) => {
+    const fetchMock = vi.fn();
+    fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        createHistoryWorkspace({
+          available_result_versions: [
+            createResultVersionOption({ selected: false }),
+            createResultVersionOption({
+              display_name: "Offline Phase8 V1",
+              id: 2,
+              selected: true,
+              slug: "offline-phase8-v1",
+              source_type: "offline_reanalysis",
+            }),
+          ],
+          detail_summary: {
+            ...createHistoryWorkspace().detail_summary,
+            result_version_id: 2,
+            result_version_slug: "offline-phase8-v1",
+          },
+          selected_result_version: createResultVersionOption({
+            display_name: "Offline Phase8 V1",
+            id: 2,
+            selected: true,
+            slug: "offline-phase8-v1",
+            source_type: "offline_reanalysis",
+          }),
+          selection: {
+            ...createHistoryWorkspace().selection,
+            result_version_id: 2,
+          },
+        }),
+      ),
+    );
+    fetchMock.mockResolvedValueOnce(jsonResponse(searchResponse));
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Search tracks" }));
+
+    expect(await screen.findByText(searchResponse.coverage_state)).toBeInTheDocument();
+    expect(screen.getByText(expectedMessage)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Track /i })).not.toBeInTheDocument();
+  },
+);
+
+test("ignores in-flight analysis-job completions after the workspace changes", async () => {
+  const deferredJobDetailResponse = createDeferredPromise<Response>();
+  const initialWorkspace = createHistoryWorkspace({
+    available_result_versions: [createResultVersionOption()],
+    selected_result_version: createResultVersionOption(),
+  });
+  const handoffWorkspace = createHistoryWorkspace({
+    available_cameras: [
+      ...initialWorkspace.available_cameras,
+      {
+        camera_id: 202,
+        camera_slug: "camera-202",
+        display_name: "Camera 202",
+      },
+    ],
+    detail_summary: {
+      ...initialWorkspace.detail_summary,
+      anchor_at: "2026-03-30T08:05:12Z",
+      primary_camera_id: 202,
+      primary_camera_name: "Camera 202",
+    },
+    primary_channel: {
+      ...initialWorkspace.primary_channel,
+      camera_id: 202,
+      camera_slug: "camera-202",
+      display_name: "Camera 202",
+    },
+    selection: {
+      ...initialWorkspace.selection,
+      anchor_at: "2026-03-30T08:05:12Z",
+      camera_ids: [202],
+      primary_camera_id: 202,
+    },
+  });
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+      url.includes("camera_ids=101")
+    ) {
+      return jsonResponse(initialWorkspace);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A05%3A12Z") &&
+      url.includes("camera_ids=202")
+    ) {
+      return jsonResponse(handoffWorkspace);
+    }
+
+    if (url.endsWith("/history/analysis-jobs") && init?.method === "POST") {
+      return jsonResponse(createAnalysisJob(), { status: 202 });
+    }
+
+    if (url.endsWith("/history/analysis-jobs/41")) {
+      return deferredJobDetailResponse.promise;
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  function HandoffHarness() {
+    const navigate = useNavigate();
+
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() =>
+            navigate("/history?camera_id=202&anchor_at=2026-03-30T08:05:12Z")
+          }
+        >
+          Switch handoff
+        </button>
+        <HistoryPage accessToken="phase7-token" />
+      </>
+    );
+  }
+
+  render(
+    <MemoryRouter initialEntries={["/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z"]}>
+      <Routes>
+        <Route path="/history" element={<HandoffHarness />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  await screen.findByTestId("history-anchor");
+  fireEvent.click(await screen.findByRole("button", { name: "Run offline re-analysis" }));
+  fireEvent.click(screen.getByRole("button", { name: "Switch handoff" }));
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(
+    "2026-03-30T08:05:12Z",
+  );
+
+  await act(async () => {
+    deferredJobDetailResponse.resolve(
+      jsonResponse(
+        createAnalysisJob({
+          finished_at: SHIFTED_ANCHOR,
+          progress_percent: 100,
+          started_at: DEFAULT_ANCHOR,
+          status: "succeeded",
+        }),
+      ),
+    );
+    await Promise.resolve();
+  });
+
+  expect(screen.getByTestId("history-anchor")).toHaveTextContent(
+    "2026-03-30T08:05:12Z",
+  );
+  expect(
+    fetchMock.mock.calls.filter(([input]) => {
+      const url = input.toString();
+      return (
+        url.includes("/history/workspace?") &&
+        url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+        url.includes("camera_ids=101")
+      );
+    }),
+  ).toHaveLength(1);
+});
+
+test("ignores in-flight track search completions after the workspace changes", async () => {
+  const deferredSearchResponse = createDeferredPromise<Response>();
+  const initialWorkspace = createHistoryWorkspace({
+    available_result_versions: [
+      createResultVersionOption({ selected: false }),
+      createResultVersionOption({
+        display_name: "Offline Phase8 V1",
+        id: 2,
+        selected: true,
+        slug: "offline-phase8-v1",
+        source_type: "offline_reanalysis",
+      }),
+    ],
+    detail_summary: {
+      ...createHistoryWorkspace().detail_summary,
+      result_version_id: 2,
+      result_version_slug: "offline-phase8-v1",
+    },
+    selected_result_version: createResultVersionOption({
+      display_name: "Offline Phase8 V1",
+      id: 2,
+      selected: true,
+      slug: "offline-phase8-v1",
+      source_type: "offline_reanalysis",
+    }),
+    selection: {
+      ...createHistoryWorkspace().selection,
+      result_version_id: 2,
+    },
+  });
+  const handoffWorkspace = createHistoryWorkspace({
+    available_cameras: [
+      ...initialWorkspace.available_cameras,
+      {
+        camera_id: 202,
+        camera_slug: "camera-202",
+        display_name: "Camera 202",
+      },
+    ],
+    detail_summary: {
+      ...initialWorkspace.detail_summary,
+      anchor_at: "2026-03-30T08:05:12Z",
+      primary_camera_id: 202,
+      primary_camera_name: "Camera 202",
+      result_version_id: null,
+      result_version_slug: null,
+    },
+    primary_channel: {
+      ...initialWorkspace.primary_channel,
+      camera_id: 202,
+      camera_slug: "camera-202",
+      display_name: "Camera 202",
+    },
+    selected_result_version: null,
+    selection: {
+      ...initialWorkspace.selection,
+      anchor_at: "2026-03-30T08:05:12Z",
+      camera_ids: [202],
+      primary_camera_id: 202,
+      result_version_id: null,
+    },
+  });
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A00%3A12Z") &&
+      url.includes("camera_ids=101")
+    ) {
+      return jsonResponse(initialWorkspace);
+    }
+
+    if (
+      url.includes("/history/workspace?") &&
+      url.includes("anchor_at=2026-03-30T08%3A05%3A12Z") &&
+      url.includes("camera_ids=202")
+    ) {
+      return jsonResponse(handoffWorkspace);
+    }
+
+    if (url.includes("/history/tracks/search?")) {
+      return deferredSearchResponse.promise;
+    }
+
+    return new Response(null, { status: 404, statusText: "Not Found" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  function HandoffHarness() {
+    const navigate = useNavigate();
+
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() =>
+            navigate("/history?camera_id=202&anchor_at=2026-03-30T08:05:12Z")
+          }
+        >
+          Switch handoff
+        </button>
+        <HistoryPage accessToken="phase7-token" />
+      </>
+    );
+  }
+
+  render(
+    <MemoryRouter initialEntries={["/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z"]}>
+      <Routes>
+        <Route path="/history" element={<HandoffHarness />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  await screen.findByTestId("history-anchor");
+  fireEvent.click(await screen.findByRole("button", { name: "Search tracks" }));
+  fireEvent.click(screen.getByRole("button", { name: "Switch handoff" }));
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(
+    "2026-03-30T08:05:12Z",
+  );
+
+  await act(async () => {
+    deferredSearchResponse.resolve(
+      jsonResponse(
+        createTrackSearchResponse({
+          items: [
+            {
+              camera_id: 101,
+              duration_seconds: 6,
+              end_timestamp: SHIFTED_ANCHOR,
+              max_score: 0.93,
+              observation_count: 3,
+              result_version_id: 2,
+              result_version_slug: "offline-phase8-v1",
+              start_timestamp: DEFAULT_ANCHOR,
+              state_summary: "tracked",
+              stream_session_id: 1,
+              track_id: 17,
+              track_key: "2:101:1:17",
+            },
+          ],
+          total: 1,
+        }),
+      ),
+    );
+    await Promise.resolve();
+  });
+
+  expect(screen.getByTestId("history-anchor")).toHaveTextContent(
+    "2026-03-30T08:05:12Z",
+  );
+  expect(screen.queryByRole("link", { name: /Track 17/i })).not.toBeInTheDocument();
 });
 
 test("clears stale history workspace content while a new handoff request is loading", async () => {
@@ -415,7 +1577,10 @@ test("clears stale history workspace content while a new handoff request is load
   fireEvent.click(screen.getByRole("button", { name: "Switch handoff" }));
 
   expect(screen.queryByTestId("history-anchor")).not.toBeInTheDocument();
-  expect(screen.getByText("Loading replay workspace...")).toBeInTheDocument();
+  expect(
+    screen.getByText("Loading Phase 8 history analysis workspace..."),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("Loading replay workspace...")).not.toBeInTheDocument();
 
   deferredWorkspaceResponse.resolve(
     jsonResponse({
