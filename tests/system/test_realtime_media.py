@@ -73,6 +73,26 @@ def _write_segment_frames(
     (segment_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
 
+def _write_source_video(
+    path: Path,
+    *,
+    fps: float,
+    frame_count: int,
+    size: tuple[int, int] = (64, 36),
+) -> None:
+    writer = cv2.VideoWriter(
+        str(path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        size,
+    )
+    assert writer.isOpened(), f"Failed to open video writer for {path}"
+    for frame_index in range(frame_count):
+        frame = np.full((size[1], size[0], 3), 24 + frame_index, dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+
+
 def _seed_realtime_media_camera(
     tmp_path: Path,
     *,
@@ -385,6 +405,86 @@ def test_recording_segment_hls_provider_rejects_failed_or_corrupt_segments(
     assert media_state.profiles["primary"].status == "unavailable"
     assert media_state.profiles["primary"].asset_names == ()
     assert not (stream_root / "primary" / "index.m3u8").exists()
+
+
+def test_source_direct_primary_hls_provider_materializes_live_like_primary_playlist(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_SEGMENT_SECONDS", "1")
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH", "3")
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    source_path = tmp_path / "source-primary.mp4"
+    _write_source_video(source_path, fps=12.0, frame_count=48)
+
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.normalized_source = {
+            "source_type": "file",
+            "resolved_uri": str(source_path),
+        }
+        stream_session.started_at = datetime.now(UTC) - timedelta(seconds=2)
+        session.add(stream_session)
+        session.commit()
+
+        from apps.api.realtime.direct_media import SourceDirectPrimaryHlsProvider
+
+        provider = SourceDirectPrimaryHlsProvider()
+        media_state = provider.materialize(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+        )
+
+    profile_state = media_state.profiles["primary"]
+    assert media_state.stream_root == tmp_path / "hls" / "_direct" / camera_slug / str(stream_session_id)
+    assert profile_state.status == "ready"
+    assert profile_state.playlist_path.exists()
+    playlist_text = profile_state.playlist_path.read_text(encoding="utf-8")
+    assert "#EXTM3U" in playlist_text
+    assert "#EXT-X-ENDLIST" not in playlist_text
+    assert profile_state.asset_names
+    assert all(name.endswith(".ts") for name in profile_state.asset_names)
+
+
+def test_source_direct_primary_hls_provider_reports_degraded_when_source_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.normalized_source = {
+            "source_type": "file",
+            "resolved_uri": str(tmp_path / "does-not-exist.mp4"),
+        }
+        session.add(stream_session)
+        session.commit()
+
+        from apps.api.realtime.direct_media import SourceDirectPrimaryHlsProvider
+
+        provider = SourceDirectPrimaryHlsProvider()
+        media_state = provider.materialize(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+        )
+
+    assert media_state.stream_root == tmp_path / "hls" / "_direct" / camera_slug / str(stream_session_id)
+    assert media_state.profiles["primary"].status == "degraded"
+    assert "does-not-exist.mp4" in (media_state.profiles["primary"].error or "")
 
 
 def test_realtime_media_routes_serve_ticket_scoped_playlist_and_assets(
