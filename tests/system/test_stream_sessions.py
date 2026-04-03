@@ -8,9 +8,10 @@ import numpy as np
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql, sqlite
 
+from apps.api.db.models import AnalysisJob, AnalysisResultVersion, FrameResult, ResultIngestBatch
 from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.db.session import SessionLocal, configure_session_local
 from apps.api.devices import adapters as device_adapters
@@ -23,6 +24,18 @@ from apps.api.settings import get_settings
 
 def make_frame() -> np.ndarray:
     return np.zeros((8, 8, 3), dtype=np.uint8)
+
+
+def patch_endless_frame_loader(monkeypatch: pytest.MonkeyPatch) -> None:
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield make_frame()
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
 
 
 def write_result_manifest(root: Path, *, channels: list[dict[str, object]]) -> Path:
@@ -196,6 +209,284 @@ def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_
             assert sessions[0].status == "running"
     finally:
         monkeypatch.undo()
+
+
+def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
+    get_settings.cache_clear()
+    patch_endless_frame_loader(monkeypatch)
+    video_file = tmp_path / "demo-01-cache.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="demo-cache-node", name="Demo Cache Node", node_type="single_machine")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        cache_version = AnalysisResultVersion(
+            slug="demo-01-demo-cache",
+            source_type="realtime",
+            display_name="Demo 01 Demo Cache",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, cache_version])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+        session.refresh(stream_session)
+
+        assert stream_session.analysis_state == "ready_with_overlay"
+        assert stream_session.analysis_origin == "demo_fixed_camera"
+        assert stream_session.active_result_version_id == cache_version.id
+        assert stream_session.active_analysis_job_id is None
+        assert session.scalars(select(AnalysisJob)).all() == []
+
+
+def test_bootstrap_stream_session_analysis_reuses_current_active_monitoring_result_before_creating_auto_job(
+    configured_db: str,
+) -> None:
+    del configured_db
+    from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="reuse-node", name="Reuse Node", node_type="single_machine")
+        camera = Camera(
+            slug="lab-cam-01",
+            name="Lab Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/2.mp4",
+        )
+        reusable_version = AnalysisResultVersion(
+            slug="realtime-lab-cam-01-session-4",
+            source_type="realtime",
+            display_name="Realtime Lab Cam 01 Session 4",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, reusable_version])
+        session.flush()
+
+        current_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/2.mp4"},
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=reusable_version.id,
+            active_analysis_job_id=None,
+        )
+        session.add(current_stream_session)
+        session.flush()
+
+        ingest_batch = ResultIngestBatch(
+            analysis_result_version_id=reusable_version.id,
+            camera_id=camera.id,
+            stream_session_id=current_stream_session.id,
+            dataset_slug="session-demo-01",
+            batch_sequence=1,
+            payload_checksum="checksum",
+            dataset_started_at=datetime.now(UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        session.add(ingest_batch)
+        session.flush()
+        session.add(
+            FrameResult(
+                analysis_result_version_id=reusable_version.id,
+                ingest_batch_id=ingest_batch.id,
+                camera_id=camera.id,
+                stream_session_id=current_stream_session.id,
+                dataset_slug="session-demo-01",
+                source_frame_index=1,
+                source_timestamp_ms=0,
+                absolute_timestamp=datetime.now(UTC),
+                alignment_status="aligned",
+                raw_detections=[],
+                raw_events=[],
+            )
+        )
+        next_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/2.mp4"},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add(next_stream_session)
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=next_stream_session,
+        )
+        session.refresh(next_stream_session)
+
+        assert next_stream_session.analysis_state == "ready_with_overlay"
+        assert next_stream_session.analysis_origin == "reused_realtime"
+        assert next_stream_session.active_result_version_id == reusable_version.id
+        assert next_stream_session.active_analysis_job_id is None
+        assert session.scalars(select(AnalysisJob)).all() == []
+
+
+def test_start_stream_session_queues_auto_startup_job_when_no_reusable_result_exists(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "false")
+    get_settings.cache_clear()
+    patch_endless_frame_loader(monkeypatch)
+    video_file = tmp_path / "auto-start.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="auto-node", name="Auto Node", node_type="single_machine")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+        session.refresh(stream_session)
+        auto_job = session.get(AnalysisJob, stream_session.active_analysis_job_id)
+
+        assert stream_session.analysis_state == "starting_analysis"
+        assert stream_session.analysis_origin == "auto_startup"
+        assert stream_session.active_analysis_job_id is not None
+        assert stream_session.active_result_version_id is not None
+        assert auto_job is not None
+        assert auto_job.job_type == "auto_startup"
+        assert auto_job.requested_by_user_id is None
+        assert auto_job.status == "queued"
+        assert auto_job.requested_note == f"auto_startup:{stream_session.id}"
+
+
+def test_bootstrap_stream_session_analysis_reuses_existing_queued_or_processing_job_for_same_active_session(
+    configured_db: str,
+) -> None:
+    del configured_db
+    from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="dedupe-node", name="Dedupe Node", node_type="single_machine")
+        camera = Camera(
+            slug="lab-cam-03",
+            name="Lab Camera 03",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/4.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/4.mp4"},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+        first_job_id = stream_session.active_analysis_job_id
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+
+        assert stream_session.active_analysis_job_id == first_job_id
+
+        existing_job = session.get(AnalysisJob, first_job_id)
+        assert existing_job is not None
+        existing_job.status = "processing"
+        session.add(existing_job)
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+
+        assert stream_session.active_analysis_job_id == first_job_id
+        assert len(session.scalars(select(AnalysisJob).where(AnalysisJob.primary_camera_id == camera.id)).all()) == 1
+
+
+def test_start_stream_session_marks_video_only_degraded_when_bootstrap_job_creation_fails(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    patch_endless_frame_loader(monkeypatch)
+    video_file = tmp_path / "bootstrap-failure.mp4"
+    video_file.write_bytes(b"fake-video")
+    monkeypatch.setattr(
+        "apps.api.analysis.bootstrap.create_auto_startup_analysis_job",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("bootstrap failed")),
+    )
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="failure-node", name="Failure Node", node_type="single_machine")
+        camera = Camera(
+            slug="lab-cam-02",
+            name="Lab Camera 02",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+        session.refresh(stream_session)
+
+        assert stream_session.status == "running"
+        assert stream_session.analysis_state == "video_only_degraded"
+        assert stream_session.analysis_origin == "bootstrap_failed"
+        assert stream_session.active_result_version_id is None
+        assert stream_session.active_analysis_job_id is None
+        assert stream_session.analysis_failure_stage == "bootstrap"
+        assert "bootstrap failed" in (stream_session.analysis_failure_reason or "")
 
 
 def test_start_repairs_duplicate_active_sessions(configured_db: str, tmp_path: Path) -> None:

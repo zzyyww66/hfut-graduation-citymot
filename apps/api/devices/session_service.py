@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
 from apps.api.db.models.devices import Camera, StreamSession
 from apps.api.devices import SESSION_STATUSES
 from apps.api.devices.adapters import NormalizedSource, get_source_adapter, normalize_camera_source
@@ -142,7 +143,16 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
             )
         db.commit()
         db.refresh(existing_stream_session)
-        return existing_stream_session
+        stream_session = bootstrap_stream_session_analysis(
+            db,
+            camera=camera,
+            stream_session=existing_stream_session,
+        )
+        try:
+            publish_realtime_dashboard_refreshes(camera.id)
+        except Exception:
+            LOGGER.exception("Failed to publish realtime dashboard refresh for started camera %s", camera.id)
+        return stream_session
 
     source_adapter = get_source_adapter(camera.source_type)
     normalized_source = _resolve_runtime_source(camera)
@@ -188,6 +198,15 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
         )
     )
     db.refresh(stream_session)
+    stream_session = bootstrap_stream_session_analysis(
+        db,
+        camera=camera,
+        stream_session=stream_session,
+    )
+    try:
+        publish_realtime_dashboard_refreshes(camera.id)
+    except Exception:
+        LOGGER.exception("Failed to publish realtime dashboard refresh for started camera %s", camera.id)
     return stream_session
 
 

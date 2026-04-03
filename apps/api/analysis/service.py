@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import asc, desc, select
+from sqlalchemy import asc, desc, exists, select
 from sqlalchemy.orm import Session
 
 from apps.api.analysis.schemas import (
@@ -11,7 +11,14 @@ from apps.api.analysis.schemas import (
     AnalysisJobRunRead,
     AnalysisResultVersionSummaryRead,
 )
-from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, Camera
+from apps.api.db.models import (
+    AnalysisJob,
+    AnalysisJobRun,
+    AnalysisResultVersion,
+    Camera,
+    FrameResult,
+    StreamSession,
+)
 from apps.api.recordings.service import list_recording_segments
 
 
@@ -74,6 +81,90 @@ def create_analysis_job(db: Session, *, user_id: int, payload: AnalysisJobCreate
         base_result_version_id=payload.base_result_version_id,
         target_result_version_id=target_version.id,
         requested_note=payload.requested_note,
+        progress_percent=0,
+        failure_reason=None,
+        failure_stage=None,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return _job_to_read(db, job)
+
+
+def find_reusable_active_monitoring_result_version(
+    db: Session,
+    *,
+    camera_id: int,
+) -> AnalysisResultVersion | None:
+    frame_results_exist = exists(
+        select(FrameResult.id).where(
+            FrameResult.camera_id == camera_id,
+            FrameResult.analysis_result_version_id == AnalysisResultVersion.id,
+        )
+    )
+    active_ready_session_exists = exists(
+        select(StreamSession.id).where(
+            StreamSession.camera_id == camera_id,
+            StreamSession.active_result_version_id == AnalysisResultVersion.id,
+            StreamSession.analysis_state == "ready_with_overlay",
+            StreamSession.stopped_at.is_(None),
+        )
+    )
+    return db.scalar(
+        select(AnalysisResultVersion)
+        .where(
+            AnalysisResultVersion.source_type == "realtime",
+            AnalysisResultVersion.is_active.is_(True),
+            frame_results_exist,
+            active_ready_session_exists,
+        )
+        .order_by(desc(AnalysisResultVersion.created_at), desc(AnalysisResultVersion.id))
+    )
+
+
+def create_auto_startup_analysis_job(
+    db: Session,
+    *,
+    camera_id: int,
+    camera_slug: str,
+    stream_session_id: int,
+) -> AnalysisJobRead:
+    requested_note = f"auto_startup:{stream_session_id}"
+    existing_job = db.scalar(
+        select(AnalysisJob)
+        .where(
+            AnalysisJob.primary_camera_id == camera_id,
+            AnalysisJob.job_type == "auto_startup",
+            AnalysisJob.requested_note == requested_note,
+            AnalysisJob.status.in_(("queued", "processing")),
+        )
+        .order_by(desc(AnalysisJob.id))
+    )
+    if existing_job is not None:
+        return _job_to_read(db, existing_job)
+
+    anchor_at = datetime.now(UTC)
+    target_version = AnalysisResultVersion(
+        slug=f"realtime-{camera_slug}-session-{stream_session_id}",
+        source_type="realtime",
+        display_name=f"Realtime {camera_slug} session {stream_session_id}",
+        is_active=True,
+    )
+    db.add(target_version)
+    db.flush()
+
+    job = AnalysisJob(
+        requested_by_user_id=None,
+        job_type="auto_startup",
+        status="queued",
+        primary_camera_id=camera_id,
+        requested_camera_ids=[camera_id],
+        requested_anchor_at=anchor_at,
+        window_start=anchor_at,
+        window_end=anchor_at + timedelta(seconds=1),
+        base_result_version_id=None,
+        target_result_version_id=target_version.id,
+        requested_note=requested_note,
         progress_percent=0,
         failure_reason=None,
         failure_stage=None,
