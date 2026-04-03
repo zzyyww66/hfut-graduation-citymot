@@ -299,6 +299,7 @@ class SourceDirectPrimaryHlsProvider:
             )
         if not playlist_path.exists():
             raise RuntimeError("Direct primary media playlist was not created")
+        self._normalize_live_playlist(playlist_path)
         return playlist_path
 
     def _cached_playlist_usable(self, playlist_path: Path) -> bool:
@@ -308,20 +309,70 @@ class SourceDirectPrimaryHlsProvider:
             age_seconds = self._utcnow().timestamp() - playlist_path.stat().st_mtime
             if age_seconds >= self._cache_ttl_seconds:
                 return False
-            asset_names = self._playlist_asset_names(playlist_path)
+            playlist_lines = self._playlist_lines(playlist_path)
+            if self._playlist_target_duration_from_lines(playlist_lines) < 1:
+                return False
+            if any(line == "#EXT-X-ENDLIST" for line in playlist_lines):
+                return False
+            asset_names = self._playlist_asset_names_from_lines(playlist_lines)
             if not asset_names:
                 return False
             return all((playlist_path.parent / asset_name).exists() for asset_name in asset_names)
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def _playlist_asset_names(self, playlist_path: Path) -> tuple[str, ...]:
-        playlist_lines = playlist_path.read_text(encoding="utf-8").splitlines()
-        return tuple(
-            line.strip()
-            for line in playlist_lines
-            if line.strip() and not line.startswith("#")
+        return self._playlist_asset_names_from_lines(self._playlist_lines(playlist_path))
+
+    def _playlist_lines(self, playlist_path: Path) -> list[str]:
+        return [line.strip() for line in playlist_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _playlist_asset_names_from_lines(self, playlist_lines: list[str]) -> tuple[str, ...]:
+        return tuple(line for line in playlist_lines if not line.startswith("#"))
+
+    def _playlist_target_duration_from_lines(self, playlist_lines: list[str]) -> int:
+        for line in playlist_lines:
+            if line.startswith("#EXT-X-TARGETDURATION:"):
+                return int(line.split(":", 1)[1])
+        raise ValueError("Direct primary media playlist is missing #EXT-X-TARGETDURATION")
+
+    def _playlist_extinf_durations(self, playlist_lines: list[str]) -> list[float]:
+        durations: list[float] = []
+        for line in playlist_lines:
+            if not line.startswith("#EXTINF:"):
+                continue
+            raw_duration = line.split(":", 1)[1].rstrip(",")
+            durations.append(float(raw_duration))
+        return durations
+
+    def _normalize_live_playlist(self, playlist_path: Path) -> None:
+        playlist_lines = self._playlist_lines(playlist_path)
+        extinf_durations = self._playlist_extinf_durations(playlist_lines)
+        target_duration = max(
+            1,
+            math.ceil(max(extinf_durations, default=float(self._segment_seconds))),
         )
+
+        normalized_lines: list[str] = []
+        target_duration_written = False
+        for line in playlist_lines:
+            if line.startswith("#EXT-X-TARGETDURATION:"):
+                normalized_lines.append(f"#EXT-X-TARGETDURATION:{target_duration}")
+                target_duration_written = True
+                continue
+            if line == "#EXT-X-ENDLIST":
+                continue
+            normalized_lines.append(line)
+
+        if not target_duration_written:
+            insertion_index = 0
+            for index, line in enumerate(normalized_lines):
+                insertion_index = index + 1
+                if line.startswith("#EXT-X-VERSION:"):
+                    break
+            normalized_lines.insert(insertion_index, f"#EXT-X-TARGETDURATION:{target_duration}")
+
+        playlist_path.write_text("\n".join(normalized_lines) + "\n", encoding="utf-8")
 
     def _clear_profile_assets(self, profile_root: Path) -> None:
         for asset_path in profile_root.glob("segment-*.ts"):

@@ -234,6 +234,13 @@ def _playlist_assets_from_response(response_text: str) -> list[str]:
     return [line for line in response_text.splitlines() if line and not line.startswith("#")]
 
 
+def _playlist_target_duration(playlist_text: str) -> int:
+    for line in playlist_text.splitlines():
+        if line.startswith("#EXT-X-TARGETDURATION:"):
+            return int(line.split(":", 1)[1])
+    raise AssertionError("playlist missing #EXT-X-TARGETDURATION")
+
+
 def test_recording_segment_hls_provider_materializes_requested_profile_only(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -451,6 +458,7 @@ def test_source_direct_primary_hls_provider_materializes_live_like_primary_playl
     assert profile_state.playlist_path.exists()
     playlist_text = profile_state.playlist_path.read_text(encoding="utf-8")
     assert "#EXTM3U" in playlist_text
+    assert _playlist_target_duration(playlist_text) >= 1
     assert "#EXT-X-ENDLIST" not in playlist_text
     assert profile_state.asset_names
     assert all(name.endswith(".ts") for name in profile_state.asset_names)
@@ -487,6 +495,40 @@ def test_source_direct_primary_hls_provider_reports_degraded_when_normalized_sou
     assert media_state.stream_root == tmp_path / "hls" / "_direct" / camera_slug / str(stream_session_id)
     assert media_state.profiles["primary"].status == "degraded"
     assert "normalized source path" in (media_state.profiles["primary"].error or "")
+
+
+def test_source_direct_primary_hls_provider_reports_degraded_when_source_type_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.normalized_source = {
+            "source_type": "rtsp",
+            "resolved_uri": "rtsp://example.invalid/live",
+        }
+        session.add(stream_session)
+        session.commit()
+
+        from apps.api.realtime.direct_media import SourceDirectPrimaryHlsProvider
+
+        provider = SourceDirectPrimaryHlsProvider()
+        media_state = provider.materialize(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+        )
+
+    assert media_state.stream_root == tmp_path / "hls" / "_direct" / camera_slug / str(stream_session_id)
+    assert media_state.profiles["primary"].status == "degraded"
+    assert "does not support source type" in (media_state.profiles["primary"].error or "")
 
 
 def test_realtime_media_routes_serve_ticket_scoped_playlist_and_assets(
