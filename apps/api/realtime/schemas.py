@@ -19,6 +19,12 @@ class RealtimeChannelSummaryRead(BaseModel):
     latest_track_count: int = 0
     focus_recommended: bool = False
     latest_error: str | None = None
+    analysis_state: str | None = None
+    analysis_origin: str | None = None
+    active_result_version_id: int | None = None
+    active_analysis_job_id: int | None = None
+    analysis_failure_stage: str | None = None
+    analysis_failure_reason: str | None = None
     history_handoff_url: str
     focused: bool
 

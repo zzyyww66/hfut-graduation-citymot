@@ -75,6 +75,18 @@ class StreamSession(Base):
     reconnect_backoff_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     normalized_source: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analysis_state: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    analysis_origin: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    active_result_version_id: Mapped[int | None] = mapped_column(
+        ForeignKey("analysis_result_versions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    active_analysis_job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("analysis_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    analysis_failure_stage: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    analysis_failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

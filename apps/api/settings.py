@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import EmailStr, Field, SecretStr
+from pydantic import EmailStr, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from apps.api.realtime import (
@@ -15,6 +15,8 @@ from apps.api.realtime import (
     DEFAULT_REALTIME_MEDIA_TICKET_TTL_SECONDS,
     DEFAULT_REALTIME_WS_TICKET_TTL_SECONDS,
 )
+
+FIXED_DEMO_CACHE_CAMERA_IDS = tuple(f"demo-{index:02d}" for index in range(1, 15))
 
 
 class Settings(BaseSettings):
@@ -54,6 +56,8 @@ class Settings(BaseSettings):
     analysis_job_max_attempts: int = Field(default=3, gt=0)
     analysis_job_max_recent: int = Field(default=5, gt=0)
     analysis_track_detail_frame_limit: int = Field(default=3, gt=0)
+    demo_cache_enabled: bool = False
+    demo_cache_camera_ids: list[str] = Field(default_factory=list)
     history_default_window_seconds: int = Field(default=30, gt=0)
     history_max_window_seconds: int = Field(default=300, gt=0)
     history_export_asset_ttl_seconds: int = Field(default=3600, gt=0)
@@ -71,6 +75,22 @@ class Settings(BaseSettings):
     bootstrap_admin_email: EmailStr | None = None
     bootstrap_admin_password: SecretStr | None = None
     bootstrap_admin_name: str = "System Administrator"
+
+    @field_validator("demo_cache_camera_ids")
+    @classmethod
+    def validate_demo_cache_camera_ids(cls, value: list[str]) -> list[str]:
+        invalid_camera_ids = [
+            camera_id
+            for camera_id in value
+            if camera_id not in FIXED_DEMO_CACHE_CAMERA_IDS
+        ]
+        if invalid_camera_ids:
+            invalid_tokens = ", ".join(invalid_camera_ids)
+            raise ValueError(
+                "CITYMOT_DEMO_CACHE_CAMERA_IDS must contain only fixed demo camera ids "
+                f"demo-01 through demo-14; got {invalid_tokens}"
+            )
+        return value
 
 
 @lru_cache(maxsize=1)

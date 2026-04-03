@@ -3,10 +3,14 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect
 
+from apps.api.analysis import ANALYSIS_JOB_TYPES
 from apps.api.db.base import Base
-from apps.api.db.models import AnalysisJob, AnalysisJobRun
+from apps.api.db.models import AnalysisJob, AnalysisJobRun, StreamSession
+from apps.api.devices.schemas import StreamSessionRead
+from apps.api.realtime.schemas import RealtimeChannelSummaryRead
 from apps.api.settings import Settings, get_settings
 
 
@@ -38,6 +42,63 @@ def test_phase_eight_analysis_tables_are_registered() -> None:
     assert "failure_stage" in AnalysisJobRun.__table__.c
 
 
+def test_auto_startup_analysis_contract_is_registered() -> None:
+    assert ANALYSIS_JOB_TYPES == ("offline_reanalysis", "auto_startup")
+    assert AnalysisJob.__table__.c.job_type.type.enums == list(ANALYSIS_JOB_TYPES)
+    assert AnalysisJob.__table__.c.requested_by_user_id.nullable is True
+    assert {
+        "analysis_state",
+        "analysis_origin",
+        "active_result_version_id",
+        "active_analysis_job_id",
+        "analysis_failure_stage",
+        "analysis_failure_reason",
+    } <= set(StreamSession.__table__.c.keys())
+    assert {
+        "analysis_state",
+        "analysis_origin",
+        "active_result_version_id",
+        "active_analysis_job_id",
+        "analysis_failure_stage",
+        "analysis_failure_reason",
+    } <= set(StreamSessionRead.model_fields)
+    assert {
+        "analysis_state",
+        "analysis_origin",
+        "active_result_version_id",
+        "active_analysis_job_id",
+        "analysis_failure_stage",
+        "analysis_failure_reason",
+    } <= set(RealtimeChannelSummaryRead.model_fields)
+
+
+def test_auto_realtime_analysis_settings_default_to_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CITYMOT_DEMO_CACHE_ENABLED", raising=False)
+    monkeypatch.delenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", raising=False)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.demo_cache_enabled is False
+    assert settings.demo_cache_camera_ids == []
+
+
+def test_auto_realtime_analysis_settings_reject_non_fixed_demo_camera_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "CITYMOT_DEMO_CACHE_CAMERA_IDS",
+        '["demo-01", "demo-15", "lab-cam-01"]',
+    )
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=None)
+
+    error_text = str(exc_info.value)
+    assert "demo-15" in error_text
+    assert "lab-cam-01" in error_text
+    assert "demo-01 through demo-14" in error_text
+
+
 def test_phase_eight_migration_creates_analysis_tables(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -60,6 +121,44 @@ def test_phase_eight_migration_creates_analysis_tables(
             "progress_percent",
             "failure_stage",
         } <= job_columns
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_phase_eight_auto_realtime_migration_adds_stream_session_analysis_columns(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase8_auto_realtime.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    get_settings.cache_clear()
+
+    command.upgrade(Config("alembic.ini"), "head")
+
+    engine = create_engine(database_url)
+    try:
+        inspector = inspect(engine)
+        analysis_job_columns = {
+            column["name"]: column for column in inspector.get_columns("analysis_jobs")
+        }
+        stream_session_columns = {
+            column["name"]: column for column in inspector.get_columns("stream_sessions")
+        }
+
+        assert analysis_job_columns["requested_by_user_id"]["nullable"] is True
+        assert {
+            "analysis_state",
+            "analysis_origin",
+            "active_result_version_id",
+            "active_analysis_job_id",
+            "analysis_failure_stage",
+            "analysis_failure_reason",
+        } <= set(stream_session_columns)
+        assert any(
+            "auto_startup" in (constraint.get("sqltext") or "")
+            for constraint in inspector.get_check_constraints("analysis_jobs")
+        )
     finally:
         engine.dispose()
         get_settings.cache_clear()

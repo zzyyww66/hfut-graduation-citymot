@@ -35,9 +35,9 @@ class AnalysisJob(Base):
     __tablename__ = "analysis_jobs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    requested_by_user_id: Mapped[int] = mapped_column(
+    requested_by_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
         index=True,
     )
     job_type: Mapped[str] = mapped_column(analysis_job_type_enum, nullable=False, index=True)

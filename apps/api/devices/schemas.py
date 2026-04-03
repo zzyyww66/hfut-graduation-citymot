@@ -83,6 +83,12 @@ class StreamSessionRead(BaseModel):
     reconnect_backoff_seconds: int
     normalized_source: dict[str, object]
     last_error: str | None = None
+    analysis_state: str | None = None
+    analysis_origin: str | None = None
+    active_result_version_id: int | None = None
+    active_analysis_job_id: int | None = None
+    analysis_failure_stage: str | None = None
+    analysis_failure_reason: str | None = None
     started_at: datetime
     last_heartbeat_at: datetime | None = None
     stopped_at: datetime | None = None
