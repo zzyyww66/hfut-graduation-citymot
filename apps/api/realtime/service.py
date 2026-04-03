@@ -32,6 +32,7 @@ from apps.api.results.service import (
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
 from apps.api.realtime.event_hub import publish_dashboard_snapshot_refreshed, publish_focus_updated
 from apps.api.realtime.focus import FocusCandidate, FocusPolicy, resolve_focus_transition
+from apps.api.realtime.media import RealtimeHlsProfileState
 from apps.api.realtime.provider import get_realtime_media_provider
 from apps.api.realtime.schemas import (
     RealtimeChannelSummaryRead,
@@ -1321,6 +1322,45 @@ def build_history_handoff(camera_id: int, *, anchor_at: datetime | None) -> str:
     return f"/history?camera_id={camera_id}&anchor_at={_isoformat_z(resolved_anchor_at)}"
 
 
+def materialize_realtime_media_profile(
+    db: Session,
+    *,
+    camera_id: int,
+    profile: str,
+    stream_session_id: int | None,
+    provider_kind: str | None = None,
+) -> RealtimeHlsProfileState:
+    camera = db.get(Camera, camera_id)
+    if camera is None:
+        raise ValueError(f"Camera {camera_id} does not exist")
+    try:
+        media_state = get_realtime_media_provider().materialize(
+            db,
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session_id,
+            profile=profile,
+            provider_kind=provider_kind,
+        )
+    except OSError as error:
+        raise RuntimeError(str(error)) from error
+
+    profile_state = media_state.profiles.get(profile)
+    if profile_state is None:
+        raise ValueError(f"Realtime media is not ready for camera {camera_id} profile {profile}")
+    if profile_state.status == "degraded":
+        raise RuntimeError(profile_state.error or f"Realtime media is degraded for camera {camera_id} profile {profile}")
+    if profile_state.status != "ready":
+        raise ValueError(f"Realtime media is not ready for camera {camera_id} profile {profile}")
+    try:
+        exists = profile_state.playlist_path.exists() and profile_state.playlist_path.is_file()
+    except OSError as error:
+        raise RuntimeError(str(error)) from error
+    if not exists:
+        raise ValueError(f"Realtime media asset index.m3u8 does not exist")
+    return profile_state
+
+
 def resolve_realtime_media_asset(
     db: Session,
     *,
@@ -1328,6 +1368,7 @@ def resolve_realtime_media_asset(
     profile: str,
     stream_session_id: int | None,
     asset_name: str,
+    provider_kind: str | None = None,
 ) -> Path:
     camera = db.get(Camera, camera_id)
     if camera is None:
@@ -1340,6 +1381,7 @@ def resolve_realtime_media_asset(
             stream_session_id=stream_session_id,
             profile=profile,
             asset_name=asset_name,
+            provider_kind=provider_kind,
         )
     except OSError as error:
         raise RuntimeError(str(error)) from error

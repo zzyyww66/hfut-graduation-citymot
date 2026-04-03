@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import ClassVar, Protocol
+from typing import Protocol
 
 from sqlalchemy.orm import Session
 
@@ -9,6 +9,9 @@ from apps.api.db.models import StreamSession
 from apps.api.realtime.direct_media import SourceDirectPrimaryHlsProvider, _DIRECT_SOURCE_TYPES
 from apps.api.realtime.media import RecordingSegmentHlsProvider, RealtimeHlsSessionState
 from apps.api.settings import get_settings
+
+RECORDING_PROVIDER_KIND = "recording"
+DIRECT_PRIMARY_PROVIDER_KIND = "direct_primary"
 
 
 class RealtimeMediaProvider(Protocol):
@@ -20,6 +23,7 @@ class RealtimeMediaProvider(Protocol):
         camera_slug: str,
         stream_session_id: int | None,
         profile: str,
+        provider_kind: str | None = None,
     ) -> RealtimeHlsSessionState: ...
 
     def resolve_asset_path(
@@ -31,12 +35,11 @@ class RealtimeMediaProvider(Protocol):
         stream_session_id: int | None,
         profile: str,
         asset_name: str,
+        provider_kind: str | None = None,
     ) -> Path: ...
 
 
 class MixedRealtimeMediaProvider:
-    _pinned_state_cache: ClassVar[dict[tuple[object, ...], RealtimeHlsSessionState]] = {}
-
     def __init__(
         self,
         *,
@@ -56,6 +59,7 @@ class MixedRealtimeMediaProvider:
         camera_slug: str,
         stream_session_id: int | None,
         profile: str,
+        provider_kind: str | None = None,
     ) -> RealtimeHlsSessionState:
         _selected_provider, media_state = self._materialize_with_provider(
             db,
@@ -63,13 +67,7 @@ class MixedRealtimeMediaProvider:
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
             profile=profile,
-        )
-        self._pin_materialized_state(
-            camera_id=camera_id,
-            camera_slug=camera_slug,
-            stream_session_id=stream_session_id,
-            profile=profile,
-            media_state=media_state,
+            provider_kind=provider_kind,
         )
         return media_state
 
@@ -82,22 +80,26 @@ class MixedRealtimeMediaProvider:
         stream_session_id: int | None,
         profile: str,
         asset_name: str,
+        provider_kind: str | None = None,
     ) -> Path:
-        media_state = self._lookup_pinned_state(
-            camera_id=camera_id,
-            camera_slug=camera_slug,
-            stream_session_id=stream_session_id,
-            profile=profile,
-            asset_name=asset_name,
-        )
-        if media_state is None:
-            media_state = self.materialize(
+        if provider_kind is not None:
+            return self._provider_for_kind(provider_kind).resolve_asset_path(
                 db,
                 camera_id=camera_id,
                 camera_slug=camera_slug,
                 stream_session_id=stream_session_id,
                 profile=profile,
+                asset_name=asset_name,
+                provider_kind=provider_kind,
             )
+
+        media_state = self.materialize(
+            db,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile=profile,
+        )
         return self._resolve_asset_path_from_state(
             media_state,
             camera_id=camera_id,
@@ -113,7 +115,19 @@ class MixedRealtimeMediaProvider:
         camera_slug: str,
         stream_session_id: int | None,
         profile: str,
+        provider_kind: str | None = None,
     ) -> tuple[RealtimeMediaProvider, RealtimeHlsSessionState]:
+        if provider_kind is not None:
+            provider = self._provider_for_kind(provider_kind)
+            return provider, provider.materialize(
+                db,
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                profile=profile,
+                provider_kind=provider_kind,
+            )
+
         if not self._should_use_direct_primary(
             db,
             camera_id=camera_id,
@@ -134,6 +148,7 @@ class MixedRealtimeMediaProvider:
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
             profile=profile,
+            provider_kind=DIRECT_PRIMARY_PROVIDER_KIND,
         )
         direct_profile_state = direct_state.profiles.get(profile)
         if direct_profile_state is not None and direct_profile_state.status == "ready":
@@ -162,6 +177,7 @@ class MixedRealtimeMediaProvider:
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
             profile=profile,
+            provider_kind=RECORDING_PROVIDER_KIND,
         )
         return self._recording_provider, recording_state
 
@@ -191,66 +207,12 @@ class MixedRealtimeMediaProvider:
         source_type = str(normalized_source.get("source_type", "")).strip()
         return source_type in _DIRECT_SOURCE_TYPES
 
-    def _selection_key(
-        self,
-        *,
-        camera_id: int,
-        camera_slug: str,
-        stream_session_id: int | None,
-        profile: str,
-    ) -> tuple[object, ...]:
-        return (camera_id, camera_slug, stream_session_id, profile)
-
-    def _pin_materialized_state(
-        self,
-        *,
-        camera_id: int,
-        camera_slug: str,
-        stream_session_id: int | None,
-        profile: str,
-        media_state: RealtimeHlsSessionState,
-    ) -> None:
-        cache_key = self._selection_key(
-            camera_id=camera_id,
-            camera_slug=camera_slug,
-            stream_session_id=stream_session_id,
-            profile=profile,
-        )
-        profile_state = media_state.profiles.get(profile)
-        if profile_state is None or profile_state.status != "ready":
-            self._pinned_state_cache.pop(cache_key, None)
-            return
-        self._pinned_state_cache[cache_key] = media_state
-
-    def _lookup_pinned_state(
-        self,
-        *,
-        camera_id: int,
-        camera_slug: str,
-        stream_session_id: int | None,
-        profile: str,
-        asset_name: str,
-    ) -> RealtimeHlsSessionState | None:
-        if asset_name == "index.m3u8":
-            return None
-
-        cache_key = self._selection_key(
-            camera_id=camera_id,
-            camera_slug=camera_slug,
-            stream_session_id=stream_session_id,
-            profile=profile,
-        )
-        pinned_state = self._pinned_state_cache.get(cache_key)
-        if pinned_state is None:
-            return None
-
-        profile_state = pinned_state.profiles.get(profile)
-        if profile_state is None or profile_state.status != "ready":
-            self._pinned_state_cache.pop(cache_key, None)
-            return None
-        if asset_name not in profile_state.asset_names:
-            return None
-        return pinned_state
+    def _provider_for_kind(self, provider_kind: str) -> RealtimeMediaProvider:
+        if provider_kind == RECORDING_PROVIDER_KIND:
+            return self._recording_provider
+        if provider_kind == DIRECT_PRIMARY_PROVIDER_KIND:
+            return self._direct_primary_provider
+        raise ValueError(f"Unsupported realtime media provider kind: {provider_kind}")
 
     def _resolve_asset_path_from_state(
         self,
@@ -289,7 +251,9 @@ def get_realtime_media_provider() -> RealtimeMediaProvider:
 
 
 __all__ = [
+    "DIRECT_PRIMARY_PROVIDER_KIND",
     "MixedRealtimeMediaProvider",
+    "RECORDING_PROVIDER_KIND",
     "RealtimeMediaProvider",
     "get_realtime_media_provider",
 ]

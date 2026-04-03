@@ -47,6 +47,7 @@ class SourceDirectPrimaryHlsProvider:
         self._primary_width = settings.realtime_hls_primary_width
         self._primary_height = settings.realtime_hls_primary_height
         self._cache_ttl_seconds = max(float(self._segment_seconds), 1.0)
+        self._asset_retention_seconds = max(float(settings.realtime_media_ticket_ttl_seconds), self._cache_ttl_seconds)
 
     def materialize(
         self,
@@ -56,6 +57,7 @@ class SourceDirectPrimaryHlsProvider:
         camera_slug: str,
         stream_session_id: int | None,
         profile: str,
+        provider_kind: str | None = None,
     ) -> RealtimeHlsSessionState:
         if profile != "primary":
             raise ValueError(f"Unsupported direct realtime media profile: {profile}")
@@ -117,6 +119,7 @@ class SourceDirectPrimaryHlsProvider:
                     status="ready",
                     playlist_path=playlist_path,
                     asset_names=asset_names,
+                    provider_kind="direct_primary",
                 )
             },
             latest_segment_end=self._normalize_utc(stream_session.started_at)
@@ -133,9 +136,19 @@ class SourceDirectPrimaryHlsProvider:
         stream_session_id: int | None,
         profile: str,
         asset_name: str,
+        provider_kind: str | None = None,
     ) -> Path:
         if profile != "primary":
             raise ValueError(f"Unsupported direct realtime media profile: {profile}")
+
+        if asset_name != "index.m3u8" and stream_session_id is not None:
+            candidate = self._profile_root(camera_slug, stream_session_id) / asset_name
+            try:
+                exists = candidate.exists() and candidate.is_file()
+            except OSError as error:
+                raise RuntimeError(str(error)) from error
+            if exists:
+                return candidate
 
         media_state = self.materialize(
             db,
@@ -143,6 +156,7 @@ class SourceDirectPrimaryHlsProvider:
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
             profile=profile,
+            provider_kind=provider_kind,
         )
         profile_state = media_state.profiles["primary"]
         if profile_state.status == "degraded":
@@ -239,7 +253,6 @@ class SourceDirectPrimaryHlsProvider:
             return playlist_path
 
         profile_root.mkdir(parents=True, exist_ok=True)
-        self._clear_profile_assets(profile_root)
         gop_size = max(int(round(probe.fps * self._segment_seconds)), 1)
         command = [
             "ffmpeg",
@@ -280,7 +293,7 @@ class SourceDirectPrimaryHlsProvider:
             "-hls_list_size",
             str(self._playlist_length),
             "-hls_flags",
-            "delete_segments+omit_endlist",
+            "omit_endlist",
             "-hls_segment_filename",
             str(profile_root / "segment-%06d.ts"),
             str(playlist_path),
@@ -300,6 +313,10 @@ class SourceDirectPrimaryHlsProvider:
         if not playlist_path.exists():
             raise RuntimeError("Direct primary media playlist was not created")
         self._normalize_live_playlist(playlist_path)
+        self._cleanup_profile_assets(
+            profile_root,
+            active_asset_names=set(self._playlist_asset_names(playlist_path)),
+        )
         return playlist_path
 
     def _cached_playlist_usable(self, playlist_path: Path) -> bool:
@@ -374,10 +391,18 @@ class SourceDirectPrimaryHlsProvider:
 
         playlist_path.write_text("\n".join(normalized_lines) + "\n", encoding="utf-8")
 
-    def _clear_profile_assets(self, profile_root: Path) -> None:
+    def _cleanup_profile_assets(self, profile_root: Path, *, active_asset_names: set[str]) -> None:
+        now_timestamp = self._utcnow().timestamp()
         for asset_path in profile_root.glob("segment-*.ts"):
+            if asset_path.name in active_asset_names:
+                continue
+            try:
+                age_seconds = now_timestamp - asset_path.stat().st_mtime
+            except OSError:
+                continue
+            if age_seconds < self._asset_retention_seconds:
+                continue
             asset_path.unlink(missing_ok=True)
-        (profile_root / "index.m3u8").unlink(missing_ok=True)
 
     def _empty_state(
         self,
@@ -401,6 +426,7 @@ class SourceDirectPrimaryHlsProvider:
                     status=status,
                     playlist_path=playlist_root / "primary" / "index.m3u8",
                     asset_names=(),
+                    provider_kind="direct_primary",
                     error=error,
                 )
             },

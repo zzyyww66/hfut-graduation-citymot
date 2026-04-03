@@ -3,6 +3,7 @@ REALTIME_EVENT_SOURCES = ("result", "platform")
 PLATFORM_RUNTIME_EVENT_SOURCES = ("platform",)
 REALTIME_EVENT_SEVERITIES = ("info", "warning", "critical")
 HLS_MEDIA_PROFILES = ("tile", "primary")
+REALTIME_MEDIA_PROVIDER_KINDS = ("recording", "direct_primary")
 REALTIME_WS_EVENT_TYPES = (
     "dashboard.snapshot.refreshed",
     "channel.updated",
@@ -34,6 +35,7 @@ __all__ = [
     "DEFAULT_REALTIME_WS_TICKET_TTL_SECONDS",
     "HLS_MEDIA_PROFILES",
     "PLATFORM_RUNTIME_EVENT_SOURCES",
+    "REALTIME_MEDIA_PROVIDER_KINDS",
     "REALTIME_EVENT_SEVERITIES",
     "REALTIME_EVENT_SOURCES",
     "REALTIME_FOCUS_MODES",

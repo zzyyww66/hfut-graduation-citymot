@@ -193,6 +193,7 @@ def test_realtime_dashboard_uses_media_provider_accessor(
             camera_slug: str,
             stream_session_id: int | None,
             profile: str,
+            provider_kind: str | None = None,
         ) -> RealtimeHlsSessionState:
             calls.append((camera_id, camera_slug, stream_session_id, profile))
             return RealtimeHlsSessionState(
@@ -245,6 +246,7 @@ def test_realtime_dashboard_requires_requested_profile_from_media_provider(
             camera_slug: str,
             stream_session_id: int | None,
             profile: str,
+            provider_kind: str | None = None,
         ) -> RealtimeHlsSessionState:
             wrong_profile = "tile" if profile == "primary" else "primary"
             return RealtimeHlsSessionState(

@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import jwt
 
-from apps.api.realtime import HLS_MEDIA_PROFILES
+from apps.api.realtime import HLS_MEDIA_PROFILES, REALTIME_MEDIA_PROVIDER_KINDS
 from apps.api.settings import get_settings
 
 WS_TICKET_AUDIENCE = "realtime-ws"
@@ -19,6 +19,7 @@ class TicketPayload:
     camera_id: int | None = None
     profile: str | None = None
     stream_session_id: int | None = None
+    provider_kind: str | None = None
 
 
 def _secret() -> str:
@@ -53,6 +54,7 @@ def _decode_ticket(token: str, *, audience: str) -> TicketPayload:
 
     camera_id = payload.get("camera_id")
     stream_session_id = payload.get("stream_session_id")
+    provider_kind = payload.get("provider_kind")
     return TicketPayload(
         audience=str(payload["aud"]),
         user_id=_coerce_int_claim(subject, claim_name="sub"),
@@ -61,6 +63,7 @@ def _decode_ticket(token: str, *, audience: str) -> TicketPayload:
         stream_session_id=None
         if stream_session_id is None
         else _coerce_int_claim(stream_session_id, claim_name="stream_session_id"),
+        provider_kind=None if provider_kind is None else str(provider_kind),
     )
 
 
@@ -80,9 +83,18 @@ def decode_ws_ticket(token: str) -> TicketPayload:
     return _decode_ticket(token, audience=WS_TICKET_AUDIENCE)
 
 
-def issue_media_ticket(*, user_id: int, camera_id: int, profile: str, stream_session_id: int | None) -> str:
+def issue_media_ticket(
+    *,
+    user_id: int,
+    camera_id: int,
+    profile: str,
+    stream_session_id: int | None,
+    provider_kind: str | None = None,
+) -> str:
     if profile not in HLS_MEDIA_PROFILES:
         raise ValueError(f"Unsupported realtime media profile: {profile}")
+    if provider_kind is not None and provider_kind not in REALTIME_MEDIA_PROVIDER_KINDS:
+        raise ValueError(f"Unsupported realtime media provider kind: {provider_kind}")
 
     settings = get_settings()
     now = datetime.now(UTC)
@@ -95,6 +107,8 @@ def issue_media_ticket(*, user_id: int, camera_id: int, profile: str, stream_ses
         "iat": now,
         "exp": now + timedelta(seconds=settings.realtime_media_ticket_ttl_seconds),
     }
+    if provider_kind is not None:
+        payload["provider_kind"] = provider_kind
     return jwt.encode(payload, _secret(), algorithm=_algorithm())
 
 
@@ -104,6 +118,8 @@ def decode_media_ticket(token: str) -> TicketPayload:
         raise jwt.InvalidTokenError("Realtime media ticket is missing camera_id")
     if payload.profile not in HLS_MEDIA_PROFILES:
         raise jwt.InvalidTokenError("Realtime media ticket has invalid profile")
+    if payload.provider_kind is not None and payload.provider_kind not in REALTIME_MEDIA_PROVIDER_KINDS:
+        raise jwt.InvalidTokenError("Realtime media ticket has invalid provider_kind")
     return payload
 
 

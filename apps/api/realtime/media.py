@@ -25,6 +25,7 @@ class RealtimeHlsProfileState:
     status: str
     playlist_path: Path
     asset_names: tuple[str, ...]
+    provider_kind: str | None = None
     error: str | None = None
 
 
@@ -129,6 +130,7 @@ class RecordingSegmentHlsProvider:
         self._playlist_length = playlist_length or settings.realtime_hls_playlist_length
         self._segment_seconds = settings.realtime_hls_segment_seconds
         self._cache_ttl_seconds = max(float(self._segment_seconds), 1.0)
+        self._asset_retention_seconds = max(float(settings.realtime_media_ticket_ttl_seconds), self._cache_ttl_seconds)
         self._profile_dimensions = {
             "tile": (settings.realtime_hls_tile_width, settings.realtime_hls_tile_height),
             "primary": (settings.realtime_hls_primary_width, settings.realtime_hls_primary_height),
@@ -142,6 +144,7 @@ class RecordingSegmentHlsProvider:
         camera_slug: str,
         stream_session_id: int | None,
         profile: str,
+        provider_kind: str | None = None,
     ) -> RealtimeHlsSessionState:
         if profile not in HLS_MEDIA_PROFILES:
             raise ValueError(f"Unsupported realtime media profile: {profile}")
@@ -264,6 +267,7 @@ class RecordingSegmentHlsProvider:
                 status="degraded",
                 playlist_path=profile_root / "index.m3u8",
                 asset_names=(),
+                provider_kind="recording",
                 error=error_message,
             )
 
@@ -298,9 +302,19 @@ class RecordingSegmentHlsProvider:
         stream_session_id: int | None,
         profile: str,
         asset_name: str,
+        provider_kind: str | None = None,
     ) -> Path:
         if profile not in HLS_MEDIA_PROFILES:
             raise ValueError(f"Unsupported realtime media profile: {profile}")
+
+        if asset_name != "index.m3u8" and stream_session_id is not None:
+            candidate = self._profile_root(camera_slug, stream_session_id, profile) / asset_name
+            try:
+                exists = candidate.exists() and candidate.is_file()
+            except OSError as error:
+                raise RuntimeError(str(error)) from error
+            if exists:
+                return candidate
 
         media_state = self.materialize(
             db,
@@ -308,6 +322,7 @@ class RecordingSegmentHlsProvider:
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
             profile=profile,
+            provider_kind=provider_kind,
         )
         profile_state = media_state.profiles.get(profile)
         if profile_state is None:
@@ -347,6 +362,7 @@ class RecordingSegmentHlsProvider:
                 status="unavailable",
                 playlist_path=profile_root / "index.m3u8",
                 asset_names=(),
+                provider_kind="recording",
                 error="No finalized recording segments were usable for realtime media",
             )
 
@@ -381,6 +397,7 @@ class RecordingSegmentHlsProvider:
             status="ready",
             playlist_path=playlist_path,
             asset_names=tuple(output_segment.output_name for output_segment in live_window_segments),
+            provider_kind="recording",
         )
 
     def _ensure_transport_segment(
@@ -619,10 +636,20 @@ class RecordingSegmentHlsProvider:
         return True
 
     def _cleanup_profile_assets(self, profile_root: Path, *, active_asset_names: set[str]) -> None:
+        now_timestamp = datetime.now(UTC).timestamp()
         for asset_path in profile_root.glob("segment-*.ts"):
             if asset_path.name in active_asset_names:
                 continue
+            try:
+                age_seconds = now_timestamp - asset_path.stat().st_mtime
+            except OSError:
+                continue
+            if age_seconds < self._asset_retention_seconds:
+                continue
             asset_path.unlink(missing_ok=True)
+
+    def _profile_root(self, camera_slug: str, stream_session_id: int, profile: str) -> Path:
+        return self._hls_root / camera_slug / str(stream_session_id) / profile
 
     def _empty_state(
         self,
@@ -641,6 +668,7 @@ class RecordingSegmentHlsProvider:
                 status=status,
                 playlist_path=(stream_root or self._hls_root / camera_slug / "missing-session") / profile / "index.m3u8",
                 asset_names=(),
+                provider_kind="recording",
                 error=error,
             )
         }

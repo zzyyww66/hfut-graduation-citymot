@@ -20,11 +20,12 @@ from apps.api.realtime.schemas import (
 )
 from apps.api.realtime.service import (
     build_dashboard_snapshot,
+    materialize_realtime_media_profile,
     query_realtime_overlay,
     resolve_realtime_media_asset,
     update_focus_preference,
 )
-from apps.api.realtime.tickets import TicketPayload, decode_media_ticket, decode_ws_ticket
+from apps.api.realtime.tickets import TicketPayload, decode_media_ticket, decode_ws_ticket, issue_media_ticket
 from apps.api.results.schemas import ResultOverlayRead
 
 router = APIRouter(prefix="/realtime", tags=["realtime"])
@@ -190,24 +191,31 @@ def get_realtime_media_playlist(
 ) -> Response:
     payload = _validate_media_ticket_scope(ticket=ticket, camera_id=camera_id, profile=profile)
     try:
-        asset_path = resolve_realtime_media_asset(
+        profile_state = materialize_realtime_media_profile(
             db,
             camera_id=camera_id,
             profile=profile,
             stream_session_id=payload.stream_session_id,
-            asset_name="index.m3u8",
+            provider_kind=payload.provider_kind,
         )
     except ValueError as error:
         raise _not_found(error) from error
     except (OSError, RuntimeError) as error:
         raise _media_service_unavailable(str(error)) from error
     try:
-        playlist_body = asset_path.read_text(encoding="utf-8")
+        playlist_body = profile_state.playlist_path.read_text(encoding="utf-8")
     except OSError as error:
         raise _media_service_unavailable(str(error)) from error
+    asset_ticket = issue_media_ticket(
+        user_id=payload.user_id,
+        camera_id=camera_id,
+        profile=profile,
+        stream_session_id=payload.stream_session_id,
+        provider_kind=profile_state.provider_kind,
+    )
     return Response(
-        content=_render_ticketed_playlist(playlist_body=playlist_body, ticket=ticket or ""),
-        media_type=_media_type_for_asset(asset_path.name),
+        content=_render_ticketed_playlist(playlist_body=playlist_body, ticket=asset_ticket),
+        media_type=_media_type_for_asset(profile_state.playlist_path.name),
     )
 
 
@@ -227,6 +235,7 @@ def get_realtime_media_asset(
             profile=profile,
             stream_session_id=payload.stream_session_id,
             asset_name=asset_name,
+            provider_kind=payload.provider_kind,
         )
     except ValueError as error:
         raise _not_found(error) from error

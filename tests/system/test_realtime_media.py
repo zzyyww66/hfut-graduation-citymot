@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 import cv2
+import jwt
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -265,6 +266,7 @@ def _build_stub_media_state(
     profile: str,
     status: str = "ready",
     asset_names: tuple[str, ...] = ("segment-000001.ts",),
+    provider_kind: str | None = None,
     error: str | None = None,
 ) -> RealtimeHlsSessionState:
     from apps.api.realtime.media import RealtimeHlsProfileState
@@ -294,6 +296,7 @@ def _build_stub_media_state(
                 status=status,
                 playlist_path=playlist_path,
                 asset_names=profile_asset_names,
+                provider_kind=provider_kind,
                 error=error,
             )
         },
@@ -322,6 +325,7 @@ class _StubRealtimeProvider:
         camera_slug: str,
         stream_session_id: int | None,
         profile: str,
+        provider_kind: str | None = None,
     ) -> RealtimeHlsSessionState:
         assert camera_id == self._state.camera_id
         assert camera_slug == self._state.camera_slug
@@ -338,6 +342,7 @@ class _StubRealtimeProvider:
         stream_session_id: int | None,
         profile: str,
         asset_name: str,
+        provider_kind: str | None = None,
     ) -> Path:
         assert camera_id == self._state.camera_id
         assert camera_slug == self._state.camera_slug
@@ -370,6 +375,7 @@ class _SequencedStubRealtimeProvider:
         camera_slug: str,
         stream_session_id: int | None,
         profile: str,
+        provider_kind: str | None = None,
     ) -> RealtimeHlsSessionState:
         state_index = min(self._materialize_calls, len(self._states) - 1)
         state = self._states[state_index]
@@ -379,6 +385,27 @@ class _SequencedStubRealtimeProvider:
         self._calls.append(("materialize", self._name, profile))
         self._materialize_calls += 1
         return state
+
+    def resolve_asset_path(
+        self,
+        _db: object,
+        *,
+        camera_id: int,
+        camera_slug: str,
+        stream_session_id: int | None,
+        profile: str,
+        asset_name: str,
+        provider_kind: str | None = None,
+    ) -> Path:
+        state = self._states[min(max(self._materialize_calls - 1, 0), len(self._states) - 1)]
+        assert camera_id == state.camera_id
+        assert camera_slug == state.camera_slug
+        assert stream_session_id == state.stream_session_id
+        self._calls.append(("resolve_asset_path", self._name, asset_name))
+        profile_state = state.profiles[profile]
+        if asset_name == "index.m3u8":
+            return profile_state.playlist_path
+        return profile_state.playlist_path.parent / asset_name
 
 
 def test_recording_segment_hls_provider_materializes_requested_profile_only(
@@ -777,6 +804,7 @@ def test_mixed_realtime_media_provider_falls_back_to_recording_when_direct_prima
             stream_session_id=stream_session_id,
             profile="primary",
             asset_name="segment-000001.ts",
+            provider_kind="recording",
         )
 
     assert media_state == recording_state
@@ -784,6 +812,7 @@ def test_mixed_realtime_media_provider_falls_back_to_recording_when_direct_prima
     assert calls == [
         ("materialize", "direct", "primary"),
         ("materialize", "recording", "primary"),
+        ("resolve_asset_path", "recording", "segment-000001.ts"),
     ]
 
 
@@ -888,7 +917,7 @@ def test_mixed_realtime_media_provider_skips_direct_primary_for_unsupported_sour
     assert calls == [("materialize", "recording", "primary")]
 
 
-def test_mixed_realtime_media_provider_pins_segment_resolution_to_playlist_provider(
+def test_mixed_realtime_media_provider_resolves_segment_with_explicit_provider_kind(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -907,6 +936,7 @@ def test_mixed_realtime_media_provider_pins_segment_resolution_to_playlist_provi
         stream_session_id=stream_session_id,
         profile="primary",
         status="degraded",
+        provider_kind="direct_primary",
         error="warming up",
     )
     ready_direct_state = _build_stub_media_state(
@@ -916,6 +946,7 @@ def test_mixed_realtime_media_provider_pins_segment_resolution_to_playlist_provi
         camera_slug=camera_slug,
         stream_session_id=stream_session_id,
         profile="primary",
+        provider_kind="direct_primary",
     )
     recording_state = _build_stub_media_state(
         tmp_path,
@@ -924,6 +955,7 @@ def test_mixed_realtime_media_provider_pins_segment_resolution_to_playlist_provi
         camera_slug=camera_slug,
         stream_session_id=stream_session_id,
         profile="primary",
+        provider_kind="recording",
     )
     provider = MixedRealtimeMediaProvider(
         recording_provider=_StubRealtimeProvider(name="recording", state=recording_state, calls=calls),
@@ -950,6 +982,7 @@ def test_mixed_realtime_media_provider_pins_segment_resolution_to_playlist_provi
             stream_session_id=stream_session_id,
             profile="primary",
             asset_name="segment-000001.ts",
+            provider_kind="recording",
         )
 
     assert playlist_path == recording_state.profiles["primary"].playlist_path
@@ -957,7 +990,95 @@ def test_mixed_realtime_media_provider_pins_segment_resolution_to_playlist_provi
     assert calls == [
         ("materialize", "direct", "primary"),
         ("materialize", "recording", "primary"),
+        ("resolve_asset_path", "recording", "segment-000001.ts"),
     ]
+
+
+def test_realtime_media_routes_keep_prior_playlist_segments_resolvable_when_provider_switches(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers = build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    from apps.api.realtime.provider import MixedRealtimeMediaProvider
+
+    calls: list[tuple[str, str, str]] = []
+    degraded_direct_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="direct-degraded",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+        status="degraded",
+        error="warming up",
+    )
+    ready_direct_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="direct-ready",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+        asset_names=("segment-direct.ts",),
+        provider_kind="direct_primary",
+    )
+    recording_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="recording",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+        asset_names=("segment-recording.ts",),
+        provider_kind="recording",
+    )
+    provider = MixedRealtimeMediaProvider(
+        recording_provider=_StubRealtimeProvider(name="recording", state=recording_state, calls=calls),
+        direct_primary_provider=_SequencedStubRealtimeProvider(
+            name="direct",
+            states=[degraded_direct_state, ready_direct_state],
+            calls=calls,
+        ),
+    )
+    monkeypatch.setattr(
+        "apps.api.realtime.service.get_realtime_media_provider",
+        lambda: provider,
+    )
+
+    ticket = issue_media_ticket(
+        user_id=1,
+        camera_id=camera_id,
+        profile="primary",
+        stream_session_id=stream_session_id,
+    )
+
+    first_playlist_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": ticket},
+    )
+    assert first_playlist_response.status_code == 200
+    first_asset_reference = next(
+        line for line in first_playlist_response.text.splitlines() if line and not line.startswith("#")
+    )
+    assert "segment-recording.ts" in first_asset_reference
+
+    second_playlist_response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": ticket},
+    )
+    assert second_playlist_response.status_code == 200
+    second_asset_reference = next(
+        line for line in second_playlist_response.text.splitlines() if line and not line.startswith("#")
+    )
+    assert "segment-direct.ts" in second_asset_reference
+
+    stale_asset_response = client.get(urljoin(str(first_playlist_response.request.url), first_asset_reference))
+
+    assert stale_asset_response.status_code == 200
+    assert stale_asset_response.content == b"recording:segment-recording.ts"
 
 
 def test_realtime_media_routes_serve_ticket_scoped_playlist_and_assets(
@@ -1156,10 +1277,10 @@ def test_realtime_media_routes_map_storage_resolution_failures_to_service_unavai
         stream_session_id=stream_session_id,
     )
 
-    def fail_resolve(*args: object, **kwargs: object) -> Path:
+    def fail_materialize(*args: object, **kwargs: object) -> Path:
         raise OSError("simulated storage failure")
 
-    monkeypatch.setattr("apps.api.routes.realtime.resolve_realtime_media_asset", fail_resolve)
+    monkeypatch.setattr("apps.api.routes.realtime.materialize_realtime_media_profile", fail_materialize)
 
     response = safe_client.get(
         f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
@@ -1192,6 +1313,28 @@ def test_realtime_media_routes_use_media_provider_accessor(
     calls: list[tuple[int, str, int | None, str, str]] = []
 
     class StubProvider:
+        def materialize(
+            self,
+            _db: object,
+            *,
+            camera_id: int,
+            camera_slug: str,
+            stream_session_id: int | None,
+            profile: str,
+            provider_kind: str | None = None,
+        ) -> RealtimeHlsSessionState:
+            calls.append((camera_id, camera_slug, stream_session_id, profile, "index.m3u8"))
+            return _build_stub_media_state(
+                tmp_path,
+                provider_name="stub-provider",
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                profile=profile,
+                asset_names=(segment_path.name,),
+                provider_kind="recording",
+            )
+
         def resolve_asset_path(
             self,
             _db: object,
@@ -1201,6 +1344,7 @@ def test_realtime_media_routes_use_media_provider_accessor(
             stream_session_id: int | None,
             profile: str,
             asset_name: str,
+            provider_kind: str | None = None,
         ) -> Path:
             calls.append((camera_id, camera_slug, stream_session_id, profile, asset_name))
             if asset_name == "index.m3u8":
@@ -1216,10 +1360,8 @@ def test_realtime_media_routes_use_media_provider_accessor(
         f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
         params={"ticket": ticket},
     )
-    segment_response = client.get(
-        f"/api/v1/realtime/media/cameras/{camera_id}/primary/{segment_path.name}",
-        params={"ticket": ticket},
-    )
+    asset_reference = next(line for line in playlist_response.text.splitlines() if line and not line.startswith("#"))
+    segment_response = client.get(urljoin(str(playlist_response.request.url), asset_reference))
 
     assert playlist_response.status_code == 200
     assert "#EXTM3U" in playlist_response.text
@@ -1251,3 +1393,38 @@ def test_realtime_media_routes_reject_ticket_scope_mismatches(
 
     assert response.status_code == 403
     assert response.json()["detail"] == "Realtime media ticket scope does not match requested asset"
+
+
+def test_realtime_media_routes_reject_tickets_with_invalid_provider_kind(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers = build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, _camera_slug = _seed_realtime_media_camera(tmp_path)
+    settings = get_settings()
+    secret = settings.auth_secret_key
+    assert secret is not None
+    now = datetime.now(UTC)
+    invalid_ticket = jwt.encode(
+        {
+            "sub": "1",
+            "aud": "realtime-media",
+            "camera_id": camera_id,
+            "profile": "primary",
+            "stream_session_id": stream_session_id,
+            "provider_kind": "bogus-provider",
+            "iat": now,
+            "exp": now + timedelta(seconds=settings.realtime_media_ticket_ttl_seconds),
+        },
+        secret.get_secret_value(),
+        algorithm=settings.auth_algorithm,
+    )
+
+    response = client.get(
+        f"/api/v1/realtime/media/cameras/{camera_id}/primary/index.m3u8",
+        params={"ticket": invalid_ticket},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Invalid realtime media ticket"
