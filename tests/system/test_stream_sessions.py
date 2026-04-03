@@ -489,6 +489,46 @@ def test_start_stream_session_marks_video_only_degraded_when_bootstrap_job_creat
         assert "bootstrap failed" in (stream_session.analysis_failure_reason or "")
 
 
+def test_start_stream_session_returns_degraded_session_when_auto_startup_creation_hits_real_db_error(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    patch_endless_frame_loader(monkeypatch)
+    video_file = tmp_path / "slug-conflict.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="slug-conflict-node", name="Slug Conflict Node", node_type="single_machine")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        conflicting_version = AnalysisResultVersion(
+            slug="realtime-demo-01-session-1",
+            source_type="realtime",
+            display_name="Conflicting Realtime Demo 01 Session 1",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, conflicting_version])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+        session.refresh(stream_session)
+
+        assert stream_session.status == "running"
+        assert stream_session.analysis_state == "video_only_degraded"
+        assert stream_session.analysis_origin == "bootstrap_failed"
+        assert stream_session.active_result_version_id is None
+        assert stream_session.active_analysis_job_id is None
+        assert stream_session.analysis_failure_stage == "bootstrap"
+        assert "analysis_result_versions.slug" in (stream_session.analysis_failure_reason or "")
+
+
 def test_start_repairs_duplicate_active_sessions(configured_db: str, tmp_path: Path) -> None:
     video_file = tmp_path / "demo-01-duplicate-start.mp4"
     video_file.write_bytes(b"fake-video")
