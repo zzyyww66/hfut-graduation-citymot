@@ -214,14 +214,12 @@ class SourceDirectPrimaryHlsProvider:
 
     def _compute_live_window(self, *, probe: _SourceVideoProbe, started_at: datetime) -> _LiveWindow:
         target_offset_seconds = max((self._utcnow() - self._normalize_utc(started_at)).total_seconds(), 0.0)
-        clamped_offset_seconds = min(target_offset_seconds, probe.duration_seconds)
-        minimum_end_seconds = min(float(self._segment_seconds), probe.duration_seconds)
-        end_seconds = max(clamped_offset_seconds, minimum_end_seconds)
+        end_seconds = min(target_offset_seconds, probe.duration_seconds)
         start_seconds = max(
             0.0,
             end_seconds - float(self._segment_seconds * self._playlist_length),
         )
-        if end_seconds <= start_seconds:
+        if end_seconds <= 0.0:
             raise ValueError("Direct primary media live window is empty")
         return _LiveWindow(
             start_seconds=start_seconds,

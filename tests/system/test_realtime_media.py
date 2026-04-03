@@ -416,6 +416,7 @@ def test_source_direct_primary_hls_provider_materializes_live_like_primary_playl
     monkeypatch.setenv("CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH", "3")
     build_admin_client(monkeypatch, tmp_path)
     camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+    fixed_now = datetime(2026, 3, 30, 8, 30, 0, 250000, tzinfo=UTC)
 
     source_path = tmp_path / "source-primary.mp4"
     _write_source_video(source_path, fps=12.0, frame_count=48)
@@ -427,13 +428,14 @@ def test_source_direct_primary_hls_provider_materializes_live_like_primary_playl
             "source_type": "file",
             "resolved_uri": str(source_path),
         }
-        stream_session.started_at = datetime.now(UTC) - timedelta(seconds=2)
+        stream_session.started_at = fixed_now - timedelta(milliseconds=250)
         session.add(stream_session)
         session.commit()
 
         from apps.api.realtime.direct_media import SourceDirectPrimaryHlsProvider
 
         provider = SourceDirectPrimaryHlsProvider()
+        monkeypatch.setattr(provider, "_utcnow", lambda: fixed_now)
         media_state = provider.materialize(
             session,
             camera_id=camera_id,
@@ -445,6 +447,7 @@ def test_source_direct_primary_hls_provider_materializes_live_like_primary_playl
     profile_state = media_state.profiles["primary"]
     assert media_state.stream_root == tmp_path / "hls" / "_direct" / camera_slug / str(stream_session_id)
     assert profile_state.status == "ready"
+    assert media_state.latest_segment_end == fixed_now
     assert profile_state.playlist_path.exists()
     playlist_text = profile_state.playlist_path.read_text(encoding="utf-8")
     assert "#EXTM3U" in playlist_text
@@ -453,7 +456,7 @@ def test_source_direct_primary_hls_provider_materializes_live_like_primary_playl
     assert all(name.endswith(".ts") for name in profile_state.asset_names)
 
 
-def test_source_direct_primary_hls_provider_reports_degraded_when_source_missing(
+def test_source_direct_primary_hls_provider_reports_degraded_when_normalized_source_path_missing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -466,7 +469,6 @@ def test_source_direct_primary_hls_provider_reports_degraded_when_source_missing
         assert stream_session is not None
         stream_session.normalized_source = {
             "source_type": "file",
-            "resolved_uri": str(tmp_path / "does-not-exist.mp4"),
         }
         session.add(stream_session)
         session.commit()
@@ -484,7 +486,7 @@ def test_source_direct_primary_hls_provider_reports_degraded_when_source_missing
 
     assert media_state.stream_root == tmp_path / "hls" / "_direct" / camera_slug / str(stream_session_id)
     assert media_state.profiles["primary"].status == "degraded"
-    assert "does-not-exist.mp4" in (media_state.profiles["primary"].error or "")
+    assert "normalized source path" in (media_state.profiles["primary"].error or "")
 
 
 def test_realtime_media_routes_serve_ticket_scoped_playlist_and_assets(
