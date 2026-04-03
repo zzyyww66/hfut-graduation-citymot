@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
+AnalysisState = Literal["ready_with_overlay", "starting_analysis", "video_only_degraded", "stopped"]
+
 
 class RealtimeChannelSummaryRead(BaseModel):
     camera_id: int
@@ -19,7 +21,7 @@ class RealtimeChannelSummaryRead(BaseModel):
     latest_track_count: int = 0
     focus_recommended: bool = False
     latest_error: str | None = None
-    analysis_state: str | None = None
+    analysis_state: AnalysisState
     analysis_origin: str | None = None
     active_result_version_id: int | None = None
     active_analysis_job_id: int | None = None

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict
 EdgeNodeType = Literal["simulated_edge", "single_machine", "remote_edge"]
 SourceType = Literal["file", "simulated_edge", "rtsp"]
 SessionStatus = Literal["idle", "starting", "running", "degraded", "stopped", "failed"]
+AnalysisState = Literal["ready_with_overlay", "starting_analysis", "video_only_degraded", "stopped"]
 
 
 class EdgeNodeCreate(BaseModel):
@@ -83,7 +84,7 @@ class StreamSessionRead(BaseModel):
     reconnect_backoff_seconds: int
     normalized_source: dict[str, object]
     last_error: str | None = None
-    analysis_state: str | None = None
+    analysis_state: AnalysisState
     analysis_origin: str | None = None
     active_result_version_id: int | None = None
     active_analysis_job_id: int | None = None

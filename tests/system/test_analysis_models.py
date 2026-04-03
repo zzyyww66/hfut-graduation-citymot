@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal, get_args, get_origin
 
 import pytest
 from alembic import command
@@ -12,6 +13,13 @@ from apps.api.db.models import AnalysisJob, AnalysisJobRun, StreamSession
 from apps.api.devices.schemas import StreamSessionRead
 from apps.api.realtime.schemas import RealtimeChannelSummaryRead
 from apps.api.settings import Settings, get_settings
+
+EXPECTED_ANALYSIS_STATES = (
+    "ready_with_overlay",
+    "starting_analysis",
+    "video_only_degraded",
+    "stopped",
+)
 
 
 def test_phase_eight_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -76,6 +84,12 @@ def test_auto_startup_analysis_contract_is_registered() -> None:
         "analysis_failure_stage",
         "analysis_failure_reason",
     } <= set(RealtimeChannelSummaryRead.model_fields)
+    stream_session_analysis_state = StreamSessionRead.model_fields["analysis_state"].annotation
+    realtime_analysis_state = RealtimeChannelSummaryRead.model_fields["analysis_state"].annotation
+    assert get_origin(stream_session_analysis_state) is Literal
+    assert get_args(stream_session_analysis_state) == EXPECTED_ANALYSIS_STATES
+    assert get_origin(realtime_analysis_state) is Literal
+    assert get_args(realtime_analysis_state) == EXPECTED_ANALYSIS_STATES
 
 
 def test_auto_realtime_analysis_settings_default_to_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
