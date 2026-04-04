@@ -159,19 +159,37 @@ def test_readme_documents_phase_six_realtime_dashboard_workflow() -> None:
 
 def test_readme_mentions_auto_realtime_bootstrap_and_history_defaulting() -> None:
     readme = Path("README.md").read_text(encoding="utf-8")
+    phase_eight_section = readme.split("## Phase 8 Automatic Realtime Analysis Bootstrap\n\n", 1)[
+        1
+    ].split("\n## ", 1)[0]
+    expected_lines = [
+        "Starting a camera session from `/devices` automatically bootstraps analysis.",
+        "- The fixed demo-cache decision is controlled by `CITYMOT_DEMO_CACHE_ENABLED` "
+        "and `CITYMOT_DEMO_CACHE_CAMERA_IDS`.",
+        "- `CITYMOT_DEMO_CACHE_CAMERA_IDS` is intentionally limited to the fixed "
+        "demonstration set demo-01 through demo-14.",
+        "- When `CITYMOT_DEMO_CACHE_ENABLED=true` and the camera slug is listed in "
+        "`CITYMOT_DEMO_CACHE_CAMERA_IDS`, startup first tries the fixed demo-cache slug "
+        "`<camera-slug>-demo-cache`.",
+        "- If fixed demo cache is not available, the platform next tries a reusable "
+        "active realtime result for the same camera.",
+        "- If no reusable active realtime result exists, the backend creates an automatic "
+        "`auto_startup` analysis job and the UI stays in an analyzing state until overlay "
+        "coverage arrives.",
+        "- If an `auto_startup` job for the same camera and active session is already "
+        "queued or processing, the platform reuses that job instead of creating a duplicate.",
+        "- If the bootstrap path itself fails, `/devices` and `/realtime` truthfully show "
+        "degraded analysis state while the session remains available for video-only "
+        "monitoring.",
+        "- `/history` remains version-aware, but history defaults to the active monitoring "
+        "result version while preserving manual alternate selection.",
+    ]
 
-    assert "CITYMOT_DEMO_CACHE_ENABLED" in readme
-    assert "CITYMOT_DEMO_CACHE_CAMERA_IDS" in readme
-    assert "Starting a camera session from `/devices` automatically bootstraps analysis" in readme
-    assert "<camera-slug>-demo-cache" in readme
-    assert "reusable active realtime result" in readme
-    assert "demo-01 through demo-14" in readme
-    assert "auto_startup" in readme
-    assert "analyzing state until overlay" in readme
-    assert "same camera and active session is already queued or processing" in readme
-    assert "/devices` and `/realtime` truthfully show degraded analysis state" in readme
-    assert "history defaults to the active monitoring result version" in readme
-    assert "preserving manual alternate selection" in readme
+    last_index = -1
+    for line in expected_lines:
+        current_index = phase_eight_section.index(line)
+        assert current_index > last_index
+        last_index = current_index
 
 
 def test_spec_freezes_phase_one_tracking_baseline_to_dual_tuned() -> None:
