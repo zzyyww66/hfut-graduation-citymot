@@ -270,6 +270,24 @@ def materialize_demo_cache_package(
     return package.package_root
 
 
+def _set_materialized_demo_cache_version_slug(
+    *,
+    camera_slug: str,
+    materialized_from_result_version_slug: str,
+) -> None:
+    manifest_path = demo_cache_root_for_camera(camera_slug=camera_slug) / "manifest.json"
+    manifest_payload = _load_manifest_metadata(manifest_path)
+    if manifest_payload is None:
+        raise ValueError(f"Materialized demo cache manifest for {camera_slug} is missing or invalid")
+
+    source_metadata = manifest_payload.get("source_metadata")
+    if not isinstance(source_metadata, dict):
+        raise ValueError(f"Materialized demo cache manifest for {camera_slug} is missing source metadata")
+
+    source_metadata["materialized_from_result_version_slug"] = materialized_from_result_version_slug
+    manifest_path.write_text(json.dumps(manifest_payload, separators=(",", ":")), encoding="utf-8")
+
+
 def publish_auto_startup_demo_cache(db: Session, *, job_id: int) -> bool:
     job = db.get(AnalysisJob, job_id)
     if job is None or job.job_type != "auto_startup" or job.status != "succeeded":
@@ -301,8 +319,30 @@ def publish_auto_startup_demo_cache(db: Session, *, job_id: int) -> bool:
         result_version_id=target_version.id,
     )
 
+    original_slug = target_version.slug
     target_version.slug = canonical_slug
     target_version.display_name = f"{camera.name} Demo Cache"
     db.add(target_version)
-    db.commit()
+    try:
+        db.flush()
+        _set_materialized_demo_cache_version_slug(
+            camera_slug=camera.slug,
+            materialized_from_result_version_slug=canonical_slug,
+        )
+        published_package = validate_demo_cache_package(
+            db,
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            result_version_id=target_version.id,
+        )
+        if published_package is None:
+            raise ValueError(f"Published demo cache for {camera.slug} did not validate")
+        db.commit()
+    except Exception:
+        db.rollback()
+        _set_materialized_demo_cache_version_slug(
+            camera_slug=camera.slug,
+            materialized_from_result_version_slug=original_slug,
+        )
+        raise
     return True

@@ -1010,11 +1010,18 @@ def test_auto_startup_success_materializes_canonical_demo_cache(
             camera_id=seeded_job.camera_id,
             camera_slug=seeded_job.camera_slug,
         )
+        explicit_package = analysis_demo_cache.validate_demo_cache_package(
+            session,
+            camera_id=seeded_job.camera_id,
+            camera_slug=seeded_job.camera_slug,
+            result_version_id=seeded_job.target_result_version_id,
+        )
 
         assert stream_session is not None
         assert target_version is not None
         assert canonical_version is not None
         assert package is not None
+        assert explicit_package is not None
         assert old_version is None
 
         assert stream_session.analysis_state == "ready_with_overlay"
@@ -1029,7 +1036,7 @@ def test_auto_startup_success_materializes_canonical_demo_cache(
 
         manifest_payload = json.loads(package.manifest_path.read_text(encoding="utf-8"))
         assert manifest_payload["source_metadata"]["materialized_from_result_version_slug"] == (
-            seeded_job.target_result_version_slug
+            analysis_demo_cache.canonical_demo_cache_slug(seeded_job.camera_slug)
         )
 
     assert published_camera_ids == [seeded_job.camera_id]
