@@ -64,6 +64,37 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         threading.Lock() for _ in range(16)
     )
 
+    def _empty_state(
+        self,
+        *,
+        camera_id: int,
+        camera_slug: str,
+        stream_session_id: int | None,
+        status: str,
+        error: str,
+    ) -> RealtimeHlsSessionState:
+        stream_root = None if stream_session_id is None else self._hls_root / camera_slug / str(stream_session_id)
+        profile_root_base = stream_root or self._hls_root / camera_slug / "missing-session"
+        profiles = {
+            profile: RealtimeHlsProfileState(
+                profile=profile,
+                status=status,
+                playlist_path=profile_root_base / profile / "index.m3u8",
+                asset_names=(),
+                error=error,
+            )
+            for profile in HISTORY_MEDIA_PROFILES
+        }
+        return RealtimeHlsSessionState(
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            stream_root=stream_root,
+            profiles=profiles,
+            latest_segment_end=None,
+            error=error,
+        )
+
     def materialize_window(
         self,
         db: Session,
