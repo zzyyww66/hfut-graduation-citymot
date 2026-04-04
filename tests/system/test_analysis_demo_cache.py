@@ -284,3 +284,133 @@ def test_validate_demo_cache_package_rejects_missing_broken_or_uncovered_package
             )
             is None
         )
+
+
+def test_validate_demo_cache_package_uses_canonical_result_version_when_result_version_id_omitted(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    get_settings.cache_clear()
+
+    package_root = tmp_path / "runtime/demo/cache/demo-01"
+    results_root = package_root / "results"
+    results_root.mkdir(parents=True, exist_ok=True)
+    (package_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "dataset_slug": "demo-01-demo-cache",
+                "dataset_start_at": "2026-04-04T08:00:00Z",
+                "channels": [
+                    {
+                        "camera_slug": "demo-01",
+                        "video_relpath": "videos/demo-01.mp4",
+                        "result_relpath": "results/demo-01.jsonl",
+                        "offset_ms": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (results_root / "demo-01.jsonl").write_text(
+        json.dumps({"frame_index": 1, "frame_timestamp_ms": 0, "detections": [], "tracks": [], "events": []}) + "\n",
+        encoding="utf-8",
+    )
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="canonical-node", name="Canonical Node", node_type="single_machine")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="demo-01.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "demo-01.mp4"},
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+
+        camera_id = camera.id
+        stream_session_id = stream_session.id
+
+    with SessionLocal() as session:
+        assert (
+            demo_cache.validate_demo_cache_package(
+                session,
+                camera_id=camera_id,
+                camera_slug="demo-01",
+            )
+            is None
+        )
+
+        canonical_version = AnalysisResultVersion(
+            slug="demo-01-demo-cache",
+            source_type="realtime",
+            display_name="Demo 01 Demo Cache",
+            is_active=True,
+        )
+        session.add(canonical_version)
+        session.commit()
+
+        assert (
+            demo_cache.validate_demo_cache_package(
+                session,
+                camera_id=camera_id,
+                camera_slug="demo-01",
+            )
+            is None
+        )
+
+        batch = ResultIngestBatch(
+            analysis_result_version_id=canonical_version.id,
+            camera_id=camera_id,
+            stream_session_id=stream_session_id,
+            dataset_slug="demo-01-demo-cache",
+            batch_sequence=1,
+            payload_checksum="canonical-demo-cache",
+            dataset_started_at=datetime(2026, 4, 4, 8, 0, tzinfo=UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        session.add(batch)
+        session.flush()
+        session.add(
+            FrameResult(
+                analysis_result_version_id=canonical_version.id,
+                ingest_batch_id=batch.id,
+                camera_id=camera_id,
+                stream_session_id=stream_session_id,
+                dataset_slug="demo-01-demo-cache",
+                source_frame_index=1,
+                source_timestamp_ms=0,
+                absolute_timestamp=datetime(2026, 4, 4, 8, 0, tzinfo=UTC),
+                alignment_status="aligned",
+                raw_detections=[],
+                raw_events=[],
+            )
+        )
+        session.commit()
+
+        package = demo_cache.validate_demo_cache_package(
+            session,
+            camera_id=camera_id,
+            camera_slug="demo-01",
+        )
+
+    assert package is not None
+    assert package.package_root == package_root
+    assert package.result_path == results_root / "demo-01.jsonl"

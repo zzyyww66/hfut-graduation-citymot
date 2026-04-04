@@ -52,12 +52,22 @@ def validate_demo_cache_package(
     *,
     camera_id: int,
     camera_slug: str,
-    result_version_id: int,
+    result_version_id: int | None = None,
 ) -> DemoCachePackage | None:
+    resolved_result_version_id = result_version_id
+    if resolved_result_version_id is None:
+        resolved_result_version_id = db.scalar(
+            select(AnalysisResultVersion.id).where(
+                AnalysisResultVersion.slug == canonical_demo_cache_slug(camera_slug)
+            )
+        )
+        if resolved_result_version_id is None:
+            return None
+
     frame_exists = db.scalar(
         select(FrameResult.id)
         .where(
-            FrameResult.analysis_result_version_id == result_version_id,
+            FrameResult.analysis_result_version_id == resolved_result_version_id,
             FrameResult.camera_id == camera_id,
         )
         .limit(1)
