@@ -71,11 +71,25 @@ def _select_stream_session_for_bootstrap(stream_session_id: int, db: Session):
     return statement
 
 
-def _load_stream_session_for_bootstrap(db: Session, *, stream_session_id: int) -> StreamSession | None:
+def _load_stream_session_for_bootstrap(
+    db: Session,
+    *,
+    stream_session_id: int,
+) -> tuple[StreamSession | None, bool]:
+    transaction_started_here = not db.in_transaction()
     statement = _select_stream_session_for_bootstrap(stream_session_id, db).execution_options(
         populate_existing=True
     )
-    return db.scalar(statement)
+    return db.scalar(statement), transaction_started_here
+
+
+def _release_bootstrap_noop_transaction(
+    db: Session,
+    *,
+    transaction_started_here: bool,
+) -> None:
+    if transaction_started_here and db.in_transaction():
+        db.rollback()
 
 
 def _has_valid_bound_analysis_state(db: Session, *, stream_session: StreamSession) -> bool:
@@ -106,14 +120,17 @@ def bootstrap_stream_session_analysis(
     stream_session: StreamSession,
 ) -> StreamSession:
     stream_session_id = stream_session.id
-    persisted_stream_session = _load_stream_session_for_bootstrap(
+    persisted_stream_session, transaction_started_here = _load_stream_session_for_bootstrap(
         db,
         stream_session_id=stream_session_id,
     )
     if persisted_stream_session is None:
         raise ValueError(f"Stream session {stream_session_id} does not exist")
     if _has_valid_bound_analysis_state(db, stream_session=persisted_stream_session):
-        db.refresh(persisted_stream_session)
+        _release_bootstrap_noop_transaction(
+            db,
+            transaction_started_here=transaction_started_here,
+        )
         return persisted_stream_session
 
     try:
@@ -151,14 +168,17 @@ def bootstrap_stream_session_analysis(
         return persisted_stream_session
     except Exception as exc:
         db.rollback()
-        persisted_stream_session = _load_stream_session_for_bootstrap(
+        persisted_stream_session, transaction_started_here = _load_stream_session_for_bootstrap(
             db,
             stream_session_id=stream_session_id,
         )
         if persisted_stream_session is None:
             raise
         if _has_valid_bound_analysis_state(db, stream_session=persisted_stream_session):
-            db.refresh(persisted_stream_session)
+            _release_bootstrap_noop_transaction(
+                db,
+                transaction_started_here=transaction_started_here,
+            )
             return persisted_stream_session
         _bind_bootstrap_failure(
             stream_session=persisted_stream_session,

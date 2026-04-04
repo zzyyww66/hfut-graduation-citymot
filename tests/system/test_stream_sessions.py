@@ -568,12 +568,14 @@ def test_bootstrap_stream_session_analysis_returns_persisted_starting_analysis_f
         stream_session_id = stream_session.id
         camera_id = camera.id
 
-    with SessionLocal() as stale_session:
+    with SessionLocal(expire_on_commit=False) as stale_session:
         stale_camera = stale_session.get(Camera, camera_id)
         stale_stream_session = stale_session.get(StreamSession, stream_session_id)
         assert stale_camera is not None
         assert stale_stream_session is not None
         assert stale_stream_session.analysis_state == "stopped"
+        stale_session.commit()
+        assert not stale_session.in_transaction()
 
         with SessionLocal() as writer_session:
             persisted_stream_session = writer_session.get(StreamSession, stream_session_id)
@@ -627,23 +629,27 @@ def test_bootstrap_stream_session_analysis_returns_persisted_starting_analysis_f
             unexpected_auto_startup_job_creation,
         )
 
-        result = bootstrap_module.bootstrap_stream_session_analysis(
+        bootstrap_module.bootstrap_stream_session_analysis(
             stale_session,
             camera=stale_camera,
             stream_session=stale_stream_session,
         )
-        stale_session.refresh(result)
-
-        assert result.analysis_state == "starting_analysis"
-        assert result.analysis_origin == "auto_startup"
-        assert result.active_analysis_job_id == expected_job_id
-        assert result.active_result_version_id == expected_result_version_id
-        assert result.analysis_failure_stage is None
-        assert result.analysis_failure_reason is None
+        assert not stale_session.in_transaction()
         assert stale_job_creation_calls["count"] == 0
+
+    with SessionLocal() as verify_session:
+        persisted_stream_session = verify_session.get(StreamSession, stream_session_id)
+        assert persisted_stream_session is not None
+
+        assert persisted_stream_session.analysis_state == "starting_analysis"
+        assert persisted_stream_session.analysis_origin == "auto_startup"
+        assert persisted_stream_session.active_analysis_job_id == expected_job_id
+        assert persisted_stream_session.active_result_version_id == expected_result_version_id
+        assert persisted_stream_session.analysis_failure_stage is None
+        assert persisted_stream_session.analysis_failure_reason is None
         assert (
             len(
-                stale_session.scalars(
+                verify_session.scalars(
                     select(AnalysisJob).where(
                         AnalysisJob.requested_note == f"auto_startup:{stream_session_id}"
                     )
@@ -686,11 +692,13 @@ def test_bootstrap_stream_session_analysis_preserves_bound_session_after_race_fa
         camera_id = camera.id
         stream_session_id = stream_session.id
 
-    with SessionLocal() as stale_session:
+    with SessionLocal(expire_on_commit=False) as stale_session:
         stale_camera = stale_session.get(Camera, camera_id)
         stale_stream_session = stale_session.get(StreamSession, stream_session_id)
         assert stale_camera is not None
         assert stale_stream_session is not None
+        stale_session.commit()
+        assert not stale_session.in_transaction()
 
         def bind_in_other_session_and_fail(*args, **kwargs):
             with SessionLocal() as writer_session:
@@ -737,27 +745,30 @@ def test_bootstrap_stream_session_analysis_preserves_bound_session_after_race_fa
             "create_auto_startup_analysis_job",
             bind_in_other_session_and_fail,
         )
-        result = bootstrap_module.bootstrap_stream_session_analysis(
+        bootstrap_module.bootstrap_stream_session_analysis(
             stale_session,
             camera=stale_camera,
             stream_session=stale_stream_session,
         )
+        assert not stale_session.in_transaction()
 
-        stale_session.refresh(result)
-        winning_job = stale_session.scalar(
+    with SessionLocal() as verify_session:
+        persisted_stream_session = verify_session.get(StreamSession, stream_session_id)
+        assert persisted_stream_session is not None
+        winning_job = verify_session.scalar(
             select(AnalysisJob).where(AnalysisJob.requested_note == f"auto_startup:{stream_session_id}")
         )
         assert winning_job is not None
 
-        assert result.analysis_state == "starting_analysis"
-        assert result.analysis_origin == "auto_startup"
-        assert result.active_analysis_job_id == winning_job.id
-        assert result.active_result_version_id == winning_job.target_result_version_id
-        assert result.analysis_failure_stage is None
-        assert result.analysis_failure_reason is None
+        assert persisted_stream_session.analysis_state == "starting_analysis"
+        assert persisted_stream_session.analysis_origin == "auto_startup"
+        assert persisted_stream_session.active_analysis_job_id == winning_job.id
+        assert persisted_stream_session.active_result_version_id == winning_job.target_result_version_id
+        assert persisted_stream_session.analysis_failure_stage is None
+        assert persisted_stream_session.analysis_failure_reason is None
         assert (
             len(
-                stale_session.scalars(
+                verify_session.scalars(
                     select(AnalysisJob).where(
                         AnalysisJob.requested_note == f"auto_startup:{stream_session_id}"
                     )
