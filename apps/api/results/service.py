@@ -475,6 +475,20 @@ def _resolve_effective_version_id_for_camera(
     )
 
 
+def _active_stream_session_result_version_id(db: Session, *, camera_id: int) -> int | None:
+    active_stream_session = db.scalar(
+        select(StreamSession)
+        .where(
+            StreamSession.camera_id == camera_id,
+            StreamSession.stopped_at.is_(None),
+        )
+        .order_by(desc(StreamSession.started_at), desc(StreamSession.id))
+    )
+    if active_stream_session is None or active_stream_session.active_result_version_id is None:
+        return None
+    return int(active_stream_session.active_result_version_id)
+
+
 def list_analysis_result_versions(
     db: Session,
     *,
@@ -989,13 +1003,17 @@ def query_camera_result_overlay(
 ) -> ResultOverlayRead:
     """Return frame and track overlays for a camera/time window."""
 
-    effective_version_id = _resolve_effective_version_id_for_camera(
-        db,
-        camera_id,
-        result_version_id=result_version_id,
-        start=start,
-        end=end,
-    )
+    effective_version_id = result_version_id
+    if effective_version_id is None:
+        effective_version_id = _active_stream_session_result_version_id(db, camera_id=camera_id)
+    if effective_version_id is None:
+        effective_version_id = _resolve_effective_version_id_for_camera(
+            db,
+            camera_id,
+            result_version_id=result_version_id,
+            start=start,
+            end=end,
+        )
     frame_filters = [
         FrameResult.camera_id == camera_id,
         FrameResult.absolute_timestamp >= start,

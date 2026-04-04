@@ -10,8 +10,9 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from apps.api.analysis import runner as analysis_runner
-from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, Camera
+from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, Camera, StreamSession
 from apps.api.db.session import SessionLocal
+from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
 from apps.api.results.service import ResultIngestConflictError, ingest_result_batch
 from apps.api.settings import get_settings
@@ -295,6 +296,72 @@ def _analysis_lease_heartbeat_interval_seconds() -> float:
     return max(get_settings().analysis_job_lease_seconds / 3.0, 1.0)
 
 
+def _auto_startup_stream_session_id(job: AnalysisJob) -> int | None:
+    requested_note = (job.requested_note or "").strip()
+    prefix = "auto_startup:"
+    if not requested_note.startswith(prefix):
+        return None
+    session_id_text = requested_note[len(prefix) :]
+    if not session_id_text:
+        return None
+    try:
+        return int(session_id_text)
+    except ValueError:
+        return None
+
+
+def _resolve_auto_startup_stream_session(db: Session, *, job: AnalysisJob) -> StreamSession | None:
+    if job.job_type != "auto_startup":
+        return None
+
+    stream_session = db.scalar(
+        select(StreamSession)
+        .where(StreamSession.active_analysis_job_id == job.id)
+        .order_by(StreamSession.started_at.desc(), StreamSession.id.desc())
+    )
+    if stream_session is not None:
+        return stream_session
+
+    stream_session_id = _auto_startup_stream_session_id(job)
+    if stream_session_id is None:
+        return None
+
+    stream_session = db.get(StreamSession, stream_session_id)
+    if stream_session is None or stream_session.camera_id != job.primary_camera_id:
+        return None
+    return stream_session
+
+
+def _apply_auto_startup_terminal_session_state(
+    db: Session,
+    *,
+    job: AnalysisJob,
+    status: str,
+    failure_reason: str | None,
+    failure_stage: str | None,
+) -> int | None:
+    stream_session = _resolve_auto_startup_stream_session(db, job=job)
+    if stream_session is None:
+        return None
+
+    stream_session.analysis_origin = "auto_startup"
+    stream_session.active_analysis_job_id = None
+    if job.target_result_version_id is not None:
+        stream_session.active_result_version_id = job.target_result_version_id
+
+    if status == "succeeded":
+        stream_session.analysis_state = "ready_with_overlay"
+        stream_session.analysis_failure_stage = None
+        stream_session.analysis_failure_reason = None
+    else:
+        stream_session.analysis_state = "video_only_degraded"
+        stream_session.analysis_failure_stage = failure_stage
+        stream_session.analysis_failure_reason = failure_reason
+
+    db.add(stream_session)
+    return int(stream_session.camera_id)
+
+
 def _run_analysis_job_heartbeat(*, lease: AnalysisJobLease, stop_event: threading.Event) -> None:
     interval_seconds = _analysis_lease_heartbeat_interval_seconds()
     while not stop_event.wait(interval_seconds):
@@ -424,11 +491,26 @@ def _mark_job_terminal(
                 lease.lost = True
                 return False
 
+            refresh_camera_id = _apply_auto_startup_terminal_session_state(
+                terminal_db,
+                job=job,
+                status=status,
+                failure_reason=failure_reason,
+                failure_stage=failure_stage,
+            )
             target_version = terminal_db.get(AnalysisResultVersion, job.target_result_version_id)
             if target_version is not None and status == "succeeded" and activate_target_version:
                 target_version.is_active = True
             terminal_db.commit()
             lease.current_token = _normalize_utc(finished_at)
+            if refresh_camera_id is not None:
+                try:
+                    publish_realtime_dashboard_refreshes(refresh_camera_id)
+                except Exception:  # pragma: no cover - defensive logging path
+                    LOGGER.exception(
+                        "Failed to publish realtime dashboard refresh for auto-startup job %s",
+                        lease.job_id,
+                    )
             return True
 
 

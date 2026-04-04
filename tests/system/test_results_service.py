@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from apps.api.db.models import (
     AnalysisJob,
+    AnalysisJobRun,
     AnalysisResultVersion,
     Camera,
     EdgeNode,
@@ -24,6 +25,8 @@ from apps.api.db.models import (
     User,
 )
 from apps.api.db.session import SessionLocal, configure_session_local
+from apps.api.analysis import worker as analysis_worker
+from apps.api.realtime.service import query_realtime_overlay
 from apps.api.results import service as results_service
 from apps.api.results.schemas import (
     ResultFrameIngest,
@@ -653,6 +656,245 @@ def test_default_status_and_overlay_queries_stay_pinned_to_realtime_version(conf
     assert explicit_offline_overlay.result_version_slug == "offline-reanalysis-v2"
     assert len(explicit_offline_overlay.frames) == 1
     assert explicit_offline_overlay.frames[0].tracks[0].track_id == 88
+
+
+def test_query_realtime_overlay_uses_active_stream_session_result_version(configured_db: str) -> None:
+    del configured_db
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="overlay-node", name="Overlay Node", node_type="single_machine")
+        camera = Camera(
+            slug="overlay-cam-01",
+            name="Overlay Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="video.mp4",
+        )
+        canonical_version = session.scalar(
+            select(AnalysisResultVersion).where(AnalysisResultVersion.slug == "realtime")
+        )
+        assert canonical_version is not None
+        active_version = AnalysisResultVersion(
+            slug="realtime-overlay-cam-01-session-1",
+            source_type="realtime",
+            display_name="Realtime Overlay Camera 01 Session 1",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, active_version])
+        session.flush()
+
+        stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=1,
+            normalized_source={"resolved_uri": "video.mp4"},
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=active_version.id,
+            active_analysis_job_id=None,
+        )
+        session.add(stream_session)
+        session.flush()
+
+        frame_timestamp = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
+        results_service.ingest_result_batch(
+            session,
+            ResultIngestBatchCreate(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                stream_session_id=stream_session.id,
+                dataset_slug="city-demo-16",
+                dataset_started_at=frame_timestamp,
+                result_source_type="realtime",
+                result_version_slug=canonical_version.slug,
+                channel_offset_ms=0,
+                batch_sequence=1,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=0,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=7, bbox=[10, 20, 30, 40], score=0.88, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        results_service.ingest_result_batch(
+            session,
+            ResultIngestBatchCreate(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                stream_session_id=stream_session.id,
+                dataset_slug="city-demo-16",
+                dataset_started_at=frame_timestamp,
+                result_source_type="realtime",
+                result_version_slug=active_version.slug,
+                channel_offset_ms=0,
+                batch_sequence=1,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=0,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=77, bbox=[11, 21, 31, 41], score=0.93, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+
+        overlay = query_realtime_overlay(
+            session,
+            camera_id=camera.id,
+            start=frame_timestamp - timedelta(seconds=1),
+            end=frame_timestamp + timedelta(seconds=1),
+        )
+
+    assert overlay.result_version_id == active_version.id
+    assert overlay.result_version_slug == active_version.slug
+    assert len(overlay.frames) == 1
+    assert overlay.frames[0].tracks[0].track_id == 77
+
+
+def test_auto_startup_worker_terminal_updates_session_and_publishes_refresh(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del configured_db
+    published_camera_ids: list[int] = []
+    monkeypatch.setattr(
+        analysis_worker,
+        "publish_realtime_dashboard_refreshes",
+        lambda camera_id: published_camera_ids.append(camera_id),
+        raising=False,
+    )
+
+    def seed_processing_job(*, camera_slug: str, session_suffix: str) -> tuple[int, int, analysis_worker.AnalysisJobLease]:
+        with SessionLocal() as session:
+            edge_node = EdgeNode(
+                slug=f"{camera_slug}-node",
+                name=f"{camera_slug} node",
+                node_type="single_machine",
+            )
+            camera = Camera(
+                slug=camera_slug,
+                name=camera_slug,
+                edge_node=edge_node,
+                source_type="file",
+                source_uri=f"{camera_slug}.mp4",
+            )
+            target_version = AnalysisResultVersion(
+                slug=f"realtime-{camera_slug}-session-{session_suffix}",
+                source_type="realtime",
+                display_name=f"Realtime {camera_slug} Session {session_suffix}",
+                is_active=False,
+            )
+            session.add_all([edge_node, camera, target_version])
+            session.flush()
+
+            job = AnalysisJob(
+                requested_by_user_id=None,
+                job_type="auto_startup",
+                status="queued",
+                primary_camera_id=camera.id,
+                requested_camera_ids=[camera.id],
+                requested_anchor_at=datetime.now(UTC),
+                window_start=datetime.now(UTC),
+                window_end=datetime.now(UTC) + timedelta(seconds=1),
+                base_result_version_id=None,
+                target_result_version_id=target_version.id,
+                progress_percent=0,
+                requested_note="auto_startup:pending",
+            )
+            session.add(job)
+            session.flush()
+
+            stream_session = StreamSession(
+                camera_id=camera.id,
+                status="running",
+                health_state="healthy",
+                reconnect_attempts=0,
+                reconnect_backoff_seconds=1,
+                normalized_source={"resolved_uri": f"{camera_slug}.mp4"},
+                analysis_state="starting_analysis",
+                analysis_origin="auto_startup",
+                active_result_version_id=target_version.id,
+                active_analysis_job_id=job.id,
+                analysis_failure_stage="bootstrap",
+                analysis_failure_reason="stale bootstrap error",
+            )
+            session.add(stream_session)
+            session.flush()
+            job.requested_note = f"auto_startup:{stream_session.id}"
+            session.commit()
+
+            job_id = job.id
+            camera_id = camera.id
+            stream_session_id = stream_session.id
+
+        with SessionLocal() as session:
+            lease = analysis_worker._claim_next_analysis_job(session, worker_id="worker-a")
+            assert lease is not None
+            assert lease.job_id == job_id
+            return (
+                camera_id,
+                stream_session_id,
+                lease,
+            )
+
+    success_camera_id, success_session_id, success_lease = seed_processing_job(
+        camera_slug="worker-success-cam",
+        session_suffix="1",
+    )
+    failed_camera_id, failed_session_id, failed_lease = seed_processing_job(
+        camera_slug="worker-failed-cam",
+        session_suffix="2",
+    )
+
+    assert (
+        analysis_worker._mark_job_terminal(
+            lease=success_lease,
+            status="succeeded",
+            activate_target_version=True,
+        )
+        is True
+    )
+    assert (
+        analysis_worker._mark_job_terminal(
+            lease=failed_lease,
+            status="failed",
+            failure_reason="tracker runtime failed",
+            failure_stage="tracker_execution",
+            activate_target_version=False,
+        )
+        is True
+    )
+
+    with SessionLocal() as session:
+        success_session = session.get(StreamSession, success_session_id)
+        failed_session = session.get(StreamSession, failed_session_id)
+        assert success_session is not None
+        assert failed_session is not None
+
+        assert success_session.analysis_state == "ready_with_overlay"
+        assert success_session.analysis_origin == "auto_startup"
+        assert success_session.active_analysis_job_id is None
+        assert success_session.analysis_failure_stage is None
+        assert success_session.analysis_failure_reason is None
+
+        assert failed_session.analysis_state == "video_only_degraded"
+        assert failed_session.analysis_origin == "auto_startup"
+        assert failed_session.active_analysis_job_id is None
+        assert failed_session.analysis_failure_stage == "tracker_execution"
+        assert failed_session.analysis_failure_reason == "tracker runtime failed"
+        assert failed_session.active_result_version_id is not None
+
+    assert published_camera_ids == [success_camera_id, failed_camera_id]
 
 
 def test_list_analysis_result_versions_returns_version_truthfulness_states(configured_db: str) -> None:
