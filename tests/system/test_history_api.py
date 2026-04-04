@@ -815,6 +815,7 @@ def test_history_workspace_defaults_to_active_monitoring_result_version_when_req
     assert body["selection"]["result_version_id"] == realtime_result_version_id
     assert body["selection"]["anchor_at"] == _format_api_datetime(HISTORY_BASE + timedelta(seconds=12))
     assert body["selected_result_version"]["id"] == realtime_result_version_id
+    assert body["overlays"][0]["result_version_id"] == realtime_result_version_id
     assert body["detail_summary"]["active_monitoring_result_version_id"] == realtime_result_version_id
     assert body["detail_summary"]["active_monitoring_result_version_slug"] == "realtime"
 
@@ -865,6 +866,7 @@ def test_history_workspace_explicit_result_version_preserves_manual_selection_an
     body = response.json()
     assert body["selection"]["result_version_id"] == manual_result_version_id
     assert body["selected_result_version"]["id"] == manual_result_version_id
+    assert body["overlays"][0]["result_version_id"] == manual_result_version_id
     assert body["detail_summary"]["result_version_id"] == manual_result_version_id
     assert body["detail_summary"]["result_version_slug"] == "history-manual-v1"
     assert body["detail_summary"]["active_monitoring_result_version_id"] == realtime_result_version_id
@@ -876,6 +878,58 @@ def test_history_workspace_explicit_result_version_preserves_manual_selection_an
     assert active_option["is_active_monitoring_version"] is True
     assert manual_option["selected"] is True
     assert manual_option["is_active_monitoring_version"] is False
+
+
+def test_history_workspace_keeps_inactive_active_monitoring_version_visible_when_manual_version_is_selected(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    realtime_result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        camera_slug = camera.slug
+
+    manual_result_version_id = _ingest_history_results(
+        client,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        camera_slug=camera_slug,
+        batch_sequence=11,
+        result_source_type="offline_reanalysis",
+        result_version_slug="history-manual-v2",
+    )
+
+    with SessionLocal() as session:
+        active_session = session.get(StreamSession, stream_session_id)
+        active_version = session.get(AnalysisResultVersion, realtime_result_version_id)
+        assert active_session is not None
+        assert active_version is not None
+        active_session.active_result_version_id = realtime_result_version_id
+        active_version.is_active = False
+        session.commit()
+
+    response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[
+            ("camera_ids", str(camera_id)),
+            ("anchor_at", _format_api_datetime(HISTORY_ANCHOR_AT)),
+            ("result_version_id", str(manual_result_version_id)),
+        ],
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    active_option = next(version for version in body["available_result_versions"] if version["id"] == realtime_result_version_id)
+    manual_option = next(version for version in body["available_result_versions"] if version["id"] == manual_result_version_id)
+
+    assert body["detail_summary"]["active_monitoring_result_version_id"] == realtime_result_version_id
+    assert active_option["is_active_monitoring_version"] is True
+    assert active_option["selected"] is False
+    assert manual_option["selected"] is True
 
 
 def test_history_workspace_rejects_invalid_explicit_camera_ids(

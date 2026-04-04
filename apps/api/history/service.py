@@ -482,6 +482,38 @@ def build_history_workspace(
         window_end=window_end,
         include_selected_version_id=selected_version_id,
     )
+    version_rows_by_id = {version.id: version for version in version_rows}
+    if (
+        active_monitoring_result_version_id is not None
+        and active_monitoring_result_version_id != selected_version_id
+        and active_monitoring_result_version_id not in version_rows_by_id
+    ):
+        active_monitoring_rows = list_analysis_result_versions(
+            db,
+            camera_id=primary_camera.id,
+            window_start=window_start,
+            window_end=window_end,
+            include_selected_version_id=active_monitoring_result_version_id,
+        )
+        active_monitoring_version_row = next(
+            (
+                version
+                for version in active_monitoring_rows
+                if version.id == active_monitoring_result_version_id
+            ),
+            None,
+        )
+        if active_monitoring_version_row is not None:
+            version_rows_by_id[active_monitoring_version_row.id] = active_monitoring_version_row
+    version_rows = sorted(
+        version_rows_by_id.values(),
+        key=lambda version: (
+            1 if version.source_type == "offline_reanalysis" else 0,
+            version.created_at,
+            version.id,
+        ),
+        reverse=True,
+    )
     available_versions = [
         HistoryResultVersionOptionRead(
             id=version.id,
