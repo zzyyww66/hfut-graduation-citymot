@@ -163,9 +163,15 @@ def test_readme_mentions_auto_realtime_bootstrap_and_history_defaulting() -> Non
     assert "CITYMOT_DEMO_CACHE_ENABLED" in readme
     assert "CITYMOT_DEMO_CACHE_CAMERA_IDS" in readme
     assert "Starting a camera session from `/devices` automatically bootstraps analysis" in readme
+    assert "<camera-slug>-demo-cache" in readme
     assert "reusable active realtime result" in readme
     assert "demo-01 through demo-14" in readme
+    assert "auto_startup" in readme
+    assert "analyzing state until overlay" in readme
+    assert "same camera and active session is already queued or processing" in readme
+    assert "/devices` and `/realtime` truthfully show degraded analysis state" in readme
     assert "history defaults to the active monitoring result version" in readme
+    assert "preserving manual alternate selection" in readme
 
 
 def test_spec_freezes_phase_one_tracking_baseline_to_dual_tuned() -> None:
