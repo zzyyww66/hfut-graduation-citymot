@@ -89,6 +89,66 @@ def _result_freshness(status: CameraResultStatusRead | None, *, now: datetime) -
     return "stale"
 
 
+def _has_active_overlay_coverage(
+    db: Session,
+    *,
+    camera_id: int,
+    active_session: StreamSession,
+) -> bool:
+    if active_session.active_result_version_id is None:
+        return False
+
+    return (
+        db.scalar(
+            select(FrameResult.id)
+            .where(
+                FrameResult.camera_id == camera_id,
+                FrameResult.stream_session_id == active_session.id,
+                FrameResult.analysis_result_version_id == active_session.active_result_version_id,
+            )
+            .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _resolve_overlay_status(
+    db: Session,
+    *,
+    camera_id: int,
+    active_session: StreamSession | None,
+    now: datetime,
+) -> tuple[str, str]:
+    if active_session is None:
+        return "no_active_result_version", "No active stream session is available for realtime overlay."
+
+    if active_session.active_result_version_id is None:
+        return "no_active_result_version", "The current stream session has no active monitoring result version."
+
+    failure_reason = _coalesce_error(
+        active_session.analysis_failure_reason,
+        active_session.last_error,
+    )
+    if failure_reason is not None or active_session.analysis_failure_stage is not None:
+        return "analysis_failed", failure_reason or "Analysis failed to produce realtime overlay."
+
+    if active_session.analysis_state == "video_only_degraded":
+        return "analysis_failed", "Analysis failed to produce realtime overlay."
+
+    if active_session.analysis_state == "starting_analysis" or active_session.active_analysis_job_id is not None:
+        return "analysis_running", "Analysis is running and overlay will appear when results are ready."
+
+    if not _has_active_overlay_coverage(
+        db,
+        camera_id=camera_id,
+        active_session=active_session,
+    ):
+        return "no_result_coverage", "The active monitoring result version has no overlay coverage yet."
+
+    return "ready", "Overlay is ready for the current monitoring session."
+
+
 def _event_priority(event: RealtimeEventRead) -> int:
     if event.severity == "critical":
         return 100
@@ -529,6 +589,12 @@ def build_channel_summaries(
             recording_status.get("latest_error"),
         )
         analysis_state = "stopped" if active_session is None else active_session.analysis_state
+        overlay_status, overlay_status_reason = _resolve_overlay_status(
+            db,
+            camera_id=camera.id,
+            active_session=active_session,
+            now=now,
+        )
         summaries.append(
             RealtimeChannelSummaryRead(
                 camera_id=camera.id,
@@ -544,6 +610,8 @@ def build_channel_summaries(
                 focus_recommended=camera.id in focus_recommended_cameras,
                 latest_error=latest_error,
                 analysis_state=analysis_state,
+                overlay_status=overlay_status,
+                overlay_status_reason=overlay_status_reason,
                 analysis_origin=None if active_session is None else active_session.analysis_origin,
                 active_result_version_id=None if active_session is None else active_session.active_result_version_id,
                 active_analysis_job_id=None if active_session is None else active_session.active_analysis_job_id,

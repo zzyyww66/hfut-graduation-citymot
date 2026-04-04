@@ -68,6 +68,10 @@ def build_operator_client(
 
 
 def seed_additional_realtime_channels() -> list[int]:
+    return seed_realtime_channels([2, 3])
+
+
+def seed_realtime_channels(indexes: list[int]) -> list[int]:
     base = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
 
     with SessionLocal() as session:
@@ -78,7 +82,7 @@ def seed_additional_realtime_channels() -> list[int]:
             session.flush()
 
         camera_ids: list[int] = []
-        for index in (2, 3):
+        for index in indexes:
             slug = f"demo-{index:02d}"
             camera = Camera(
                 slug=slug,
@@ -359,6 +363,135 @@ def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_han
     assert stopped_channel["active_analysis_job_id"] is None
     assert stopped_channel["analysis_failure_stage"] is None
     assert stopped_channel["analysis_failure_reason"] is None
+
+
+def test_realtime_channel_summary_preserves_overlay_status_distinctions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, ready_camera_id, ready_stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    extra_camera_ids = seed_realtime_channels([4, 5])
+    camera_ids.extend(extra_camera_ids)
+
+    analysis_running_camera_id = camera_ids[1]
+    analysis_failed_camera_id = camera_ids[2]
+    no_active_result_camera_id = camera_ids[3]
+    no_result_coverage_camera_id = camera_ids[4]
+
+    ready_payload = build_ingest_payload(
+        ready_camera_id,
+        ready_stream_session_id,
+        result_version_slug="realtime-demo-01-session-ready",
+    )
+    ready_ingest_response = client.post(
+        "/api/v1/results/ingest/batches",
+        headers=EDGE_HEADERS,
+        json=ready_payload,
+    )
+    assert ready_ingest_response.status_code == 202
+    ready_result_version_id = int(ready_ingest_response.json()["result_version_id"])
+
+    analysis_running_stream_session_id = lookup_active_stream_session_id(analysis_running_camera_id)
+    analysis_running_result_version_id, analysis_running_job_id = seed_session_analysis_link(
+        camera_id=analysis_running_camera_id,
+        suffix="running",
+    )
+
+    analysis_failed_stream_session_id = lookup_active_stream_session_id(analysis_failed_camera_id)
+    analysis_failed_result_version_id, analysis_failed_job_id = seed_session_analysis_link(
+        camera_id=analysis_failed_camera_id,
+        suffix="failed",
+    )
+
+    no_active_result_stream_session_id = lookup_active_stream_session_id(no_active_result_camera_id)
+
+    no_result_coverage_stream_session_id = lookup_active_stream_session_id(no_result_coverage_camera_id)
+    no_result_coverage_result_version_id, _no_result_coverage_job_id = seed_session_analysis_link(
+        camera_id=no_result_coverage_camera_id,
+        suffix="empty",
+    )
+
+    with SessionLocal() as session:
+        ready_session = session.get(StreamSession, ready_stream_session_id)
+        analysis_running_session = session.get(StreamSession, analysis_running_stream_session_id)
+        analysis_failed_session = session.get(StreamSession, analysis_failed_stream_session_id)
+        no_active_result_session = session.get(StreamSession, no_active_result_stream_session_id)
+        no_result_coverage_session = session.get(StreamSession, no_result_coverage_stream_session_id)
+
+        assert ready_session is not None
+        assert analysis_running_session is not None
+        assert analysis_failed_session is not None
+        assert no_active_result_session is not None
+        assert no_result_coverage_session is not None
+
+        ready_session.analysis_state = "ready_with_overlay"
+        ready_session.analysis_origin = "auto_startup"
+        ready_session.active_result_version_id = ready_result_version_id
+        ready_session.active_analysis_job_id = None
+        ready_session.analysis_failure_stage = None
+        ready_session.analysis_failure_reason = None
+
+        analysis_running_session.analysis_state = "starting_analysis"
+        analysis_running_session.analysis_origin = "auto_startup"
+        analysis_running_session.active_result_version_id = analysis_running_result_version_id
+        analysis_running_session.active_analysis_job_id = analysis_running_job_id
+        analysis_running_session.analysis_failure_stage = None
+        analysis_running_session.analysis_failure_reason = None
+
+        analysis_failed_session.analysis_state = "video_only_degraded"
+        analysis_failed_session.analysis_origin = "auto_startup"
+        analysis_failed_session.active_result_version_id = analysis_failed_result_version_id
+        analysis_failed_session.active_analysis_job_id = None
+        analysis_failed_session.analysis_failure_stage = "tracker_execution"
+        analysis_failed_session.analysis_failure_reason = "Tracker runtime failed"
+
+        no_active_result_session.analysis_state = "stopped"
+        no_active_result_session.analysis_origin = None
+        no_active_result_session.active_result_version_id = None
+        no_active_result_session.active_analysis_job_id = None
+        no_active_result_session.analysis_failure_stage = None
+        no_active_result_session.analysis_failure_reason = None
+
+        no_result_coverage_session.analysis_state = "ready_with_overlay"
+        no_result_coverage_session.analysis_origin = "auto_startup"
+        no_result_coverage_session.active_result_version_id = no_result_coverage_result_version_id
+        no_result_coverage_session.active_analysis_job_id = None
+        no_result_coverage_session.analysis_failure_stage = None
+        no_result_coverage_session.analysis_failure_reason = None
+        session.commit()
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    payload = response.json()
+    channels_by_camera_id = {item["camera_id"]: item for item in payload["channels"]}
+
+    assert channels_by_camera_id[ready_camera_id]["overlay_status"] == "ready"
+    assert (
+        channels_by_camera_id[ready_camera_id]["overlay_status_reason"]
+        == "Overlay is ready for the current monitoring session."
+    )
+
+    assert channels_by_camera_id[analysis_running_camera_id]["overlay_status"] == "analysis_running"
+    assert (
+        channels_by_camera_id[analysis_running_camera_id]["overlay_status_reason"]
+        == "Analysis is running and overlay will appear when results are ready."
+    )
+
+    assert channels_by_camera_id[analysis_failed_camera_id]["overlay_status"] == "analysis_failed"
+    assert channels_by_camera_id[analysis_failed_camera_id]["overlay_status_reason"] == "Tracker runtime failed"
+
+    assert channels_by_camera_id[no_active_result_camera_id]["overlay_status"] == "no_active_result_version"
+    assert (
+        channels_by_camera_id[no_active_result_camera_id]["overlay_status_reason"]
+        == "The current stream session has no active monitoring result version."
+    )
+
+    assert channels_by_camera_id[no_result_coverage_camera_id]["overlay_status"] == "no_result_coverage"
+    assert (
+        channels_by_camera_id[no_result_coverage_camera_id]["overlay_status_reason"]
+        == "The active monitoring result version has no overlay coverage yet."
+    )
 
 
 def test_realtime_dashboard_snapshot_synthesizes_platform_runtime_events_from_current_state(

@@ -6,6 +6,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, model_validator
 
 AnalysisState = Literal["ready_with_overlay", "starting_analysis", "video_only_degraded", "stopped"]
+OverlayStatus = Literal[
+    "ready",
+    "analysis_running",
+    "analysis_failed",
+    "no_active_result_version",
+    "no_result_coverage",
+]
 
 
 class RealtimeChannelSummaryRead(BaseModel):
@@ -22,6 +29,8 @@ class RealtimeChannelSummaryRead(BaseModel):
     focus_recommended: bool = False
     latest_error: str | None = None
     analysis_state: AnalysisState
+    overlay_status: OverlayStatus
+    overlay_status_reason: str
     analysis_origin: str | None = None
     active_result_version_id: int | None = None
     active_analysis_job_id: int | None = None
