@@ -516,6 +516,73 @@ test("loads a requested result version from /history query params", async () => 
   );
 });
 
+test("canonicalizes the URL with the effective selected result version on initial load", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          createResultVersionOption({
+            display_name: "Realtime Monitoring",
+            id: 7,
+            is_active_monitoring_version: true,
+            slug: "realtime-monitoring",
+          }),
+        ],
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          active_monitoring_result_version_id: 7,
+          active_monitoring_result_version_slug: "realtime-monitoring",
+          result_version_id: 7,
+          result_version_slug: "realtime-monitoring",
+        },
+        selected_result_version: createResultVersionOption({
+          display_name: "Realtime Monitoring",
+          id: 7,
+          is_active_monitoring_version: true,
+          slug: "realtime-monitoring",
+        }),
+        selection: {
+          ...createHistoryWorkspace().selection,
+          result_version_id: 7,
+        },
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  function LocationProbe() {
+    const location = useLocation();
+
+    return <output data-testid="history-location-search">{location.search}</output>;
+  }
+
+  render(
+    <MemoryRouter initialEntries={["/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z"]}>
+      <Routes>
+        <Route
+          path="/history"
+          element={
+            <>
+              <LocationProbe />
+              <HistoryPage accessToken="phase7-token" />
+            </>
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  expect(await screen.findByTestId("history-anchor")).toHaveTextContent(DEFAULT_ANCHOR);
+
+  await waitFor(() => {
+    expect(screen.getByTestId("history-location-search")).toHaveTextContent(
+      "result_version_id=7",
+    );
+  });
+});
+
 test("renders available result versions and refetches the workspace when a new version is selected", async () => {
   const fetchMock = vi.fn();
   fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));

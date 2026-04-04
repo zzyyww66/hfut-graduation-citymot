@@ -221,6 +221,7 @@ function parseNonNegativeNumber(value: string) {
 
 export function HistoryPage({ accessToken }: HistoryPageProps) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const searchParamsKey = searchParams.toString();
   const requestedCameraId = parsePositiveInt(searchParams.get("camera_id"));
   const requestedCameraIdsFromSearch = parsePositiveIntList(
     searchParams.getAll("camera_ids"),
@@ -269,6 +270,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
   const analysisJobSequenceRef = useRef(0);
   const requestSequenceRef = useRef(0);
   const trackSearchSequenceRef = useRef(0);
+  const skippedWorkspaceSearchParamsRef = useRef<string | null>(null);
   const exportSequenceRef = useRef<Record<HistoryExportKind, number>>({
     clip: 0,
     snapshot: 0,
@@ -397,6 +399,11 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
   );
 
   useEffect(() => {
+    if (skippedWorkspaceSearchParamsRef.current === searchParamsKey) {
+      skippedWorkspaceSearchParamsRef.current = null;
+      return;
+    }
+
     void loadWorkspace(
       {
         anchorAt: requestedAnchorAt,
@@ -408,11 +415,30 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
     );
   }, [
     loadWorkspace,
+    searchParamsKey,
     requestedAnchorAt,
     requestedCameraIdsKey,
     requestedPrimaryCameraId,
     requestedResultVersionId,
   ]);
+
+  useEffect(() => {
+    if (workspace === null || workspace.selection.result_version_id === null) {
+      return;
+    }
+
+    const selectedResultVersionId = String(workspace.selection.result_version_id);
+
+    if (searchParams.get("result_version_id") === selectedResultVersionId) {
+      return;
+    }
+
+    const nextSearchParams = new URLSearchParams(searchParams);
+    nextSearchParams.set("result_version_id", selectedResultVersionId);
+
+    skippedWorkspaceSearchParamsRef.current = nextSearchParams.toString();
+    setSearchParams(nextSearchParams, { replace: true });
+  }, [searchParams, setSearchParams, workspace]);
 
   useEffect(() => {
     setExportStates(createEmptyExportState());
