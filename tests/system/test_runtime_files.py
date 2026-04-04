@@ -157,6 +157,17 @@ def test_readme_documents_phase_six_realtime_dashboard_workflow() -> None:
     assert "Treat the snapshot-hold banner as a degraded realtime transport signal: the dashboard is showing the last synchronized state while the websocket reconnects." in readme
 
 
+def test_readme_mentions_auto_realtime_bootstrap_and_history_defaulting() -> None:
+    readme = Path("README.md").read_text(encoding="utf-8")
+
+    assert "CITYMOT_DEMO_CACHE_ENABLED" in readme
+    assert "CITYMOT_DEMO_CACHE_CAMERA_IDS" in readme
+    assert "Starting a camera session from `/devices` automatically bootstraps analysis" in readme
+    assert "reusable active realtime result" in readme
+    assert "demo-01 through demo-14" in readme
+    assert "history defaults to the active monitoring result version" in readme
+
+
 def test_spec_freezes_phase_one_tracking_baseline_to_dual_tuned() -> None:
     spec = Path("docs/superpowers/specs/2026-03-27-city-mot-system-design.md").read_text(
         encoding="utf-8"

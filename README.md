@@ -174,6 +174,18 @@ CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT=720
 5. Use the focus controls to switch between auto-follow, manual lock, and return modes while incidents are active.
 6. Treat the snapshot-hold banner as a degraded realtime transport signal: the dashboard is showing the last synchronized state while the websocket reconnects.
 
+## Phase 8 Automatic Realtime Analysis Bootstrap
+
+Starting a camera session from `/devices` automatically bootstraps analysis.
+
+- The fixed demo-cache decision is controlled by `CITYMOT_DEMO_CACHE_ENABLED` and `CITYMOT_DEMO_CACHE_CAMERA_IDS`.
+- `CITYMOT_DEMO_CACHE_CAMERA_IDS` is intentionally limited to the fixed demonstration set demo-01 through demo-14.
+- If fixed demo cache is not available, the platform next tries a reusable active realtime result for the same camera.
+- If no reusable active realtime result exists, the backend creates an automatic `auto_startup` analysis job and the UI stays in an analyzing state until overlay coverage arrives.
+- If an `auto_startup` job for the same camera and active session is already queued or processing, the platform reuses that job instead of creating a duplicate.
+- If the bootstrap path itself fails, the session degrades to video-only monitoring instead of blocking camera startup.
+- `/history` remains version-aware, but history defaults to the active monitoring result version while preserving manual alternate selection.
+
 ## Phase 1 Frozen Defaults
 
 - Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_dual_tuned.yaml`.
