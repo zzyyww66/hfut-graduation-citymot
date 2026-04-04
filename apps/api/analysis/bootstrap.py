@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from sqlalchemy import exists, inspect, select
+from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
+from apps.api.analysis.demo_cache import canonical_demo_cache_slug, validate_demo_cache_package
 from apps.api.analysis.service import (
     create_auto_startup_analysis_job,
     find_reusable_active_monitoring_result_version,
 )
-from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, FrameResult, StreamSession
+from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, StreamSession
 from apps.api.settings import FIXED_DEMO_CACHE_CAMERA_IDS, get_settings
 
 
@@ -23,20 +24,24 @@ def _resolve_fixed_demo_cache_result_version(
         return None
     if camera.slug not in settings.demo_cache_camera_ids:
         return None
-    frame_results_exist = exists(
-        select(FrameResult.id).where(
-            FrameResult.camera_id == camera.id,
-            FrameResult.analysis_result_version_id == AnalysisResultVersion.id,
-        )
-    )
-    return db.scalar(
+    candidate = db.scalar(
         select(AnalysisResultVersion)
         .where(
-            AnalysisResultVersion.slug == f"{camera.slug}-demo-cache",
-            frame_results_exist,
+            AnalysisResultVersion.slug == canonical_demo_cache_slug(camera.slug),
         )
         .order_by(AnalysisResultVersion.id.desc())
     )
+    if candidate is None:
+        return None
+    package = validate_demo_cache_package(
+        db,
+        camera_id=camera.id,
+        camera_slug=camera.slug,
+        result_version_id=candidate.id,
+    )
+    if package is None:
+        return None
+    return candidate
 
 
 def _bind_ready_result(
