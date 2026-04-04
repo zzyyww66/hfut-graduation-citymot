@@ -29,6 +29,17 @@ class DemoCachePackage:
     result_path: Path
 
 
+def _load_manifest_metadata(manifest_path: Path) -> dict[str, object] | None:
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
 def canonical_demo_cache_slug(camera_slug: str) -> str:
     return f"{camera_slug}-demo-cache"
 
@@ -55,6 +66,7 @@ def validate_demo_cache_package(
     result_version_id: int | None = None,
 ) -> DemoCachePackage | None:
     resolved_result_version_id = result_version_id
+    expected_result_version_slug: str | None = None
     if resolved_result_version_id is None:
         resolved_result_version_id = db.scalar(
             select(AnalysisResultVersion.id).where(
@@ -62,6 +74,12 @@ def validate_demo_cache_package(
             )
         )
         if resolved_result_version_id is None:
+            return None
+    else:
+        expected_result_version_slug = db.scalar(
+            select(AnalysisResultVersion.slug).where(AnalysisResultVersion.id == resolved_result_version_id)
+        )
+        if expected_result_version_slug is None:
             return None
 
     frame_exists = db.scalar(
@@ -77,6 +95,16 @@ def validate_demo_cache_package(
 
     package_root = demo_cache_root_for_camera(camera_slug=camera_slug)
     manifest_path = package_root / "manifest.json"
+    manifest_payload = _load_manifest_metadata(manifest_path)
+    if manifest_payload is None:
+        return None
+    if expected_result_version_slug is not None:
+        source_metadata = manifest_payload.get("source_metadata")
+        if not isinstance(source_metadata, dict):
+            return None
+        materialized_from_slug = source_metadata.get("materialized_from_result_version_slug")
+        if materialized_from_slug != expected_result_version_slug:
+            return None
     try:
         manifest = load_replay_dataset_manifest(manifest_path)
     except ReplayDatasetManifestError:
@@ -204,16 +232,17 @@ def materialize_demo_cache_package(
                                 "bbox": [track.bbox_x1, track.bbox_y1, track.bbox_x2, track.bbox_y2],
                                 "score": track.score,
                                 "class_id": track.class_id,
-                                "anchor": (
-                                    [
-                                        point_rows_by_key[(frame_row.absolute_timestamp, track.track_id)].anchor_x,
-                                        point_rows_by_key[(frame_row.absolute_timestamp, track.track_id)].anchor_y,
-                                    ]
-                                    if (frame_row.absolute_timestamp, track.track_id) in point_rows_by_key
-                                    else None
-                                ),
                             }
                             for track in track_rows_by_frame_id.get(frame_row.id, [])
+                        ],
+                        "track_points": [
+                            {
+                                "track_id": track.track_id,
+                                "anchor_x": point_rows_by_key[(frame_row.absolute_timestamp, track.track_id)].anchor_x,
+                                "anchor_y": point_rows_by_key[(frame_row.absolute_timestamp, track.track_id)].anchor_y,
+                            }
+                            for track in track_rows_by_frame_id.get(frame_row.id, [])
+                            if (frame_row.absolute_timestamp, track.track_id) in point_rows_by_key
                         ],
                         "events": frame_row.raw_events or [],
                     },

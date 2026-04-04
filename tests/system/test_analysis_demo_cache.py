@@ -18,6 +18,7 @@ from apps.api.db.models import (
     TrackPoint,
 )
 from apps.api.db.session import SessionLocal, configure_session_local
+from apps.api.results.schemas import ResultFrameIngest
 from apps.api.settings import get_settings
 
 
@@ -170,9 +171,14 @@ def test_materialize_demo_cache_package_writes_manifest_and_jsonl(
     assert result_path.exists()
     manifest_text = manifest_path.read_text(encoding="utf-8")
     result_text = result_path.read_text(encoding="utf-8")
+    result_record = ResultFrameIngest.model_validate_json(result_text.strip())
     assert '"camera_slug":"demo-01"' in manifest_text
     assert '"result_relpath":"results/demo-01.jsonl"' in manifest_text
     assert '"track_id":44' in result_text
+    assert result_record.tracks[0].track_id == 44
+    assert result_record.track_points[0].track_id == 44
+    assert result_record.track_points[0].anchor_x == 20.0
+    assert result_record.track_points[0].anchor_y == 30.0
 
 
 def test_validate_demo_cache_package_rejects_missing_broken_or_uncovered_package(
@@ -414,3 +420,116 @@ def test_validate_demo_cache_package_uses_canonical_result_version_when_result_v
     assert package is not None
     assert package.package_root == package_root
     assert package.result_path == results_root / "demo-01.jsonl"
+
+
+def test_validate_demo_cache_package_rejects_stale_explicit_version_manifest_metadata(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    get_settings.cache_clear()
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="stale-node", name="Stale Node", node_type="single_machine")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="demo-01.mp4",
+        )
+        result_version = AnalysisResultVersion(
+            slug="realtime-demo-01-session-21",
+            source_type="realtime",
+            display_name="Realtime Demo 01 Session 21",
+            is_active=True,
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "demo-01.mp4"},
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=result_version.id,
+            active_analysis_job_id=None,
+        )
+        session.add_all([edge_node, camera, result_version, stream_session])
+        session.flush()
+        batch = ResultIngestBatch(
+            analysis_result_version_id=result_version.id,
+            camera_id=camera.id,
+            stream_session_id=stream_session.id,
+            dataset_slug="realtime-demo-01-session-21",
+            batch_sequence=1,
+            payload_checksum="stale-demo-cache",
+            dataset_started_at=datetime(2026, 4, 4, 8, 0, tzinfo=UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        session.add(batch)
+        session.flush()
+        session.add(
+            FrameResult(
+                analysis_result_version_id=result_version.id,
+                ingest_batch_id=batch.id,
+                camera_id=camera.id,
+                stream_session_id=stream_session.id,
+                dataset_slug=batch.dataset_slug,
+                source_frame_index=1,
+                source_timestamp_ms=0,
+                absolute_timestamp=datetime(2026, 4, 4, 8, 0, tzinfo=UTC),
+                alignment_status="aligned",
+                raw_detections=[],
+                raw_events=[],
+            )
+        )
+        session.commit()
+
+        camera_id = camera.id
+        result_version_id = result_version.id
+
+    package_root = tmp_path / "runtime/demo/cache/demo-01"
+    results_root = package_root / "results"
+    results_root.mkdir(parents=True, exist_ok=True)
+    (package_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "dataset_slug": "demo-01-demo-cache",
+                "dataset_start_at": "2026-04-04T08:00:00Z",
+                "channels": [
+                    {
+                        "camera_slug": "demo-01",
+                        "video_relpath": "videos/demo-01.mp4",
+                        "result_relpath": "results/demo-01.jsonl",
+                        "offset_ms": 0,
+                    }
+                ],
+                "source_metadata": {
+                    "analysis_origin": "auto_startup",
+                    "materialized_from_result_version_slug": "different-result-version",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (results_root / "demo-01.jsonl").write_text(
+        json.dumps({"frame_index": 1, "frame_timestamp_ms": 0, "detections": [], "tracks": [], "track_points": [], "events": []})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with SessionLocal() as session:
+        assert (
+            demo_cache.validate_demo_cache_package(
+                session,
+                camera_id=camera_id,
+                camera_slug="demo-01",
+                result_version_id=result_version_id,
+            )
+            is None
+        )
