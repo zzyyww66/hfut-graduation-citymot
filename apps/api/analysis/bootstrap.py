@@ -72,7 +72,10 @@ def _select_stream_session_for_bootstrap(stream_session_id: int, db: Session):
 
 
 def _load_stream_session_for_bootstrap(db: Session, *, stream_session_id: int) -> StreamSession | None:
-    return db.scalar(_select_stream_session_for_bootstrap(stream_session_id, db))
+    statement = _select_stream_session_for_bootstrap(stream_session_id, db).execution_options(
+        populate_existing=True
+    )
+    return db.scalar(statement)
 
 
 def _has_valid_bound_analysis_state(db: Session, *, stream_session: StreamSession) -> bool:

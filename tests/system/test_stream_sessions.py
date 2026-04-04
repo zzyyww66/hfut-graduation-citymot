@@ -615,10 +615,16 @@ def test_bootstrap_stream_session_analysis_returns_persisted_starting_analysis_f
             expected_job_id = existing_job.id
             expected_result_version_id = target_version.id
 
+        stale_job_creation_calls = {"count": 0}
+
+        def unexpected_auto_startup_job_creation(*args, **kwargs):
+            stale_job_creation_calls["count"] += 1
+            raise RuntimeError("should not create a new auto-startup job")
+
         monkeypatch.setattr(
             bootstrap_module,
             "create_auto_startup_analysis_job",
-            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("should not create a new auto-startup job")),
+            unexpected_auto_startup_job_creation,
         )
 
         result = bootstrap_module.bootstrap_stream_session_analysis(
@@ -634,6 +640,7 @@ def test_bootstrap_stream_session_analysis_returns_persisted_starting_analysis_f
         assert result.active_result_version_id == expected_result_version_id
         assert result.analysis_failure_stage is None
         assert result.analysis_failure_reason is None
+        assert stale_job_creation_calls["count"] == 0
         assert (
             len(
                 stale_session.scalars(
