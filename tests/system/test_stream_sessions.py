@@ -211,6 +211,50 @@ def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_
         monkeypatch.undo()
 
 
+def test_repeated_start_releases_noop_bootstrap_transaction_for_existing_active_session(
+    configured_db: str,
+    tmp_path: Path,
+) -> None:
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield make_frame()
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+    video_file = tmp_path / "demo-01-noop-bootstrap.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    try:
+        with SessionLocal() as session:
+            edge_node = EdgeNode(slug="noop-node", name="Noop Node", node_type="single_machine")
+            camera = Camera(
+                slug="noop-cam-01",
+                name="Noop Camera 01",
+                edge_node=edge_node,
+                source_type="file",
+                source_uri=str(video_file),
+            )
+            session.add_all([edge_node, camera])
+            session.commit()
+
+            first = start_stream_session(session, camera.id)
+            session.commit()
+            assert not session.in_transaction()
+
+            second = start_stream_session(session, camera.id)
+
+            assert not session.in_transaction()
+            assert second.id == first.id
+            assert second.analysis_state == "starting_analysis"
+            assert second.active_analysis_job_id == first.active_analysis_job_id
+    finally:
+        monkeypatch.undo()
+
+
 def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
     configured_db: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -240,6 +284,51 @@ def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
             is_active=True,
         )
         session.add_all([edge_node, camera, cache_version])
+        session.flush()
+        cache_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="stopped",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": str(video_file)},
+            analysis_state="ready_with_overlay",
+            analysis_origin="demo_fixed_camera",
+            active_result_version_id=cache_version.id,
+            active_analysis_job_id=None,
+            stopped_at=datetime.now(UTC),
+        )
+        session.add(cache_stream_session)
+        session.flush()
+
+        ingest_batch = ResultIngestBatch(
+            analysis_result_version_id=cache_version.id,
+            camera_id=camera.id,
+            stream_session_id=cache_stream_session.id,
+            dataset_slug="demo-cache-session-01",
+            batch_sequence=1,
+            payload_checksum="demo-cache-checksum",
+            dataset_started_at=datetime.now(UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        session.add(ingest_batch)
+        session.flush()
+        session.add(
+            FrameResult(
+                analysis_result_version_id=cache_version.id,
+                ingest_batch_id=ingest_batch.id,
+                camera_id=camera.id,
+                stream_session_id=cache_stream_session.id,
+                dataset_slug="demo-cache-session-01",
+                source_frame_index=1,
+                source_timestamp_ms=0,
+                absolute_timestamp=datetime.now(UTC),
+                alignment_status="aligned",
+                raw_detections=[],
+                raw_events=[],
+            )
+        )
         session.commit()
 
         stream_session = start_stream_session(session, camera.id)
@@ -250,6 +339,50 @@ def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
         assert stream_session.active_result_version_id == cache_version.id
         assert stream_session.active_analysis_job_id is None
         assert session.scalars(select(AnalysisJob)).all() == []
+
+
+def test_start_stream_session_skips_empty_fixed_demo_cache_and_queues_auto_job(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
+    get_settings.cache_clear()
+    patch_endless_frame_loader(monkeypatch)
+    video_file = tmp_path / "demo-01-empty-cache.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="empty-demo-cache-node", name="Empty Demo Cache Node", node_type="single_machine")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        empty_cache_version = AnalysisResultVersion(
+            slug="demo-01-demo-cache",
+            source_type="realtime",
+            display_name="Demo 01 Demo Cache",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, empty_cache_version])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+        session.refresh(stream_session)
+        auto_job = session.get(AnalysisJob, stream_session.active_analysis_job_id)
+
+        assert stream_session.analysis_state == "starting_analysis"
+        assert stream_session.analysis_origin == "auto_startup"
+        assert stream_session.active_analysis_job_id is not None
+        assert stream_session.active_result_version_id is not None
+        assert stream_session.active_result_version_id != empty_cache_version.id
+        assert auto_job is not None
+        assert auto_job.job_type == "auto_startup"
 
 
 def test_bootstrap_stream_session_analysis_reuses_current_active_monitoring_result_before_creating_auto_job(

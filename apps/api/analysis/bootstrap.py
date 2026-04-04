@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import exists, inspect, select
 from sqlalchemy.orm import Session
 
 from apps.api.analysis.service import (
     create_auto_startup_analysis_job,
     find_reusable_active_monitoring_result_version,
 )
-from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, StreamSession
+from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, FrameResult, StreamSession
 from apps.api.settings import FIXED_DEMO_CACHE_CAMERA_IDS, get_settings
 
 
@@ -23,9 +23,18 @@ def _resolve_fixed_demo_cache_result_version(
         return None
     if camera.slug not in settings.demo_cache_camera_ids:
         return None
+    frame_results_exist = exists(
+        select(FrameResult.id).where(
+            FrameResult.camera_id == camera.id,
+            FrameResult.analysis_result_version_id == AnalysisResultVersion.id,
+        )
+    )
     return db.scalar(
         select(AnalysisResultVersion)
-        .where(AnalysisResultVersion.slug == f"{camera.slug}-demo-cache")
+        .where(
+            AnalysisResultVersion.slug == f"{camera.slug}-demo-cache",
+            frame_results_exist,
+        )
         .order_by(AnalysisResultVersion.id.desc())
     )
 
@@ -119,7 +128,10 @@ def bootstrap_stream_session_analysis(
     camera: Camera,
     stream_session: StreamSession,
 ) -> StreamSession:
-    stream_session_id = stream_session.id
+    stream_session_identity = inspect(stream_session).identity
+    if stream_session_identity is None:
+        raise ValueError("Stream session identity is not available for bootstrap")
+    stream_session_id = int(stream_session_identity[0])
     persisted_stream_session, transaction_started_here = _load_stream_session_for_bootstrap(
         db,
         stream_session_id=stream_session_id,

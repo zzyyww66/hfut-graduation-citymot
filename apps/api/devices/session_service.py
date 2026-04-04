@@ -116,13 +116,13 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
 
     existing_stream_session = _collapse_active_stream_sessions(db, camera, keep_active=True)
     if existing_stream_session is not None:
-        if not runtime_manager.has_active_session(camera.id):
+        if not runtime_manager.has_active_session(camera_id):
             normalized_source = _resolve_runtime_source(camera)
             _persist_runtime_source(existing_stream_session, normalized_source)
             db.add(existing_stream_session)
             runtime_manager.start_session(
                 RuntimeSessionDescriptor(
-                    camera_id=camera.id,
+                    camera_id=camera_id,
                     camera_slug=camera.slug,
                     stream_session_id=existing_stream_session.id,
                     stream_session_started_at=existing_stream_session.started_at,
@@ -142,16 +142,15 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
                 )
             )
         db.commit()
-        db.refresh(existing_stream_session)
         stream_session = bootstrap_stream_session_analysis(
             db,
             camera=camera,
             stream_session=existing_stream_session,
         )
         try:
-            publish_realtime_dashboard_refreshes(camera.id)
+            publish_realtime_dashboard_refreshes(camera_id)
         except Exception:
-            LOGGER.exception("Failed to publish realtime dashboard refresh for started camera %s", camera.id)
+            LOGGER.exception("Failed to publish realtime dashboard refresh for started camera %s", camera_id)
         return stream_session
 
     source_adapter = get_source_adapter(camera.source_type)
@@ -178,7 +177,7 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
     db.refresh(stream_session)
     runtime_manager.start_session(
         RuntimeSessionDescriptor(
-            camera_id=camera.id,
+            camera_id=camera_id,
             camera_slug=camera.slug,
             stream_session_id=stream_session.id,
             stream_session_started_at=stream_session.started_at,
@@ -204,9 +203,9 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
         stream_session=stream_session,
     )
     try:
-        publish_realtime_dashboard_refreshes(camera.id)
+        publish_realtime_dashboard_refreshes(camera_id)
     except Exception:
-        LOGGER.exception("Failed to publish realtime dashboard refresh for started camera %s", camera.id)
+        LOGGER.exception("Failed to publish realtime dashboard refresh for started camera %s", camera_id)
     return stream_session
 
 
@@ -220,8 +219,8 @@ def stop_stream_session(db: Session, camera_id: int) -> StreamSession:
     if stream_session is None:
         raise ValueError(f"Camera {camera_id} has no active stream session")
 
-    had_active_runtime = runtime_manager.has_active_session(camera.id)
-    runtime_manager.stop_session(camera.id)
+    had_active_runtime = runtime_manager.has_active_session(camera_id)
+    runtime_manager.stop_session(camera_id)
     _collapse_active_stream_sessions(db, camera, keep_active=False)
     db.commit()
     db.refresh(stream_session)
@@ -232,7 +231,7 @@ def stop_stream_session(db: Session, camera_id: int) -> StreamSession:
     db.refresh(stream_session)
     if not had_active_runtime:
         try:
-            publish_realtime_dashboard_refreshes(camera.id)
+            publish_realtime_dashboard_refreshes(camera_id)
         except Exception:
-            LOGGER.exception("Failed to publish realtime dashboard refresh for stopped camera %s", camera.id)
+            LOGGER.exception("Failed to publish realtime dashboard refresh for stopped camera %s", camera_id)
     return stream_session
