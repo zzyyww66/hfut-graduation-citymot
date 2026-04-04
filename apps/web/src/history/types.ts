@@ -105,6 +105,7 @@ export type HistoryResultVersionOption = {
   display_name: string;
   availability_state: HistoryResultVersionAvailabilityState;
   is_selectable: boolean;
+  is_active_monitoring_version: boolean;
   selected: boolean;
 };
 
@@ -137,6 +138,8 @@ export type HistoryWorkspaceSnapshot = {
     primary_camera_name: string;
     result_version_id: number | null;
     result_version_slug: string | null;
+    active_monitoring_result_version_id: number | null;
+    active_monitoring_result_version_slug: string | null;
     alignment_warning_count_total: number;
     notes: string[];
   };

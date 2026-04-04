@@ -52,6 +52,16 @@ type StreamSession = {
   reconnect_backoff_seconds: number;
   normalized_source: Record<string, unknown>;
   last_error: string | null;
+  analysis_state?:
+    | "ready_with_overlay"
+    | "starting_analysis"
+    | "video_only_degraded"
+    | "stopped";
+  analysis_origin?: string | null;
+  active_result_version_id?: number | null;
+  active_analysis_job_id?: number | null;
+  analysis_failure_stage?: string | null;
+  analysis_failure_reason?: string | null;
   started_at: string;
   last_heartbeat_at: string | null;
   stopped_at: string | null;
@@ -652,9 +662,9 @@ describe("DevicesPage", () => {
     expect(
       screen.getByRole("button", { name: "Start session for Yard Overview" }),
     ).toBeInTheDocument();
-    const northGateCard = screen
-      .getByRole("button", { name: "Stop session for North Gate" })
-      .closest("li");
+    const northGateCard = (
+      await screen.findByRole("button", { name: "Stop session for North Gate" })
+    ).closest("li");
     const yardOverviewCard = screen
       .getByRole("button", { name: "Start session for Yard Overview" })
       .closest("li");
@@ -665,6 +675,63 @@ describe("DevicesPage", () => {
     expect(within(northGateCard!).getByText("healthy")).toBeInTheDocument();
     expect(within(northGateCard!).getByText("2026-03-28T08:15:05Z")).toBeInTheDocument();
     expect(within(yardOverviewCard!).getByText("Yard Overview")).toBeInTheDocument();
+  });
+
+  test("shows startup analysis state on the devices page", async () => {
+    createDevicesFetchMock({
+      cameras: [
+        {
+          id: 7,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: null,
+          source_type: "rtsp",
+          source_uri: "rtsp://north-gate/live",
+          status: "running",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-28T08:05:00Z",
+        },
+      ],
+      streamSessions: [
+        {
+          id: 21,
+          camera_id: 7,
+          status: "running",
+          health_state: "healthy",
+          reconnect_attempts: 0,
+          reconnect_backoff_seconds: 15,
+          normalized_source: { resolved_uri: "rtsp://north-gate/live" },
+          last_error: null,
+          analysis_state: "starting_analysis",
+          analysis_origin: "auto_startup",
+          active_result_version_id: 12,
+          active_analysis_job_id: 44,
+          analysis_failure_stage: null,
+          analysis_failure_reason: null,
+          started_at: "2026-03-28T08:15:00Z",
+          last_heartbeat_at: "2026-03-28T08:15:05Z",
+          stopped_at: null,
+        },
+      ],
+    });
+
+    renderAppAtDevices(createSession());
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
+    ).toBeInTheDocument();
+
+    const stopSessionButton = await screen.findByRole("button", {
+      name: "Stop session for North Gate",
+    });
+    const northGateCard = stopSessionButton.closest("li");
+
+    expect(northGateCard).not.toBeNull();
+    expect(within(northGateCard!).getByText("Analysis in progress")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("auto startup")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("44")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("12")).toBeInTheDocument();
   });
 
   test("renders per-camera recording health and recent segments for the selected camera", async () => {

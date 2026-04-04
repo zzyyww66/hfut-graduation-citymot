@@ -9,6 +9,7 @@ import {
 } from "../realtime/realtimeApi";
 import { connectRealtimeSocket } from "../realtime/realtimeSocket";
 import type {
+  RealtimeAnalysisState,
   RealtimeChannelSummary,
   RealtimeDashboardSnapshot,
   RealtimeEvent,
@@ -16,6 +17,7 @@ import type {
   RealtimeFocusUpdate,
   RealtimeMediaDescriptor,
   RealtimeOverlay,
+  RealtimeOverlayStatus,
   RealtimeOverlayWindow,
   RealtimeSocketMessage,
 } from "../realtime/types";
@@ -40,6 +42,21 @@ function formatStatusValue(value: string | null | undefined) {
   }
 
   return value.replace(/[_-]+/g, " ");
+}
+
+function formatAnalysisStateLabel(value: RealtimeAnalysisState | null | undefined) {
+  switch (value) {
+    case "ready_with_overlay":
+      return "Overlay ready";
+    case "starting_analysis":
+      return "Analysis in progress";
+    case "video_only_degraded":
+      return "Video only degraded";
+    case "stopped":
+      return "Stopped";
+    default:
+      return "Unavailable";
+  }
 }
 
 function formatTimestamp(timestamp: string | null | undefined) {
@@ -1044,6 +1061,15 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     activeCameraId === null
       ? null
       : overlayWindowEndMsByCameraRef.current[activeCameraId] ?? null;
+  const activeOverlayStatus: RealtimeOverlayStatus =
+    activeChannel?.overlay_status ?? "no_active_result_version";
+  const activeOverlayStatusReason =
+    activeChannel?.overlay_status_reason ??
+    "No active monitoring result is bound to this camera.";
+  const effectiveActiveOverlay = activeOverlayStatus === "ready" ? activeOverlay : null;
+  const effectiveLatestOverlayFrame = getLatestOverlayFrame(effectiveActiveOverlay);
+  const effectiveLatestTrackCount = effectiveLatestOverlayFrame?.tracks.length ?? 0;
+  const effectiveLatestDetectionCount = effectiveLatestOverlayFrame?.detections.length ?? 0;
 
   function renderDetailStack(
     sectionId: string,
@@ -1160,8 +1186,16 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
               </div>
               <div>
+                <dt>Analysis</dt>
+                <dd>{formatAnalysisStateLabel(activeChannel?.analysis_state)}</dd>
+              </div>
+              <div>
+                <dt>Overlay</dt>
+                <dd>{formatStatusValue(activeOverlayStatus)}</dd>
+              </div>
+              <div>
                 <dt>Latest overlay frame</dt>
-                <dd>{formatTimestamp(latestOverlayFrame?.absolute_timestamp)}</dd>
+                <dd>{formatTimestamp(effectiveLatestOverlayFrame?.absolute_timestamp)}</dd>
               </div>
               <div>
                 <dt>Focus reason</dt>
@@ -1401,7 +1435,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   </div>
                   <div>
                     <dt>Track load</dt>
-                    <dd>{latestTrackCount}</dd>
+                    <dd>{effectiveLatestTrackCount}</dd>
                   </div>
                 </dl>
               </div>
@@ -1427,11 +1461,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   }}
                   playsInline
                 />
-                {activeOverlay === null ? null : (
+                {effectiveActiveOverlay === null ? null : (
                   <RealtimeOverlayLayer
                     ariaLabel="Primary overlay layer"
                     className="primary-stage__overlay"
-                    overlay={activeOverlay}
+                    overlay={effectiveActiveOverlay}
                   />
                 )}
 
@@ -1446,20 +1480,29 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   </div>
                   <div>
                     <p className="primary-stage__hud-label">Detections</p>
-                    <p className="primary-stage__hud-value">{latestDetectionCount}</p>
+                    <p className="primary-stage__hud-value">{effectiveLatestDetectionCount}</p>
                   </div>
                   <div>
                     <p className="primary-stage__hud-label">Tracks</p>
-                    <p className="primary-stage__hud-value">{latestTrackCount}</p>
+                    <p className="primary-stage__hud-value">{effectiveLatestTrackCount}</p>
                   </div>
                   <div>
                     <p className="primary-stage__hud-label">Alignment warnings</p>
                     <p className="primary-stage__hud-value">
-                      {activeOverlay?.alignment_warning_count_total ?? 0}
+                      {effectiveActiveOverlay?.alignment_warning_count_total ?? 0}
                     </p>
                   </div>
                 </div>
               </div>
+
+              {activeOverlayStatus !== "ready" ? (
+                <p
+                  className="primary-stage__status"
+                  role={activeOverlayStatus === "analysis_failed" ? "alert" : "status"}
+                >
+                  {activeOverlayStatusReason}
+                </p>
+              ) : null}
 
               {activeOverlayError === null ? null : (
                 <p className="primary-stage__status" role="alert">

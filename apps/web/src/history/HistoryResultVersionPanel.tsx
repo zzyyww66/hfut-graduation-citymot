@@ -7,8 +7,12 @@ type HistoryResultVersionPanelProps = {
   onChange: (resultVersionId: number) => void;
 };
 
+function formatOptionRoleLabel(option: HistoryResultVersionOption) {
+  return option.is_active_monitoring_version ? "Active monitoring" : "Manual alternate";
+}
+
 function formatOptionLabel(option: HistoryResultVersionOption) {
-  return `${option.display_name} [${option.availability_state}]`;
+  return `${option.display_name} (${formatOptionRoleLabel(option)}) [${option.availability_state}]`;
 }
 
 export function HistoryResultVersionPanel({
@@ -70,6 +74,9 @@ export function HistoryResultVersionPanel({
                 <div className="history-phase8-panel__list-meta">
                   <span className="history-phase8-panel__badge">
                     {option.source_type}
+                  </span>
+                  <span className="history-phase8-panel__badge">
+                    {formatOptionRoleLabel(option)}
                   </span>
                   <span className="history-phase8-panel__badge history-phase8-panel__badge--state">
                     {option.availability_state}

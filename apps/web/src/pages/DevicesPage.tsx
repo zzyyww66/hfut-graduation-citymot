@@ -95,6 +95,39 @@ function formatHeartbeat(value: string | null | undefined) {
   return value ?? "Not started";
 }
 
+function formatAnalysisStateLabel(
+  value: StreamSession["analysis_state"] | null | undefined,
+) {
+  switch (value) {
+    case "ready_with_overlay":
+      return "Overlay ready";
+    case "starting_analysis":
+      return "Analysis in progress";
+    case "video_only_degraded":
+      return "Video only degraded";
+    case "stopped":
+      return "Stopped";
+    default:
+      return "Unavailable";
+  }
+}
+
+function formatOptionalStatusText(value: string | null | undefined) {
+  if (value === null || value === undefined || value === "") {
+    return "None";
+  }
+
+  return value.replace(/[_-]+/g, " ");
+}
+
+function formatOptionalNumericValue(value: number | null | undefined) {
+  if (value === null || value === undefined) {
+    return "None";
+  }
+
+  return String(value);
+}
+
 function upsertStreamSession(
   currentSessions: StreamSession[],
   nextSession: StreamSession,
@@ -986,6 +1019,24 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               const reconnectAttempts = operationalSession?.reconnect_attempts ?? 0;
               const runtimeSource = resolveRuntimeSource(operationalSession, camera.source_uri);
               const lastHeartbeat = formatHeartbeat(operationalSession?.last_heartbeat_at);
+              const analysisState = formatAnalysisStateLabel(
+                operationalSession?.analysis_state,
+              );
+              const analysisOrigin = formatOptionalStatusText(
+                operationalSession?.analysis_origin,
+              );
+              const activeResultVersionId = formatOptionalNumericValue(
+                operationalSession?.active_result_version_id,
+              );
+              const activeAnalysisJobId = formatOptionalNumericValue(
+                operationalSession?.active_analysis_job_id,
+              );
+              const analysisFailureStage = formatOptionalStatusText(
+                operationalSession?.analysis_failure_stage,
+              );
+              const analysisFailureReason = formatOptionalStatusText(
+                operationalSession?.analysis_failure_reason,
+              );
               const edgeNodeName =
                 camera.edge_node_id === null
                   ? "Unassigned"
@@ -1033,6 +1084,30 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                     <div>
                       <dt>Last heartbeat</dt>
                       <dd>{lastHeartbeat}</dd>
+                    </div>
+                    <div>
+                      <dt>Analysis</dt>
+                      <dd>{analysisState}</dd>
+                    </div>
+                    <div>
+                      <dt>Analysis origin</dt>
+                      <dd>{analysisOrigin}</dd>
+                    </div>
+                    <div>
+                      <dt>Active result version</dt>
+                      <dd>{activeResultVersionId}</dd>
+                    </div>
+                    <div>
+                      <dt>Active analysis job</dt>
+                      <dd>{activeAnalysisJobId}</dd>
+                    </div>
+                    <div>
+                      <dt>Failure stage</dt>
+                      <dd>{analysisFailureStage}</dd>
+                    </div>
+                    <div>
+                      <dt>Failure reason</dt>
+                      <dd>{analysisFailureReason}</dd>
                     </div>
                   </dl>
                   {camera.last_error ? (

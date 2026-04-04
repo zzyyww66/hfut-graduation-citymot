@@ -10,6 +10,12 @@ export type SessionStatus =
   | "stopped"
   | "failed";
 
+export type StreamSessionAnalysisState =
+  | "ready_with_overlay"
+  | "starting_analysis"
+  | "video_only_degraded"
+  | "stopped";
+
 export type EdgeNode = {
   id: number;
   slug: string;
@@ -71,6 +77,12 @@ export type StreamSession = {
   reconnect_backoff_seconds: number;
   normalized_source: Record<string, unknown>;
   last_error: string | null;
+  analysis_state: StreamSessionAnalysisState;
+  analysis_origin: string | null;
+  active_result_version_id: number | null;
+  active_analysis_job_id: number | null;
+  analysis_failure_stage: string | null;
+  analysis_failure_reason: string | null;
   started_at: string;
   last_heartbeat_at: string | null;
   stopped_at: string | null;

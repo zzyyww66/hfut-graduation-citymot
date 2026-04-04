@@ -195,6 +195,8 @@ function createHistoryWorkspace(
       primary_camera_name: primaryChannel.display_name,
       result_version_id: null,
       result_version_slug: null,
+      active_monitoring_result_version_id: null,
+      active_monitoring_result_version_slug: null,
       window_end: WINDOW_END,
       window_start: WINDOW_START,
     },
@@ -284,6 +286,7 @@ function createResultVersionOption(
     display_name: "Realtime",
     id: 1,
     is_selectable: true,
+    is_active_monitoring_version: false,
     selected: true,
     slug: "realtime",
     source_type: "realtime",
@@ -634,6 +637,49 @@ test("renders available result versions and refetches the workspace when a new v
     "result_version_id=2",
   );
   expect(await screen.findByText("offline-phase8-v1")).toBeInTheDocument();
+});
+
+test("shows active monitoring and manual alternate labels in the result version panel", async () => {
+  const activeMonitoringVersion = {
+    ...createResultVersionOption(),
+    is_active_monitoring_version: true,
+  } as HistoryResultVersionOption;
+  const manualAlternateVersion = {
+    ...createResultVersionOption({
+      display_name: "Offline Phase8 V1",
+      id: 2,
+      selected: false,
+      slug: "offline-phase8-v1",
+      source_type: "offline_reanalysis",
+    }),
+    is_active_monitoring_version: false,
+  } as HistoryResultVersionOption;
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          activeMonitoringVersion,
+          manualAlternateVersion,
+        ],
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          active_monitoring_result_version_id: 1,
+          active_monitoring_result_version_slug: "realtime",
+        } as HistoryWorkspaceSnapshot["detail_summary"],
+        selected_result_version: activeMonitoringVersion,
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+
+  expect(
+    await screen.findByText("Active monitoring"),
+  ).toBeInTheDocument();
+  expect(await screen.findByText("Manual alternate")).toBeInTheDocument();
 });
 
 test("changing result version in synchronized replay preserves the current camera_ids", async () => {

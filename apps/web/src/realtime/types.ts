@@ -14,6 +14,18 @@ export type RealtimeSocketEventType =
   | "overlay.updated"
   | "media.status.changed";
 
+export type RealtimeAnalysisState =
+  | "ready_with_overlay"
+  | "starting_analysis"
+  | "video_only_degraded"
+  | "stopped";
+export type RealtimeOverlayStatus =
+  | "ready"
+  | "analysis_running"
+  | "analysis_failed"
+  | "no_active_result_version"
+  | "no_result_coverage";
+
 export type RealtimeChannelSummary = {
   camera_id: number;
   camera_slug: string;
@@ -22,6 +34,14 @@ export type RealtimeChannelSummary = {
   stream_status: string;
   recording_health: string;
   result_freshness: string;
+  analysis_state: RealtimeAnalysisState;
+  overlay_status: RealtimeOverlayStatus;
+  overlay_status_reason: string;
+  analysis_origin: string | null;
+  active_result_version_id: number | null;
+  active_analysis_job_id: number | null;
+  analysis_failure_stage: string | null;
+  analysis_failure_reason: string | null;
   alert_count: number;
   latest_detection_count: number;
   latest_track_count: number;

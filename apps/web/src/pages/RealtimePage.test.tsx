@@ -121,6 +121,14 @@ function createDashboard(
       stream_status: cameraId % 5 === 0 ? "degraded" : "running",
       recording_health: cameraId % 4 === 0 ? "warning" : "healthy",
       result_freshness: cameraId % 3 === 0 ? "stale-2s" : "fresh-400ms",
+      analysis_state: "ready_with_overlay" as const,
+      overlay_status: "ready" as const,
+      overlay_status_reason: "Overlay is ready for the current monitoring session.",
+      analysis_origin: "reused_realtime",
+      active_result_version_id: 9,
+      active_analysis_job_id: null,
+      analysis_failure_stage: null,
+      analysis_failure_reason: null,
       alert_count: cameraId % 4,
       latest_detection_count: cameraId % 5,
       latest_track_count: cameraId % 4,
@@ -1526,6 +1534,76 @@ test("renders the newest overlay counts and actual secondary overlay layers", as
   expect(
     secondaryOverlayLayer.querySelectorAll('[data-overlay-kind="detection-box"]'),
   ).toHaveLength(2);
+});
+
+test("shows explicit realtime overlay status while analysis is running and when coverage is missing", async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (url.endsWith("/realtime/dashboard")) {
+      const dashboard = createDashboard(101);
+      dashboard.channels = dashboard.channels.map((channel) => {
+        if (channel.camera_id === 101) {
+          return {
+            ...channel,
+            analysis_state: "starting_analysis",
+            overlay_status: "analysis_running",
+            overlay_status_reason:
+              "Analyzing stream, overlay will appear when ready.",
+            analysis_origin: "auto_startup",
+            active_result_version_id: 12,
+            active_analysis_job_id: 44,
+          };
+        }
+
+        if (channel.camera_id === 102) {
+          return {
+            ...channel,
+            analysis_state: "ready_with_overlay",
+            overlay_status: "no_result_coverage",
+            overlay_status_reason:
+              "The active monitoring result version has no overlay coverage yet.",
+            analysis_origin: "reused_realtime",
+            active_result_version_id: 13,
+            active_analysis_job_id: null,
+          };
+        }
+
+        return channel;
+      });
+      return jsonResponse(dashboard);
+    }
+
+    if (url.endsWith("/realtime/focus")) {
+      return jsonResponse(createFocusState(101));
+    }
+
+    const overlayMatch = url.match(/\/realtime\/cameras\/(\d+)\/overlay\?/);
+    if (overlayMatch) {
+      return jsonResponse(createOverlay(Number(overlayMatch[1])));
+    }
+
+    throw new Error(`Unhandled request: ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  expect(
+    await screen.findByText("Analyzing stream, overlay will appear when ready."),
+  ).toBeInTheDocument();
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "Focus Channel 02" }),
+  );
+
+  expect(
+    await screen.findByText("The active monitoring result version has no overlay coverage yet."),
+  ).toBeInTheDocument();
 });
 
 test("isolates local media degradation to the affected channel tile", async () => {
