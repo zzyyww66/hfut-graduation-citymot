@@ -37,7 +37,6 @@ def _resolve_fixed_demo_cache_result_version(
         db,
         camera_id=camera.id,
         camera_slug=camera.slug,
-        result_version_id=candidate.id,
     )
     if package is None:
         return None

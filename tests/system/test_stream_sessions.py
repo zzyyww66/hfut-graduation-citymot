@@ -385,7 +385,7 @@ def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
         write_demo_cache_package(
             tmp_path / "runtime/demo/cache/demo-01",
             camera_slug=camera.slug,
-            materialized_from_result_version_slug=cache_version.slug,
+            materialized_from_result_version_slug="realtime-demo-01-session-42",
         )
 
         stream_session = start_stream_session(session, camera.id)
@@ -395,6 +395,146 @@ def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
         assert stream_session.analysis_origin == "demo_fixed_camera"
         assert stream_session.active_result_version_id == cache_version.id
         assert stream_session.active_analysis_job_id is None
+        assert session.scalars(select(AnalysisJob)).all() == []
+
+
+def test_start_stream_session_reuses_realtime_when_fixed_demo_cache_package_is_missing(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
+
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
+    monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    get_settings.cache_clear()
+    patch_endless_frame_loader(monkeypatch)
+    video_file = tmp_path / "demo-01-reuse-missing-package.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="reuse-missing-node", name="Reuse Missing Node", node_type="single_machine")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        fixed_cache_version = AnalysisResultVersion(
+            slug="demo-01-demo-cache",
+            source_type="realtime",
+            display_name="Demo 01 Demo Cache",
+            is_active=True,
+        )
+        reusable_version = AnalysisResultVersion(
+            slug="realtime-demo-01-session-9",
+            source_type="realtime",
+            display_name="Realtime Demo 01 Session 9",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, fixed_cache_version, reusable_version])
+        session.flush()
+
+        prior_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": str(video_file)},
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=reusable_version.id,
+            active_analysis_job_id=None,
+        )
+        session.add(prior_stream_session)
+        session.flush()
+
+        fixed_cache_batch = ResultIngestBatch(
+            analysis_result_version_id=fixed_cache_version.id,
+            camera_id=camera.id,
+            stream_session_id=prior_stream_session.id,
+            dataset_slug="demo-cache-session-missing-package-reuse",
+            batch_sequence=1,
+            payload_checksum="demo-cache-missing-package-reuse",
+            dataset_started_at=datetime.now(UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        reusable_batch = ResultIngestBatch(
+            analysis_result_version_id=reusable_version.id,
+            camera_id=camera.id,
+            stream_session_id=prior_stream_session.id,
+            dataset_slug="realtime-session-reuse",
+            batch_sequence=1,
+            payload_checksum="realtime-reuse",
+            dataset_started_at=datetime.now(UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        session.add_all([fixed_cache_batch, reusable_batch])
+        session.flush()
+        session.add_all(
+            [
+                FrameResult(
+                    analysis_result_version_id=fixed_cache_version.id,
+                    ingest_batch_id=fixed_cache_batch.id,
+                    camera_id=camera.id,
+                    stream_session_id=prior_stream_session.id,
+                    dataset_slug="demo-cache-session-missing-package-reuse",
+                    source_frame_index=1,
+                    source_timestamp_ms=0,
+                    absolute_timestamp=datetime.now(UTC),
+                    alignment_status="aligned",
+                    raw_detections=[],
+                    raw_events=[],
+                ),
+                FrameResult(
+                    analysis_result_version_id=reusable_version.id,
+                    ingest_batch_id=reusable_batch.id,
+                    camera_id=camera.id,
+                    stream_session_id=prior_stream_session.id,
+                    dataset_slug="realtime-session-reuse",
+                    source_frame_index=1,
+                    source_timestamp_ms=0,
+                    absolute_timestamp=datetime.now(UTC),
+                    alignment_status="aligned",
+                    raw_detections=[],
+                    raw_events=[],
+                ),
+            ]
+        )
+        session.commit()
+
+        next_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": str(video_file)},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add(next_stream_session)
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=next_stream_session,
+        )
+        session.refresh(next_stream_session)
+
+        assert next_stream_session.analysis_state == "ready_with_overlay"
+        assert next_stream_session.analysis_origin == "reused_realtime"
+        assert next_stream_session.active_result_version_id == reusable_version.id
+        assert next_stream_session.active_analysis_job_id is None
         assert session.scalars(select(AnalysisJob)).all() == []
 
 
@@ -488,6 +628,153 @@ def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_missin
         assert auto_job.job_type == "auto_startup"
 
 
+def test_start_stream_session_reuses_realtime_when_fixed_demo_cache_package_is_invalid(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
+
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
+    monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    get_settings.cache_clear()
+    patch_endless_frame_loader(monkeypatch)
+    video_file = tmp_path / "demo-01-reuse-invalid-package.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="reuse-invalid-node", name="Reuse Invalid Node", node_type="single_machine")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        fixed_cache_version = AnalysisResultVersion(
+            slug="demo-01-demo-cache",
+            source_type="realtime",
+            display_name="Demo 01 Demo Cache",
+            is_active=True,
+        )
+        reusable_version = AnalysisResultVersion(
+            slug="realtime-demo-01-session-10",
+            source_type="realtime",
+            display_name="Realtime Demo 01 Session 10",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, fixed_cache_version, reusable_version])
+        session.flush()
+
+        prior_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": str(video_file)},
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=reusable_version.id,
+            active_analysis_job_id=None,
+        )
+        session.add(prior_stream_session)
+        session.flush()
+
+        fixed_cache_batch = ResultIngestBatch(
+            analysis_result_version_id=fixed_cache_version.id,
+            camera_id=camera.id,
+            stream_session_id=prior_stream_session.id,
+            dataset_slug="demo-cache-session-invalid-package-reuse",
+            batch_sequence=1,
+            payload_checksum="demo-cache-invalid-package-reuse",
+            dataset_started_at=datetime.now(UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        reusable_batch = ResultIngestBatch(
+            analysis_result_version_id=reusable_version.id,
+            camera_id=camera.id,
+            stream_session_id=prior_stream_session.id,
+            dataset_slug="realtime-session-reuse-invalid",
+            batch_sequence=1,
+            payload_checksum="realtime-reuse-invalid",
+            dataset_started_at=datetime.now(UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        session.add_all([fixed_cache_batch, reusable_batch])
+        session.flush()
+        session.add_all(
+            [
+                FrameResult(
+                    analysis_result_version_id=fixed_cache_version.id,
+                    ingest_batch_id=fixed_cache_batch.id,
+                    camera_id=camera.id,
+                    stream_session_id=prior_stream_session.id,
+                    dataset_slug="demo-cache-session-invalid-package-reuse",
+                    source_frame_index=1,
+                    source_timestamp_ms=0,
+                    absolute_timestamp=datetime.now(UTC),
+                    alignment_status="aligned",
+                    raw_detections=[],
+                    raw_events=[],
+                ),
+                FrameResult(
+                    analysis_result_version_id=reusable_version.id,
+                    ingest_batch_id=reusable_batch.id,
+                    camera_id=camera.id,
+                    stream_session_id=prior_stream_session.id,
+                    dataset_slug="realtime-session-reuse-invalid",
+                    source_frame_index=1,
+                    source_timestamp_ms=0,
+                    absolute_timestamp=datetime.now(UTC),
+                    alignment_status="aligned",
+                    raw_detections=[],
+                    raw_events=[],
+                ),
+            ]
+        )
+        session.commit()
+
+        write_demo_cache_package(
+            tmp_path / "runtime/demo/cache/demo-01",
+            camera_slug=camera.slug,
+            materialized_from_result_version_slug="broken-export-session",
+            result_relpath="../outside/demo-01.jsonl",
+        )
+
+        next_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": str(video_file)},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add(next_stream_session)
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=next_stream_session,
+        )
+        session.refresh(next_stream_session)
+
+        assert next_stream_session.analysis_state == "ready_with_overlay"
+        assert next_stream_session.analysis_origin == "reused_realtime"
+        assert next_stream_session.active_result_version_id == reusable_version.id
+        assert next_stream_session.active_analysis_job_id is None
+        assert session.scalars(select(AnalysisJob)).all() == []
+
+
 def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_invalid(
     configured_db: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -569,6 +856,7 @@ def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_invali
             tmp_path / "runtime/demo/cache/demo-01",
             camera_slug=camera.slug,
             materialized_from_result_version_slug="stale-demo-cache-version",
+            result_relpath="../outside/demo-01.jsonl",
         )
 
         stream_session = start_stream_session(session, camera.id)
@@ -582,6 +870,152 @@ def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_invali
         assert stream_session.active_result_version_id != cache_version.id
         assert auto_job is not None
         assert auto_job.job_type == "auto_startup"
+
+
+def test_start_stream_session_ignores_fixed_demo_cache_for_non_demo_camera(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
+
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
+    monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    get_settings.cache_clear()
+    patch_endless_frame_loader(monkeypatch)
+    video_file = tmp_path / "lab-cam-01-non-demo.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="non-demo-node", name="Non Demo Node", node_type="single_machine")
+        camera = Camera(
+            slug="lab-cam-01",
+            name="Lab Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        fixed_cache_version = AnalysisResultVersion(
+            slug="lab-cam-01-demo-cache",
+            source_type="realtime",
+            display_name="Lab Camera 01 Demo Cache",
+            is_active=True,
+        )
+        reusable_version = AnalysisResultVersion(
+            slug="realtime-lab-cam-01-session-5",
+            source_type="realtime",
+            display_name="Realtime Lab Cam 01 Session 5",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, fixed_cache_version, reusable_version])
+        session.flush()
+
+        prior_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": str(video_file)},
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=reusable_version.id,
+            active_analysis_job_id=None,
+        )
+        session.add(prior_stream_session)
+        session.flush()
+
+        fixed_cache_batch = ResultIngestBatch(
+            analysis_result_version_id=fixed_cache_version.id,
+            camera_id=camera.id,
+            stream_session_id=prior_stream_session.id,
+            dataset_slug="lab-cam-fixed-cache",
+            batch_sequence=1,
+            payload_checksum="lab-cam-fixed-cache",
+            dataset_started_at=datetime.now(UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        reusable_batch = ResultIngestBatch(
+            analysis_result_version_id=reusable_version.id,
+            camera_id=camera.id,
+            stream_session_id=prior_stream_session.id,
+            dataset_slug="lab-cam-realtime",
+            batch_sequence=1,
+            payload_checksum="lab-cam-realtime",
+            dataset_started_at=datetime.now(UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        session.add_all([fixed_cache_batch, reusable_batch])
+        session.flush()
+        session.add_all(
+            [
+                FrameResult(
+                    analysis_result_version_id=fixed_cache_version.id,
+                    ingest_batch_id=fixed_cache_batch.id,
+                    camera_id=camera.id,
+                    stream_session_id=prior_stream_session.id,
+                    dataset_slug="lab-cam-fixed-cache",
+                    source_frame_index=1,
+                    source_timestamp_ms=0,
+                    absolute_timestamp=datetime.now(UTC),
+                    alignment_status="aligned",
+                    raw_detections=[],
+                    raw_events=[],
+                ),
+                FrameResult(
+                    analysis_result_version_id=reusable_version.id,
+                    ingest_batch_id=reusable_batch.id,
+                    camera_id=camera.id,
+                    stream_session_id=prior_stream_session.id,
+                    dataset_slug="lab-cam-realtime",
+                    source_frame_index=1,
+                    source_timestamp_ms=0,
+                    absolute_timestamp=datetime.now(UTC),
+                    alignment_status="aligned",
+                    raw_detections=[],
+                    raw_events=[],
+                ),
+            ]
+        )
+        session.commit()
+
+        write_demo_cache_package(
+            tmp_path / "runtime/demo/cache/lab-cam-01",
+            camera_slug=camera.slug,
+            materialized_from_result_version_slug="realtime-lab-cam-01-session-1",
+        )
+
+        next_stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": str(video_file)},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add(next_stream_session)
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=next_stream_session,
+        )
+        session.refresh(next_stream_session)
+
+        assert next_stream_session.analysis_state == "ready_with_overlay"
+        assert next_stream_session.analysis_origin == "reused_realtime"
+        assert next_stream_session.active_result_version_id == reusable_version.id
+        assert next_stream_session.active_analysis_job_id is None
+        assert session.scalars(select(AnalysisJob)).all() == []
 
 
 def test_start_stream_session_skips_empty_fixed_demo_cache_and_queues_auto_job(
