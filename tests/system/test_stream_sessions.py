@@ -451,6 +451,81 @@ def test_bootstrap_stream_session_analysis_reuses_existing_queued_or_processing_
         assert len(session.scalars(select(AnalysisJob).where(AnalysisJob.primary_camera_id == camera.id)).all()) == 1
 
 
+def test_bootstrap_stream_session_analysis_retry_after_terminal_auto_startup_job_creates_fresh_job(
+    configured_db: str,
+) -> None:
+    del configured_db
+    from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="retry-node", name="Retry Node", node_type="single_machine")
+        camera = Camera(
+            slug="realtime-demo-01",
+            name="Realtime Demo 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/5.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/5.mp4"},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+        first_job = session.get(AnalysisJob, stream_session.active_analysis_job_id)
+        assert first_job is not None
+        first_version = session.get(AnalysisResultVersion, first_job.target_result_version_id)
+        assert first_version is not None
+
+        first_job.status = "failed"
+        first_job.failure_reason = "worker crashed"
+        first_job.failure_stage = "bootstrap"
+        first_job.finished_at = datetime.now(UTC)
+        stream_session.analysis_state = "stopped"
+        stream_session.analysis_origin = None
+        stream_session.active_result_version_id = None
+        stream_session.active_analysis_job_id = None
+        session.add_all([first_job, stream_session])
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+        retry_job = session.get(AnalysisJob, stream_session.active_analysis_job_id)
+        assert retry_job is not None
+        retry_version = session.get(AnalysisResultVersion, retry_job.target_result_version_id)
+        assert retry_version is not None
+
+        assert stream_session.analysis_state == "starting_analysis"
+        assert stream_session.analysis_origin == "auto_startup"
+        assert retry_job.id != first_job.id
+        assert retry_job.status == "queued"
+        assert retry_job.requested_note == f"auto_startup:{stream_session.id}"
+        assert retry_job.target_result_version_id != first_job.target_result_version_id
+        assert retry_version.slug != first_version.slug
+        assert stream_session.analysis_failure_stage is None
+        assert stream_session.analysis_failure_reason is None
+        assert len(session.scalars(select(AnalysisJob).where(AnalysisJob.requested_note == retry_job.requested_note)).all()) == 2
+
+
 def test_start_stream_session_marks_video_only_degraded_when_bootstrap_job_creation_fails(
     configured_db: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -487,6 +562,80 @@ def test_start_stream_session_marks_video_only_degraded_when_bootstrap_job_creat
         assert stream_session.active_analysis_job_id is None
         assert stream_session.analysis_failure_stage == "bootstrap"
         assert "bootstrap failed" in (stream_session.analysis_failure_reason or "")
+
+
+def test_bootstrap_stream_session_analysis_rolls_back_auto_startup_job_when_binding_commit_fails(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del configured_db
+    import apps.api.analysis.bootstrap as bootstrap_module
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="rollback-node", name="Rollback Node", node_type="single_machine")
+        camera = Camera(
+            slug="rollback-cam-01",
+            name="Rollback Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/6.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/6.mp4"},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+
+        original_create_auto_startup_analysis_job = bootstrap_module.create_auto_startup_analysis_job
+        original_commit = session.commit
+        fail_binding_commit = {"armed": False}
+
+        def create_auto_startup_analysis_job_and_fail_commit(*args, **kwargs):
+            job = original_create_auto_startup_analysis_job(*args, **kwargs)
+            fail_binding_commit["armed"] = True
+            return job
+
+        def flaky_commit() -> None:
+            if fail_binding_commit["armed"]:
+                fail_binding_commit["armed"] = False
+                raise RuntimeError("binding commit failed")
+            original_commit()
+
+        monkeypatch.setattr(
+            bootstrap_module,
+            "create_auto_startup_analysis_job",
+            create_auto_startup_analysis_job_and_fail_commit,
+        )
+        monkeypatch.setattr(session, "commit", flaky_commit)
+
+        stream_session = bootstrap_module.bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+
+        assert stream_session.analysis_state == "video_only_degraded"
+        assert stream_session.analysis_origin == "bootstrap_failed"
+        assert stream_session.active_result_version_id is None
+        assert stream_session.active_analysis_job_id is None
+        assert stream_session.analysis_failure_stage == "bootstrap"
+        assert "binding commit failed" in (stream_session.analysis_failure_reason or "")
+        assert session.scalars(
+            select(AnalysisJob).where(AnalysisJob.requested_note == f"auto_startup:{stream_session.id}")
+        ).all() == []
+        assert session.scalars(
+            select(AnalysisResultVersion).where(AnalysisResultVersion.slug.like("realtime-rollback-cam-01%"))
+        ).all() == []
 
 
 def test_start_stream_session_returns_degraded_session_when_auto_startup_creation_hits_real_db_error(
@@ -527,6 +676,57 @@ def test_start_stream_session_returns_degraded_session_when_auto_startup_creatio
         assert stream_session.active_analysis_job_id is None
         assert stream_session.analysis_failure_stage == "bootstrap"
         assert "analysis_result_versions.slug" in (stream_session.analysis_failure_reason or "")
+
+
+def test_bootstrap_stream_session_analysis_uses_length_safe_result_version_slug_for_long_camera_slug(
+    configured_db: str,
+) -> None:
+    del configured_db
+    from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
+
+    long_camera_slug = f"cam-{'x' * 46}"
+    assert len(long_camera_slug) == 50
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="long-slug-node", name="Long Slug Node", node_type="single_machine")
+        camera = Camera(
+            slug=long_camera_slug,
+            name="Long Slug Camera",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/7.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/7.mp4"},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+        auto_job = session.get(AnalysisJob, stream_session.active_analysis_job_id)
+        assert auto_job is not None
+        result_version = session.get(AnalysisResultVersion, auto_job.target_result_version_id)
+        assert result_version is not None
+
+        assert stream_session.analysis_state == "starting_analysis"
+        assert stream_session.analysis_origin == "auto_startup"
+        assert len(result_version.slug) <= 64
+        assert result_version.slug.startswith("realtime-")
+        assert f"session-{stream_session.id}" in result_version.slug
 
 
 def test_start_repairs_duplicate_active_sessions(configured_db: str, tmp_path: Path) -> None:

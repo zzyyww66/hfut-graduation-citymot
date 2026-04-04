@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import asc, desc, exists, select
+from sqlalchemy import asc, desc, exists, func, select
 from sqlalchemy.orm import Session
 
 from apps.api.analysis.schemas import (
@@ -20,6 +20,8 @@ from apps.api.db.models import (
     StreamSession,
 )
 from apps.api.recordings.service import list_recording_segments
+
+AUTO_STARTUP_RESULT_VERSION_SLUG_MAX_LENGTH = 64
 
 
 def _require_recording_coverage(
@@ -143,11 +145,29 @@ def create_auto_startup_analysis_job(
     if existing_job is not None:
         return _job_to_read(db, existing_job)
 
+    attempt_number = (
+        db.scalar(
+            select(func.count(AnalysisJob.id)).where(
+                AnalysisJob.primary_camera_id == camera_id,
+                AnalysisJob.job_type == "auto_startup",
+                AnalysisJob.requested_note == requested_note,
+            )
+        )
+        or 0
+    ) + 1
     anchor_at = datetime.now(UTC)
+    target_version_slug = _build_auto_startup_result_version_slug(
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        attempt_number=attempt_number,
+    )
+    target_version_display_name = f"Realtime {camera_slug} session {stream_session_id}"
+    if attempt_number > 1:
+        target_version_display_name = f"{target_version_display_name} retry {attempt_number}"
     target_version = AnalysisResultVersion(
-        slug=f"realtime-{camera_slug}-session-{stream_session_id}",
+        slug=target_version_slug,
         source_type="realtime",
-        display_name=f"Realtime {camera_slug} session {stream_session_id}",
+        display_name=target_version_display_name,
         is_active=True,
     )
     db.add(target_version)
@@ -170,9 +190,27 @@ def create_auto_startup_analysis_job(
         failure_stage=None,
     )
     db.add(job)
-    db.commit()
-    db.refresh(job)
+    db.flush()
     return _job_to_read(db, job)
+
+
+def _build_auto_startup_result_version_slug(
+    *,
+    camera_slug: str,
+    stream_session_id: int,
+    attempt_number: int,
+) -> str:
+    retry_suffix = f"-retry-{attempt_number}" if attempt_number > 1 else ""
+    session_suffix = f"-session-{stream_session_id}{retry_suffix}"
+    max_camera_slug_length = (
+        AUTO_STARTUP_RESULT_VERSION_SLUG_MAX_LENGTH - len("realtime-") - len(session_suffix)
+    )
+    truncated_camera_slug = camera_slug[: max(max_camera_slug_length, 0)].rstrip("-")
+    if not truncated_camera_slug:
+        truncated_camera_slug = camera_slug[: max(max_camera_slug_length, 0)]
+    if truncated_camera_slug:
+        return f"realtime-{truncated_camera_slug}{session_suffix}"
+    return f"realtime{session_suffix}"
 
 
 def list_analysis_jobs(db: Session, *, user_id: int, limit: int = 20) -> list[AnalysisJobRead]:
