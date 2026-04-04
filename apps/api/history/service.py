@@ -6,7 +6,7 @@ from pathlib import Path
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, FrameResult, RecordingSegment
+from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, FrameResult, RecordingSegment, StreamSession
 from apps.api.devices.service import list_cameras
 from apps.api.history.schemas import (
     HistoryAnalysisJobSummaryRead,
@@ -24,7 +24,6 @@ from apps.api.history.tickets import history_media_ticket_expires_at, issue_hist
 from apps.api.recordings.service import build_recording_gaps, ensure_camera_exists, list_recording_segments
 from apps.api.results.schemas import ResultCoverageRead, ResultOverlayRead
 from apps.api.results.service import (
-    _active_stream_session_result_version_id,
     list_analysis_result_versions,
     query_camera_result_coverage,
     query_camera_result_overlay,
@@ -335,6 +334,24 @@ def _build_media_descriptor(
     )
 
 
+def _active_monitoring_result_version_id(
+    db: Session,
+    *,
+    camera_id: int,
+) -> int | None:
+    active_session = db.scalar(
+        select(StreamSession)
+        .where(
+            StreamSession.camera_id == camera_id,
+            StreamSession.stopped_at.is_(None),
+        )
+        .order_by(desc(StreamSession.started_at), desc(StreamSession.id))
+    )
+    if active_session is None or active_session.active_result_version_id is None:
+        return None
+    return int(active_session.active_result_version_id)
+
+
 def build_history_workspace(
     db: Session,
     *,
@@ -351,7 +368,7 @@ def build_history_workspace(
         camera_ids=camera_ids,
         primary_camera_id=primary_camera_id,
     )
-    active_monitoring_result_version_id = _active_stream_session_result_version_id(
+    active_monitoring_result_version_id = _active_monitoring_result_version_id(
         db,
         camera_id=primary_camera.id,
     )
