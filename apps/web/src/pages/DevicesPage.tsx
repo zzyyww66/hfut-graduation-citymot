@@ -150,6 +150,23 @@ function resolveSelectedCameraId(
   return nextCameras[0]?.id ?? null;
 }
 
+function parseSessionTimestamp(value: string | null | undefined) {
+  if (value === null || value === undefined) {
+    return Number.NEGATIVE_INFINITY;
+  }
+
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+function getSessionRecencyScore(session: StreamSession) {
+  return Math.max(
+    parseSessionTimestamp(session.stopped_at),
+    parseSessionTimestamp(session.last_heartbeat_at),
+    parseSessionTimestamp(session.started_at),
+  );
+}
+
 function createRecentRecordingQueryRange(anchorTimestamp: string | null | undefined) {
   const endDate = anchorTimestamp ? new Date(anchorTimestamp) : new Date();
   const normalizedEndDate = Number.isNaN(endDate.getTime()) ? new Date() : endDate;
@@ -374,7 +391,11 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
     const entries = new Map<number, StreamSession>();
 
     for (const session of streamSessions) {
-      if (!entries.has(session.camera_id)) {
+      const currentSession = entries.get(session.camera_id);
+      if (
+        currentSession === undefined ||
+        getSessionRecencyScore(session) > getSessionRecencyScore(currentSession)
+      ) {
         entries.set(session.camera_id, session);
       }
     }
@@ -1020,22 +1041,22 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               const runtimeSource = resolveRuntimeSource(operationalSession, camera.source_uri);
               const lastHeartbeat = formatHeartbeat(operationalSession?.last_heartbeat_at);
               const analysisState = formatAnalysisStateLabel(
-                operationalSession?.analysis_state,
+                currentSession?.analysis_state,
               );
               const analysisOrigin = formatOptionalStatusText(
-                operationalSession?.analysis_origin,
+                currentSession?.analysis_origin,
               );
               const activeResultVersionId = formatOptionalNumericValue(
-                operationalSession?.active_result_version_id,
+                currentSession?.active_result_version_id,
               );
               const activeAnalysisJobId = formatOptionalNumericValue(
-                operationalSession?.active_analysis_job_id,
+                currentSession?.active_analysis_job_id,
               );
               const analysisFailureStage = formatOptionalStatusText(
-                operationalSession?.analysis_failure_stage,
+                currentSession?.analysis_failure_stage,
               );
               const analysisFailureReason = formatOptionalStatusText(
-                operationalSession?.analysis_failure_reason,
+                currentSession?.analysis_failure_reason,
               );
               const edgeNodeName =
                 camera.edge_node_id === null

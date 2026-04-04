@@ -1528,15 +1528,18 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 const isTileMediaDegraded =
                   tileMediaFailureKey !== null &&
                   mediaFailures[tileMediaFailureKey] === true;
+                const isSecondaryOverlayReady = channel.overlay_status === "ready";
                 const secondaryOverlay =
                   overlaysByCameraId[channel.camera_id] ?? null;
+                const effectiveSecondaryOverlay =
+                  isSecondaryOverlayReady ? secondaryOverlay : null;
                 const latestTrackSummary = formatSummaryCount(
-                  channel.latest_track_count,
+                  isSecondaryOverlayReady ? channel.latest_track_count : 0,
                   "track",
                   "tracks",
                 );
                 const latestDetectionSummary = formatSummaryCount(
-                  channel.latest_detection_count,
+                  isSecondaryOverlayReady ? channel.latest_detection_count : 0,
                   "detection",
                   "detections",
                 );
@@ -1570,11 +1573,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                         }}
                         playsInline
                       />
-                      {secondaryOverlay === null ? null : (
+                      {effectiveSecondaryOverlay === null ? null : (
                         <RealtimeOverlayLayer
                           ariaLabel={`Secondary overlay layer ${channel.display_name}`}
                           className="primary-stage__overlay"
-                          overlay={secondaryOverlay}
+                          overlay={effectiveSecondaryOverlay}
                         />
                       )}
                     </div>
@@ -1592,7 +1595,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                         <span className="secondary-tile__summary-item">
                           {latestDetectionSummary}
                         </span>
-                        {channel.focus_recommended ? (
+                        {isSecondaryOverlayReady && channel.focus_recommended ? (
                           <span className="secondary-tile__summary-hint">
                             Focus recommended
                           </span>
@@ -1601,6 +1604,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                       {isTileMediaDegraded ? (
                         <span className="secondary-tile__status">
                           Playback degraded
+                        </span>
+                      ) : null}
+                      {channel.overlay_status !== "ready" ? (
+                        <span className="secondary-tile__status">
+                          {channel.overlay_status_reason}
                         </span>
                       ) : null}
                     </div>

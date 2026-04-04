@@ -734,6 +734,84 @@ describe("DevicesPage", () => {
     expect(within(northGateCard!).getByText("12")).toBeInTheDocument();
   });
 
+  test("shows explicit stopped-session analysis metadata on the devices page", async () => {
+    createDevicesFetchMock({
+      cameras: [
+        {
+          id: 7,
+          slug: "north-gate",
+          name: "North Gate",
+          edge_node_id: null,
+          source_type: "rtsp",
+          source_uri: "rtsp://north-gate/live",
+          status: "stopped",
+          last_error: null,
+          config: null,
+          created_at: "2026-03-28T08:05:00Z",
+        },
+      ],
+      streamSessions: [
+        {
+          id: 21,
+          camera_id: 7,
+          status: "stopped",
+          health_state: "healthy",
+          reconnect_attempts: 0,
+          reconnect_backoff_seconds: 15,
+          normalized_source: { resolved_uri: "rtsp://north-gate/live" },
+          last_error: null,
+          analysis_state: "ready_with_overlay",
+          analysis_origin: "reused_realtime",
+          active_result_version_id: 8,
+          active_analysis_job_id: null,
+          analysis_failure_stage: null,
+          analysis_failure_reason: null,
+          started_at: "2026-03-28T07:45:00Z",
+          last_heartbeat_at: "2026-03-28T08:05:00Z",
+          stopped_at: "2026-03-28T08:05:10Z",
+        },
+        {
+          id: 22,
+          camera_id: 7,
+          status: "stopped",
+          health_state: "healthy",
+          reconnect_attempts: 0,
+          reconnect_backoff_seconds: 15,
+          normalized_source: { resolved_uri: "rtsp://north-gate/live" },
+          last_error: null,
+          analysis_state: "stopped",
+          analysis_origin: "auto_startup",
+          active_result_version_id: 12,
+          active_analysis_job_id: null,
+          analysis_failure_stage: "stream_stopped",
+          analysis_failure_reason: "Stream session ended cleanly.",
+          started_at: "2026-03-28T08:15:00Z",
+          last_heartbeat_at: "2026-03-28T08:45:00Z",
+          stopped_at: "2026-03-28T08:45:10Z",
+        },
+      ],
+    });
+
+    renderAppAtDevices(createSession());
+
+    const startSessionButton = await screen.findByRole("button", {
+      name: "Start session for North Gate",
+    });
+    const northGateCard = startSessionButton.closest("li");
+
+    expect(northGateCard).not.toBeNull();
+    expect(within(northGateCard!).getByText("Stopped")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("auto startup")).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("stream stopped")).toBeInTheDocument();
+    expect(
+      within(northGateCard!).getByText("Stream session ended cleanly."),
+    ).toBeInTheDocument();
+    expect(within(northGateCard!).getByText("12")).toBeInTheDocument();
+    expect(within(northGateCard!).queryByText("Overlay ready")).not.toBeInTheDocument();
+    expect(within(northGateCard!).queryByText("reused realtime")).not.toBeInTheDocument();
+    expect(within(northGateCard!).queryByText("8")).not.toBeInTheDocument();
+  });
+
   test("renders per-camera recording health and recent segments for the selected camera", async () => {
     const { state } = createDevicesFetchMock({
       cameras: [

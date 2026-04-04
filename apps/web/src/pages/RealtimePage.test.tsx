@@ -1537,7 +1537,7 @@ test("renders the newest overlay counts and actual secondary overlay layers", as
 });
 
 test("shows explicit realtime overlay status while analysis is running and when coverage is missing", async () => {
-  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input.toString();
 
     if (url === "/citymot-runtime.json") {
@@ -1570,6 +1570,9 @@ test("shows explicit realtime overlay status while analysis is running and when 
             analysis_origin: "reused_realtime",
             active_result_version_id: 13,
             active_analysis_job_id: null,
+            focus_recommended: true,
+            latest_detection_count: 7,
+            latest_track_count: 6,
           };
         }
 
@@ -1579,7 +1582,19 @@ test("shows explicit realtime overlay status while analysis is running and when 
     }
 
     if (url.endsWith("/realtime/focus")) {
-      return jsonResponse(createFocusState(101));
+      const payload = JSON.parse(String(init?.body ?? "{}")) as {
+        auto_follow_enabled: boolean;
+        camera_id?: number | null;
+        mode: RealtimeFocusState["mode"];
+      };
+
+      return jsonResponse(
+        createFocusState(payload.camera_id ?? 101, {
+          auto_follow_enabled: payload.auto_follow_enabled,
+          camera_id: payload.camera_id ?? 101,
+          mode: payload.mode,
+        }),
+      );
     }
 
     const overlayMatch = url.match(/\/realtime\/cameras\/(\d+)\/overlay\?/);
@@ -1597,12 +1612,41 @@ test("shows explicit realtime overlay status while analysis is running and when 
     await screen.findByText("Analyzing stream, overlay will appear when ready."),
   ).toBeInTheDocument();
 
+  const analysisRunningSecondaryTile = screen.getByRole("button", {
+    name: "Promote Channel 02 to primary analysis",
+  });
+
+  expect(
+    within(analysisRunningSecondaryTile).queryByLabelText(
+      "Secondary overlay layer Channel 02",
+    ),
+  ).not.toBeInTheDocument();
+  expect(within(analysisRunningSecondaryTile).getByText("0 tracks")).toBeInTheDocument();
+  expect(within(analysisRunningSecondaryTile).getByText("0 detections")).toBeInTheDocument();
+  expect(
+    within(analysisRunningSecondaryTile).queryByText("Focus recommended"),
+  ).not.toBeInTheDocument();
+  expect(
+    within(analysisRunningSecondaryTile).getByText(
+      "The active monitoring result version has no overlay coverage yet.",
+    ),
+  ).toBeInTheDocument();
+
   fireEvent.click(
     screen.getByRole("button", { name: "Focus Channel 02" }),
   );
 
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary analysis video")).toHaveAttribute(
+      "data-camera-id",
+      "102",
+    );
+  });
+
   expect(
-    await screen.findByText("The active monitoring result version has no overlay coverage yet."),
+    within(screen.getByRole("region", { name: "Main analysis workspace" })).getByText(
+      "The active monitoring result version has no overlay coverage yet.",
+    ),
   ).toBeInTheDocument();
 });
 
