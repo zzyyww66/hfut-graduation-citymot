@@ -10,6 +10,7 @@ from sqlalchemy import asc, select
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import (
+    AnalysisJob,
     AnalysisResultVersion,
     Camera,
     FrameResult,
@@ -267,3 +268,41 @@ def materialize_demo_cache_package(
         raise ValueError(f"Materialized demo cache for {camera.slug} did not validate")
 
     return package.package_root
+
+
+def publish_auto_startup_demo_cache(db: Session, *, job_id: int) -> bool:
+    job = db.get(AnalysisJob, job_id)
+    if job is None or job.job_type != "auto_startup" or job.status != "succeeded":
+        return False
+    if job.primary_camera_id is None or job.target_result_version_id is None:
+        return False
+
+    camera = db.get(Camera, job.primary_camera_id)
+    target_version = db.get(AnalysisResultVersion, job.target_result_version_id)
+    if camera is None or target_version is None:
+        return False
+    if not is_demo_cache_eligible(camera_slug=camera.slug):
+        return False
+
+    canonical_slug = canonical_demo_cache_slug(camera.slug)
+    existing_canonical_version = db.scalar(
+        select(AnalysisResultVersion)
+        .where(AnalysisResultVersion.slug == canonical_slug)
+        .order_by(AnalysisResultVersion.id.desc())
+    )
+    if existing_canonical_version is not None and existing_canonical_version.id != target_version.id:
+        return False
+    if target_version.slug == canonical_slug:
+        return False
+
+    materialize_demo_cache_package(
+        db,
+        camera_id=camera.id,
+        result_version_id=target_version.id,
+    )
+
+    target_version.slug = canonical_slug
+    target_version.display_name = f"{camera.name} Demo Cache"
+    db.add(target_version)
+    db.commit()
+    return True

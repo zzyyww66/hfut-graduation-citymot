@@ -10,6 +10,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from apps.api.analysis import runner as analysis_runner
+from apps.api.analysis.demo_cache import publish_auto_startup_demo_cache
 from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, Camera, StreamSession
 from apps.api.db.session import SessionLocal
 from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
@@ -430,6 +431,11 @@ def _update_job_progress(*, lease: AnalysisJobLease, progress_percent: int) -> b
             return True
 
 
+def _materialize_auto_startup_demo_cache(*, job_id: int) -> bool:
+    with SessionLocal() as demo_cache_db:
+        return publish_auto_startup_demo_cache(demo_cache_db, job_id=job_id)
+
+
 def _mark_job_terminal(
     *,
     lease: AnalysisJobLease,
@@ -498,6 +504,7 @@ def _mark_job_terminal(
                 failure_reason=failure_reason,
                 failure_stage=failure_stage,
             )
+            should_materialize_demo_cache = job.job_type == "auto_startup" and status == "succeeded"
             target_version = terminal_db.get(AnalysisResultVersion, job.target_result_version_id)
             if target_version is not None and status == "succeeded" and activate_target_version:
                 target_version.is_active = True
@@ -509,6 +516,14 @@ def _mark_job_terminal(
                 except Exception:  # pragma: no cover - defensive logging path
                     LOGGER.exception(
                         "Failed to publish realtime dashboard refresh for auto-startup job %s",
+                        lease.job_id,
+                    )
+            if should_materialize_demo_cache:
+                try:
+                    _materialize_auto_startup_demo_cache(job_id=lease.job_id)
+                except Exception:  # pragma: no cover - defensive logging path
+                    LOGGER.exception(
+                        "Failed to materialize canonical demo cache for auto-startup job %s",
                         lease.job_id,
                     )
             return True
