@@ -107,6 +107,8 @@ class HistoryWorkspaceDetailSummaryRead(BaseModel):
     primary_camera_name: str
     result_version_id: int | None
     result_version_slug: str | None
+    active_monitoring_result_version_id: int | None
+    active_monitoring_result_version_slug: str | None
     alignment_warning_count_total: int
     notes: list[str]
 
@@ -118,6 +120,7 @@ class HistoryResultVersionOptionRead(BaseModel):
     display_name: str
     availability_state: Literal["covered", "no_coverage", "incomplete", "degraded"]
     is_selectable: bool
+    is_active_monitoring_version: bool
     selected: bool
 
 

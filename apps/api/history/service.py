@@ -24,6 +24,7 @@ from apps.api.history.tickets import history_media_ticket_expires_at, issue_hist
 from apps.api.recordings.service import build_recording_gaps, ensure_camera_exists, list_recording_segments
 from apps.api.results.schemas import ResultCoverageRead, ResultOverlayRead
 from apps.api.results.service import (
+    _active_stream_session_result_version_id,
     list_analysis_result_versions,
     query_camera_result_coverage,
     query_camera_result_overlay,
@@ -350,9 +351,27 @@ def build_history_workspace(
         camera_ids=camera_ids,
         primary_camera_id=primary_camera_id,
     )
+    active_monitoring_result_version_id = _active_stream_session_result_version_id(
+        db,
+        camera_id=primary_camera.id,
+    )
+    requested_or_active_result_version_id = (
+        result_version_id
+        if result_version_id is not None
+        else active_monitoring_result_version_id
+    )
+    active_monitoring_result_version = (
+        db.get(AnalysisResultVersion, active_monitoring_result_version_id)
+        if active_monitoring_result_version_id is not None
+        else None
+    )
 
     resolved_anchor_at = (
-        _default_anchor_at(db, camera_id=primary_camera.id, result_version_id=result_version_id)
+        _default_anchor_at(
+            db,
+            camera_id=primary_camera.id,
+            result_version_id=requested_or_active_result_version_id,
+        )
         if anchor_at is None
         else _normalize_utc(anchor_at)
     )
@@ -372,14 +391,14 @@ def build_history_workspace(
             camera.id,
             start=window_start,
             end=window_end,
-            result_version_id=result_version_id,
+            result_version_id=requested_or_active_result_version_id,
         )
         overlay = query_camera_result_overlay(
             db,
             camera.id,
             start=window_start,
             end=window_end,
-            result_version_id=result_version_id,
+            result_version_id=requested_or_active_result_version_id,
         )
         timeline = query_history_timeline(
             db,
@@ -387,7 +406,7 @@ def build_history_workspace(
             anchor_at=resolved_anchor_at,
             start=window_start,
             end=window_end,
-            result_version_id=result_version_id,
+            result_version_id=requested_or_active_result_version_id,
             coverage=coverage,
             overlay=overlay,
         )
@@ -436,7 +455,7 @@ def build_history_workspace(
         (overlay for overlay in overlays if overlay.camera_id == primary_camera.id),
         None,
     )
-    selected_version_id = result_version_id if result_version_id is not None else (
+    selected_version_id = requested_or_active_result_version_id if requested_or_active_result_version_id is not None else (
         None if primary_overlay is None else primary_overlay.result_version_id
     )
     version_rows = list_analysis_result_versions(
@@ -454,6 +473,7 @@ def build_history_workspace(
             display_name=version.display_name,
             availability_state=version.availability_state,
             is_selectable=version.is_active and version.availability_state == "covered",
+            is_active_monitoring_version=version.id == active_monitoring_result_version_id,
             selected=version.id == selected_version_id,
         )
         for version in version_rows
@@ -524,12 +544,20 @@ def build_history_workspace(
             result_version_id=(
                 selected_version.id
                 if selected_version is not None
-                else (primary_overlay.result_version_id if primary_overlay is not None else result_version_id)
+                else (
+                    primary_overlay.result_version_id
+                    if primary_overlay is not None
+                    else requested_or_active_result_version_id
+                )
             ),
             result_version_slug=(
                 selected_version.slug
                 if selected_version is not None
                 else (None if primary_overlay is None else primary_overlay.result_version_slug)
+            ),
+            active_monitoring_result_version_id=active_monitoring_result_version_id,
+            active_monitoring_result_version_slug=(
+                None if active_monitoring_result_version is None else active_monitoring_result_version.slug
             ),
             alignment_warning_count_total=sum(timeline.alignment_warning_count_total for timeline in timelines),
             notes=detail_notes,
