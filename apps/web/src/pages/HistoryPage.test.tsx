@@ -682,6 +682,66 @@ test("shows active monitoring and manual alternate labels in the result version 
   expect(await screen.findByText("Manual alternate")).toBeInTheDocument();
 });
 
+test("shows the active monitoring version in the detail summary when a manual alternate is selected", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          createResultVersionOption({
+            is_active_monitoring_version: true,
+            selected: false,
+          }),
+          createResultVersionOption({
+            display_name: "Offline Phase8 V1",
+            id: 2,
+            is_active_monitoring_version: false,
+            selected: true,
+            slug: "offline-phase8-v1",
+            source_type: "offline_reanalysis",
+          }),
+        ],
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          active_monitoring_result_version_id: 1,
+          active_monitoring_result_version_slug: "realtime",
+          result_version_id: 2,
+          result_version_slug: "offline-phase8-v1",
+        },
+        selected_result_version: createResultVersionOption({
+          display_name: "Offline Phase8 V1",
+          id: 2,
+          is_active_monitoring_version: false,
+          selected: true,
+          slug: "offline-phase8-v1",
+          source_type: "offline_reanalysis",
+        }),
+        selection: {
+          ...createHistoryWorkspace().selection,
+          result_version_id: 2,
+        },
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage(
+    "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z&result_version_id=2",
+  );
+
+  const detailSummary = await screen.findByTestId("history-detail-summary");
+
+  expect(within(detailSummary).getByText("Result set")).toBeInTheDocument();
+  expect(
+    within(detailSummary).getByText("offline-phase8-v1 (#2)"),
+  ).toBeInTheDocument();
+  expect(
+    within(detailSummary).getByText("Active monitoring result"),
+  ).toBeInTheDocument();
+  expect(within(detailSummary).getByText("realtime (#1)")).toBeInTheDocument();
+});
+
 test("changing result version in synchronized replay preserves the current camera_ids", async () => {
   const secondaryChannel = createChannel(202, "secondary", {
     camera_slug: "camera-202",

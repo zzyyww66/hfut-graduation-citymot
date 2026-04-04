@@ -17,6 +17,19 @@ function formatResultVersion(
   return `${resultVersionSlug} (#${resultVersionId})`;
 }
 
+function hasDistinctActiveMonitoringResultVersion(
+  detailSummary: HistoryWorkspaceSnapshot["detail_summary"],
+) {
+  return (
+    detailSummary.active_monitoring_result_version_id !== null &&
+    detailSummary.active_monitoring_result_version_slug !== null &&
+    (detailSummary.active_monitoring_result_version_id !==
+      detailSummary.result_version_id ||
+      detailSummary.active_monitoring_result_version_slug !==
+        detailSummary.result_version_slug)
+  );
+}
+
 export function HistoryDetailSummary({
   detailSummary,
   exportCapabilities,
@@ -53,6 +66,17 @@ export function HistoryDetailSummary({
             )}
           </dd>
         </div>
+        {hasDistinctActiveMonitoringResultVersion(detailSummary) ? (
+          <div>
+            <dt>Active monitoring result</dt>
+            <dd>
+              {formatResultVersion(
+                detailSummary.active_monitoring_result_version_id,
+                detailSummary.active_monitoring_result_version_slug,
+              )}
+            </dd>
+          </div>
+        ) : null}
         <div>
           <dt>Alignment warnings</dt>
           <dd>{detailSummary.alignment_warning_count_total}</dd>
