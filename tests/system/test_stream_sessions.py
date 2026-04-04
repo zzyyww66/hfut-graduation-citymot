@@ -523,7 +523,241 @@ def test_bootstrap_stream_session_analysis_retry_after_terminal_auto_startup_job
         assert retry_version.slug != first_version.slug
         assert stream_session.analysis_failure_stage is None
         assert stream_session.analysis_failure_reason is None
-        assert len(session.scalars(select(AnalysisJob).where(AnalysisJob.requested_note == retry_job.requested_note)).all()) == 2
+        assert (
+            len(
+                session.scalars(
+                    select(AnalysisJob).where(
+                        AnalysisJob.requested_note == retry_job.requested_note
+                    )
+                ).all()
+            )
+            == 2
+        )
+
+
+def test_bootstrap_stream_session_analysis_returns_persisted_starting_analysis_for_stale_session_object(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del configured_db
+    import apps.api.analysis.bootstrap as bootstrap_module
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="stale-node", name="Stale Node", node_type="single_machine")
+        camera = Camera(
+            slug="stale-cam-01",
+            name="Stale Cam 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/8.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/8.mp4"},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+        stream_session_id = stream_session.id
+        camera_id = camera.id
+
+    with SessionLocal() as stale_session:
+        stale_camera = stale_session.get(Camera, camera_id)
+        stale_stream_session = stale_session.get(StreamSession, stream_session_id)
+        assert stale_camera is not None
+        assert stale_stream_session is not None
+        assert stale_stream_session.analysis_state == "stopped"
+
+        with SessionLocal() as writer_session:
+            persisted_stream_session = writer_session.get(StreamSession, stream_session_id)
+            assert persisted_stream_session is not None
+            target_version = AnalysisResultVersion(
+                slug="realtime-stale-cam-01-session-1",
+                source_type="realtime",
+                display_name="Realtime stale-cam-01 session 1",
+                is_active=True,
+            )
+            writer_session.add(target_version)
+            writer_session.flush()
+            existing_job = AnalysisJob(
+                requested_by_user_id=None,
+                job_type="auto_startup",
+                status="queued",
+                primary_camera_id=camera_id,
+                requested_camera_ids=[camera_id],
+                requested_anchor_at=datetime.now(UTC),
+                window_start=datetime.now(UTC),
+                window_end=datetime.now(UTC) + timedelta(seconds=1),
+                base_result_version_id=None,
+                target_result_version_id=target_version.id,
+                requested_note=f"auto_startup:{stream_session_id}",
+                progress_percent=0,
+                failure_reason=None,
+                failure_stage=None,
+            )
+            writer_session.add(existing_job)
+            writer_session.flush()
+            persisted_stream_session.analysis_state = "starting_analysis"
+            persisted_stream_session.analysis_origin = "auto_startup"
+            persisted_stream_session.active_result_version_id = target_version.id
+            persisted_stream_session.active_analysis_job_id = existing_job.id
+            persisted_stream_session.analysis_failure_stage = None
+            persisted_stream_session.analysis_failure_reason = None
+            writer_session.add_all([persisted_stream_session, existing_job])
+            writer_session.commit()
+            expected_job_id = existing_job.id
+            expected_result_version_id = target_version.id
+
+        monkeypatch.setattr(
+            bootstrap_module,
+            "create_auto_startup_analysis_job",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("should not create a new auto-startup job")),
+        )
+
+        result = bootstrap_module.bootstrap_stream_session_analysis(
+            stale_session,
+            camera=stale_camera,
+            stream_session=stale_stream_session,
+        )
+        stale_session.refresh(result)
+
+        assert result.analysis_state == "starting_analysis"
+        assert result.analysis_origin == "auto_startup"
+        assert result.active_analysis_job_id == expected_job_id
+        assert result.active_result_version_id == expected_result_version_id
+        assert result.analysis_failure_stage is None
+        assert result.analysis_failure_reason is None
+        assert (
+            len(
+                stale_session.scalars(
+                    select(AnalysisJob).where(
+                        AnalysisJob.requested_note == f"auto_startup:{stream_session_id}"
+                    )
+                ).all()
+            )
+            == 1
+        )
+
+
+def test_bootstrap_stream_session_analysis_preserves_bound_session_after_race_failure(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del configured_db
+    import apps.api.analysis.bootstrap as bootstrap_module
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="race-node", name="Race Node", node_type="single_machine")
+        camera = Camera(
+            slug="race-cam-01",
+            name="Race Cam 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/9.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/9.mp4"},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+        camera_id = camera.id
+        stream_session_id = stream_session.id
+
+    with SessionLocal() as stale_session:
+        stale_camera = stale_session.get(Camera, camera_id)
+        stale_stream_session = stale_session.get(StreamSession, stream_session_id)
+        assert stale_camera is not None
+        assert stale_stream_session is not None
+
+        def bind_in_other_session_and_fail(*args, **kwargs):
+            with SessionLocal() as writer_session:
+                persisted_stream_session = writer_session.get(StreamSession, stream_session_id)
+                assert persisted_stream_session is not None
+                target_version = AnalysisResultVersion(
+                    slug="realtime-race-cam-01-session-1",
+                    source_type="realtime",
+                    display_name="Realtime race-cam-01 session 1",
+                    is_active=True,
+                )
+                writer_session.add(target_version)
+                writer_session.flush()
+                winning_job = AnalysisJob(
+                    requested_by_user_id=None,
+                    job_type="auto_startup",
+                    status="queued",
+                    primary_camera_id=camera_id,
+                    requested_camera_ids=[camera_id],
+                    requested_anchor_at=datetime.now(UTC),
+                    window_start=datetime.now(UTC),
+                    window_end=datetime.now(UTC) + timedelta(seconds=1),
+                    base_result_version_id=None,
+                    target_result_version_id=target_version.id,
+                    requested_note=f"auto_startup:{stream_session_id}",
+                    progress_percent=0,
+                    failure_reason=None,
+                    failure_stage=None,
+                )
+                writer_session.add(winning_job)
+                writer_session.flush()
+                persisted_stream_session.analysis_state = "starting_analysis"
+                persisted_stream_session.analysis_origin = "auto_startup"
+                persisted_stream_session.active_result_version_id = target_version.id
+                persisted_stream_session.active_analysis_job_id = winning_job.id
+                persisted_stream_session.analysis_failure_stage = None
+                persisted_stream_session.analysis_failure_reason = None
+                writer_session.add_all([persisted_stream_session, winning_job])
+                writer_session.commit()
+            raise RuntimeError("lost race after another request bound the session")
+
+        monkeypatch.setattr(
+            bootstrap_module,
+            "create_auto_startup_analysis_job",
+            bind_in_other_session_and_fail,
+        )
+        result = bootstrap_module.bootstrap_stream_session_analysis(
+            stale_session,
+            camera=stale_camera,
+            stream_session=stale_stream_session,
+        )
+
+        stale_session.refresh(result)
+        winning_job = stale_session.scalar(
+            select(AnalysisJob).where(AnalysisJob.requested_note == f"auto_startup:{stream_session_id}")
+        )
+        assert winning_job is not None
+
+        assert result.analysis_state == "starting_analysis"
+        assert result.analysis_origin == "auto_startup"
+        assert result.active_analysis_job_id == winning_job.id
+        assert result.active_result_version_id == winning_job.target_result_version_id
+        assert result.analysis_failure_stage is None
+        assert result.analysis_failure_reason is None
+        assert (
+            len(
+                stale_session.scalars(
+                    select(AnalysisJob).where(
+                        AnalysisJob.requested_note == f"auto_startup:{stream_session_id}"
+                    )
+                ).all()
+            )
+            == 1
+        )
 
 
 def test_start_stream_session_marks_video_only_degraded_when_bootstrap_job_creation_fails(

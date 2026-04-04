@@ -7,7 +7,7 @@ from apps.api.analysis.service import (
     create_auto_startup_analysis_job,
     find_reusable_active_monitoring_result_version,
 )
-from apps.api.db.models import AnalysisResultVersion, Camera, StreamSession
+from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, StreamSession
 from apps.api.settings import FIXED_DEMO_CACHE_CAMERA_IDS, get_settings
 
 
@@ -59,6 +59,43 @@ def _bind_bootstrap_failure(
     return stream_session
 
 
+def _supports_row_locking(db: Session) -> bool:
+    bind = db.get_bind()
+    return bind is not None and bind.dialect.name not in {"sqlite"}
+
+
+def _select_stream_session_for_bootstrap(stream_session_id: int, db: Session):
+    statement = select(StreamSession).where(StreamSession.id == stream_session_id)
+    if _supports_row_locking(db):
+        statement = statement.with_for_update()
+    return statement
+
+
+def _load_stream_session_for_bootstrap(db: Session, *, stream_session_id: int) -> StreamSession | None:
+    return db.scalar(_select_stream_session_for_bootstrap(stream_session_id, db))
+
+
+def _has_valid_bound_analysis_state(db: Session, *, stream_session: StreamSession) -> bool:
+    if (
+        stream_session.analysis_state == "ready_with_overlay"
+        and stream_session.active_result_version_id is not None
+    ):
+        return True
+    if (
+        stream_session.analysis_state != "starting_analysis"
+        or stream_session.active_analysis_job_id is None
+        or stream_session.active_result_version_id is None
+    ):
+        return False
+
+    active_job = db.get(AnalysisJob, stream_session.active_analysis_job_id)
+    return (
+        active_job is not None
+        and active_job.target_result_version_id == stream_session.active_result_version_id
+        and active_job.status in {"queued", "processing"}
+    )
+
+
 def bootstrap_stream_session_analysis(
     db: Session,
     *,
@@ -66,18 +103,21 @@ def bootstrap_stream_session_analysis(
     stream_session: StreamSession,
 ) -> StreamSession:
     stream_session_id = stream_session.id
-    if (
-        stream_session.analysis_state == "ready_with_overlay"
-        and stream_session.active_result_version_id is not None
-    ):
-        db.refresh(stream_session)
-        return stream_session
+    persisted_stream_session = _load_stream_session_for_bootstrap(
+        db,
+        stream_session_id=stream_session_id,
+    )
+    if persisted_stream_session is None:
+        raise ValueError(f"Stream session {stream_session_id} does not exist")
+    if _has_valid_bound_analysis_state(db, stream_session=persisted_stream_session):
+        db.refresh(persisted_stream_session)
+        return persisted_stream_session
 
     try:
         fixed_cache = _resolve_fixed_demo_cache_result_version(db, camera=camera)
         if fixed_cache is not None:
             _bind_ready_result(
-                stream_session=stream_session,
+                stream_session=persisted_stream_session,
                 result_version=fixed_cache,
                 origin="demo_fixed_camera",
             )
@@ -85,7 +125,7 @@ def bootstrap_stream_session_analysis(
             reusable_result = find_reusable_active_monitoring_result_version(db, camera_id=camera.id)
             if reusable_result is not None:
                 _bind_ready_result(
-                    stream_session=stream_session,
+                    stream_session=persisted_stream_session,
                     result_version=reusable_result,
                     origin="reused_realtime",
                 )
@@ -94,23 +134,29 @@ def bootstrap_stream_session_analysis(
                     db,
                     camera_id=camera.id,
                     camera_slug=camera.slug,
-                    stream_session_id=stream_session.id,
+                    stream_session_id=stream_session_id,
                 )
-                stream_session.analysis_state = "starting_analysis"
-                stream_session.analysis_origin = "auto_startup"
-                stream_session.active_result_version_id = auto_job.target_result_version.id
-                stream_session.active_analysis_job_id = auto_job.id
-                stream_session.analysis_failure_stage = None
-                stream_session.analysis_failure_reason = None
-        db.add(stream_session)
+                persisted_stream_session.analysis_state = "starting_analysis"
+                persisted_stream_session.analysis_origin = "auto_startup"
+                persisted_stream_session.active_result_version_id = auto_job.target_result_version.id
+                persisted_stream_session.active_analysis_job_id = auto_job.id
+                persisted_stream_session.analysis_failure_stage = None
+                persisted_stream_session.analysis_failure_reason = None
+        db.add(persisted_stream_session)
         db.commit()
-        db.refresh(stream_session)
-        return stream_session
+        db.refresh(persisted_stream_session)
+        return persisted_stream_session
     except Exception as exc:
         db.rollback()
-        persisted_stream_session = db.get(StreamSession, stream_session_id)
+        persisted_stream_session = _load_stream_session_for_bootstrap(
+            db,
+            stream_session_id=stream_session_id,
+        )
         if persisted_stream_session is None:
             raise
+        if _has_valid_bound_analysis_state(db, stream_session=persisted_stream_session):
+            db.refresh(persisted_stream_session)
+            return persisted_stream_session
         _bind_bootstrap_failure(
             stream_session=persisted_stream_session,
             reason=str(exc),
