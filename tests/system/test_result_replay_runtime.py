@@ -1,6 +1,8 @@
 import json
+import threading
 import time
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +18,7 @@ from apps.api.devices.runtime import get_ingestion_runtime_manager, reset_ingest
 from apps.api.devices.session_service import start_stream_session, stop_stream_session
 from apps.api.main import create_app
 from apps.api.results.publisher import build_result_ingest_publisher
+from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate
 from apps.api.results.runtime import ReplayDatasetCoordinator, StructuredResultReplayer
 from apps.api.settings import get_settings
 
@@ -536,3 +539,103 @@ def test_replayer_duplicate_resend_is_idempotent_after_restart_through_publisher
     assert duplicate_snapshot.dataset_slug == "city-demo-16"
     assert duplicate_snapshot.latest_batch_sequence == 1
     assert duplicate_snapshot.latest_duplicate_delivery_count == 1
+
+
+def test_publisher_supports_multiple_publish_batch_calls_over_real_http(
+    configured_db: str,
+) -> None:
+    del configured_db
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        request_count = 0
+
+        def do_POST(self) -> None:  # noqa: N802
+            content_length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(content_length)
+            Handler.request_count += 1
+            response_body = json.dumps(
+                {
+                    "camera_id": 1,
+                    "stream_session_id": 1,
+                    "result_version_id": 1,
+                    "result_version_slug": "realtime",
+                    "dataset_slug": "city-demo-16",
+                    "batch_sequence": Handler.request_count,
+                    "status": "accepted",
+                    "duplicate_frame_count": 0,
+                    "duplicate_delivery_count": 0,
+                    "alignment_warning_count": 0,
+                    "last_received_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                }
+            ).encode("utf-8")
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response_body)))
+            self.end_headers()
+            self.wfile.write(response_body)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A003
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    port = int(server.server_address[1])
+
+    publisher = build_result_ingest_publisher(
+        api_base_url=f"http://127.0.0.1:{port}/",
+        edge_ingest_token="phase5-edge-token",
+    )
+
+    try:
+        first_ack = publisher.publish_batch(
+            ResultIngestBatchCreate(
+                camera_id=1,
+                camera_slug="demo-01",
+                stream_session_id=1,
+                dataset_slug="city-demo-16",
+                dataset_started_at=datetime(2026, 3, 30, 8, 0, tzinfo=UTC),
+                result_source_type="realtime",
+                batch_sequence=1,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=40,
+                        detections=[],
+                        tracks=[],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            )
+        )
+        second_ack = publisher.publish_batch(
+            ResultIngestBatchCreate(
+                camera_id=1,
+                camera_slug="demo-01",
+                stream_session_id=1,
+                dataset_slug="city-demo-16",
+                dataset_started_at=datetime(2026, 3, 30, 8, 0, tzinfo=UTC),
+                result_source_type="realtime",
+                batch_sequence=2,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=2,
+                        frame_timestamp_ms=80,
+                        detections=[],
+                        tracks=[],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            )
+        )
+    finally:
+        publisher.close()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=1.0)
+
+    assert first_ack.status == "accepted"
+    assert second_ack.status == "accepted"
+    assert Handler.request_count == 2

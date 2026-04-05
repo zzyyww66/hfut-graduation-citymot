@@ -1389,7 +1389,39 @@ def query_realtime_overlay(
 ) -> ResultOverlayRead:
     if db.get(Camera, camera_id) is None:
         raise ValueError(f"Camera {camera_id} does not exist")
-    return query_camera_result_overlay(db, camera_id, start=start, end=end)
+    runtime_manager = get_ingestion_runtime_manager()
+    translated_start = runtime_manager.translate_wall_clock_to_recording_timestamp(camera_id, start)
+    translated_end = runtime_manager.translate_wall_clock_to_recording_timestamp(camera_id, end)
+    resolved_start = translated_start or start
+    resolved_end = translated_end or end
+    active_stream_session = db.scalar(
+        select(StreamSession)
+        .where(
+            StreamSession.camera_id == camera_id,
+            StreamSession.stopped_at.is_(None),
+        )
+        .order_by(desc(StreamSession.started_at), desc(StreamSession.id))
+    )
+    if active_stream_session is not None and active_stream_session.active_result_version_id is not None:
+        latest_available_timestamp = db.scalar(
+            select(FrameResult.absolute_timestamp)
+            .where(
+                FrameResult.camera_id == camera_id,
+                FrameResult.stream_session_id == active_stream_session.id,
+                FrameResult.analysis_result_version_id == active_stream_session.active_result_version_id,
+            )
+            .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
+            .limit(1)
+        )
+        if latest_available_timestamp is not None:
+            latest_available_timestamp = _normalize_utc(latest_available_timestamp)
+            resolved_start = _normalize_utc(resolved_start)
+            resolved_end = _normalize_utc(resolved_end)
+            if resolved_end > latest_available_timestamp:
+                window_span = resolved_end - resolved_start
+                resolved_end = latest_available_timestamp
+                resolved_start = resolved_end - window_span
+    return query_camera_result_overlay(db, camera_id, start=resolved_start, end=resolved_end)
 
 
 def build_history_handoff(camera_id: int, *, anchor_at: datetime | None) -> str:

@@ -8,11 +8,20 @@ def _set_sqlite_foreign_keys(dbapi_connection, connection_record) -> None:
     del connection_record
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA busy_timeout=30000")
     cursor.close()
 
 
 def build_engine(database_url: str) -> Engine:
-    engine = create_engine(database_url, future=True)
+    engine_kwargs: dict[str, object] = {"future": True}
+    if database_url.startswith("sqlite"):
+        engine_kwargs["connect_args"] = {
+            "check_same_thread": False,
+            "timeout": 30,
+        }
+    engine = create_engine(database_url, **engine_kwargs)
     if engine.dialect.name == "sqlite":
         event.listen(engine, "connect", _set_sqlite_foreign_keys)
     return engine

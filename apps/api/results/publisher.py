@@ -34,23 +34,44 @@ class ResultIngestPublisher:
         if app is not None and transport is not None:
             raise ValueError("Provide either a local FastAPI app or a transport, not both")
 
-        resolved_transport = transport
-        if resolved_transport is None and app is not None:
-            resolved_transport = httpx.ASGITransport(app=app)
+        self._app = app
+        self._api_base_url = _normalize_api_base_url(api_base_url)
+        self._transport = transport
+        self._headers = {"Authorization": f"Bearer {edge_ingest_token}"}
+        self._timeout_seconds = timeout_seconds
+        self._client: httpx.AsyncClient | None = None
+        if self._transport is not None or self._app is not None:
+            self._client = httpx.AsyncClient(
+                base_url=self._api_base_url,
+                transport=self._build_transport(),
+                headers=self._headers,
+                timeout=self._timeout_seconds,
+            )
 
-        self._client = httpx.AsyncClient(
-            base_url=_normalize_api_base_url(api_base_url),
-            transport=resolved_transport,
-            headers={"Authorization": f"Bearer {edge_ingest_token}"},
-            timeout=timeout_seconds,
-        )
+    def _build_transport(self) -> httpx.AsyncBaseTransport | None:
+        if self._transport is not None:
+            return self._transport
+        if self._app is not None:
+            return httpx.ASGITransport(app=self._app)
+        return None
 
     async def _publish_batch_async(self, payload: ResultIngestBatchCreate) -> ResultIngestBatchRead:
         try:
-            response = await self._client.post(
-                "results/ingest/batches",
-                json=payload.model_dump(mode="json"),
-            )
+            if self._client is not None:
+                response = await self._client.post(
+                    "results/ingest/batches",
+                    json=payload.model_dump(mode="json"),
+                )
+            else:
+                async with httpx.AsyncClient(
+                    base_url=self._api_base_url,
+                    headers=self._headers,
+                    timeout=self._timeout_seconds,
+                ) as client:
+                    response = await client.post(
+                        "results/ingest/batches",
+                        json=payload.model_dump(mode="json"),
+                    )
         except httpx.HTTPError as error:
             raise ResultPublishError(f"ingest request failed: {error}") from error
 
@@ -66,7 +87,8 @@ class ResultIngestPublisher:
         return asyncio.run(self._publish_batch_async(payload))
 
     async def _close_async(self) -> None:
-        await self._client.aclose()
+        if self._client is not None:
+            await self._client.aclose()
 
     def close(self) -> None:
         asyncio.run(self._close_async())

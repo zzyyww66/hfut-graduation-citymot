@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from apps.api.analysis import runner as analysis_runner
 from apps.api.analysis.demo_cache import publish_auto_startup_demo_cache
-from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, Camera, StreamSession
+from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, Camera, FrameResult, StreamSession
 from apps.api.db.session import SessionLocal
 from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
@@ -345,8 +345,30 @@ def _apply_auto_startup_terminal_session_state(
     if stream_session is None:
         return None
 
-    stream_session.analysis_origin = "auto_startup"
     stream_session.active_analysis_job_id = None
+
+    preserve_live_realtime_overlay = (
+        status != "succeeded"
+        and stream_session.analysis_state == "ready_with_overlay"
+        and stream_session.analysis_origin == "realtime"
+        and stream_session.active_result_version_id is not None
+        and db.scalar(
+            select(FrameResult.id)
+            .where(
+                FrameResult.stream_session_id == stream_session.id,
+                FrameResult.analysis_result_version_id == stream_session.active_result_version_id,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    if preserve_live_realtime_overlay:
+        stream_session.analysis_failure_stage = None
+        stream_session.analysis_failure_reason = None
+        db.add(stream_session)
+        return int(stream_session.camera_id)
+
+    stream_session.analysis_origin = "auto_startup"
     if job.target_result_version_id is not None:
         stream_session.active_result_version_id = job.target_result_version_id
 

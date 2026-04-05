@@ -171,11 +171,19 @@ def test_readme_mentions_auto_realtime_bootstrap_and_history_defaulting() -> Non
         "- When `CITYMOT_DEMO_CACHE_ENABLED=true` and the camera slug is listed in "
         "`CITYMOT_DEMO_CACHE_CAMERA_IDS`, startup first tries the fixed demo-cache slug "
         "`<camera-slug>-demo-cache`.",
+        "- Fixed demo-cache reuse only succeeds when the canonical "
+        "`<camera-slug>-demo-cache` result still has database frame coverage and the "
+        "matching disk package validates successfully.",
+        "- If that disk package is missing or invalid, startup treats fixed demo cache as "
+        "a miss and the UI does not claim fixed-cache readiness.",
         "- If fixed demo cache is not available, the platform next tries a reusable "
         "active realtime result for the same camera.",
         "- If no reusable active realtime result exists, the backend creates an automatic "
         "`auto_startup` analysis job and the UI stays in an analyzing state until overlay "
         "coverage arrives.",
+        "- The first successful `auto_startup` run for an eligible demo camera "
+        "materializes `runtime/demo/cache/<camera-slug>/` and canonically promotes the "
+        "result version to `<camera-slug>-demo-cache`.",
         "- If an `auto_startup` job for the same camera and active session is already "
         "queued or processing, the platform reuses that job instead of creating a duplicate.",
         "- If the bootstrap path itself fails, `/devices` and `/realtime` truthfully show "
@@ -183,6 +191,36 @@ def test_readme_mentions_auto_realtime_bootstrap_and_history_defaulting() -> Non
         "monitoring.",
         "- `/history` remains version-aware, but history defaults to the active monitoring "
         "result version while preserving manual alternate selection.",
+    ]
+
+    last_index = -1
+    for line in expected_lines:
+        current_index = phase_eight_section.index(line)
+        assert current_index > last_index
+        last_index = current_index
+
+
+def test_readme_mentions_demo_cache_materialization_for_fixed_demo_cameras() -> None:
+    readme = Path("README.md").read_text(encoding="utf-8")
+    phase_eight_section = readme.split("## Phase 8 Automatic Realtime Analysis Bootstrap\n\n", 1)[
+        1
+    ].split("\n## ", 1)[0]
+
+    expected_lines = [
+        "- When `CITYMOT_DEMO_CACHE_ENABLED=true` and the camera slug is listed in "
+        "`CITYMOT_DEMO_CACHE_CAMERA_IDS`, startup first tries the fixed demo-cache slug "
+        "`<camera-slug>-demo-cache`.",
+        "- Fixed demo-cache reuse only succeeds when the canonical "
+        "`<camera-slug>-demo-cache` result still has database frame coverage and the "
+        "matching disk package validates successfully.",
+        "- If that disk package is missing or invalid, startup treats fixed demo cache as "
+        "a miss and the UI does not claim fixed-cache readiness.",
+        "- If no reusable active realtime result exists, the backend creates an automatic "
+        "`auto_startup` analysis job and the UI stays in an analyzing state until overlay "
+        "coverage arrives.",
+        "- The first successful `auto_startup` run for an eligible demo camera "
+        "materializes `runtime/demo/cache/<camera-slug>/` and canonically promotes the "
+        "result version to `<camera-slug>-demo-cache`.",
     ]
 
     last_index = -1

@@ -489,6 +489,67 @@ def _active_stream_session_result_version_id(db: Session, *, camera_id: int) -> 
     return int(active_stream_session.active_result_version_id)
 
 
+def _stream_session_version_has_coverage(
+    db: Session,
+    *,
+    stream_session_id: int,
+    result_version_id: int,
+) -> bool:
+    return (
+        db.scalar(
+            select(FrameResult.id)
+            .where(
+                FrameResult.stream_session_id == stream_session_id,
+                FrameResult.analysis_result_version_id == result_version_id,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _bind_live_realtime_overlay_version(
+    db: Session,
+    *,
+    stream_session: StreamSession,
+    result_version_id: int,
+) -> None:
+    if stream_session.stopped_at is not None or stream_session.status == "stopped":
+        return
+
+    current_version_id = stream_session.active_result_version_id
+    should_rebind = False
+    if current_version_id is None:
+        should_rebind = True
+    elif int(current_version_id) == result_version_id:
+        should_rebind = (
+            stream_session.analysis_state != "ready_with_overlay"
+            or stream_session.analysis_origin != "realtime"
+            or stream_session.analysis_failure_stage is not None
+            or stream_session.analysis_failure_reason is not None
+        )
+    else:
+        should_rebind = (
+            stream_session.analysis_state != "ready_with_overlay"
+            and not _stream_session_version_has_coverage(
+                db,
+                stream_session_id=int(stream_session.id),
+                result_version_id=int(current_version_id),
+            )
+        )
+
+    if not should_rebind:
+        return
+
+    stream_session.analysis_state = "ready_with_overlay"
+    stream_session.analysis_origin = "realtime"
+    stream_session.active_result_version_id = result_version_id
+    stream_session.active_analysis_job_id = None
+    stream_session.analysis_failure_stage = None
+    stream_session.analysis_failure_reason = None
+    db.add(stream_session)
+
+
 def list_analysis_result_versions(
     db: Session,
     *,
@@ -801,6 +862,12 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                         latest_frame = frame_row
 
                     if duplicate_response is None:
+                        if payload.result_source_type == "realtime":
+                            _bind_live_realtime_overlay_version(
+                                db,
+                                stream_session=stream_session,
+                                result_version_id=version.id,
+                            )
                         accepted_response = _build_ingest_batch_read(batch, result_version_slug=version.slug)
         if conflict_message is not None:
             raise ResultIngestConflictError(conflict_message)

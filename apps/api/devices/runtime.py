@@ -150,6 +150,11 @@ class _SessionWorker:
     def result_snapshot(self) -> ResultRuntimeSnapshot | None:
         return self._result_snapshot
 
+    def replay_recording_timestamp_for(self, now: datetime) -> datetime | None:
+        if self._result_replayer is None:
+            return None
+        return self._result_replayer.recording_timestamp_for(now)
+
     def _persist_runtime_state(
         self,
         *,
@@ -585,6 +590,15 @@ class IngestionRuntimeManager:
         with self._lock:
             worker = self._workers.get(camera_id)
             return None if worker is None else worker.result_snapshot()
+
+    def translate_wall_clock_to_recording_timestamp(
+        self,
+        camera_id: int,
+        at: datetime,
+    ) -> datetime | None:
+        with self._lock:
+            worker = self._workers.get(camera_id)
+            return None if worker is None else worker.replay_recording_timestamp_for(at)
 
     def stop_all(self) -> None:
         with self._lock:

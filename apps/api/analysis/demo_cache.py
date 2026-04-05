@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -48,6 +51,22 @@ def canonical_demo_cache_slug(camera_slug: str) -> str:
 def demo_cache_root_for_camera(*, camera_slug: str) -> Path:
     settings = get_settings()
     return settings.results_root.parent / "cache" / camera_slug
+
+
+def _demo_cache_lock_path_for_camera(*, camera_slug: str) -> Path:
+    return demo_cache_root_for_camera(camera_slug=camera_slug).parent / ".locks" / f"{camera_slug}.lock"
+
+
+@contextmanager
+def _locked_demo_cache_camera(*, camera_slug: str) -> Iterator[None]:
+    lock_path = _demo_cache_lock_path_for_camera(camera_slug=camera_slug)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def is_demo_cache_eligible(*, camera_slug: str) -> bool:
@@ -302,47 +321,62 @@ def publish_auto_startup_demo_cache(db: Session, *, job_id: int) -> bool:
     if not is_demo_cache_eligible(camera_slug=camera.slug):
         return False
 
-    canonical_slug = canonical_demo_cache_slug(camera.slug)
-    existing_canonical_version = db.scalar(
-        select(AnalysisResultVersion)
-        .where(AnalysisResultVersion.slug == canonical_slug)
-        .order_by(AnalysisResultVersion.id.desc())
-    )
-    if existing_canonical_version is not None and existing_canonical_version.id != target_version.id:
-        return False
-    if target_version.slug == canonical_slug:
-        return False
+    with _locked_demo_cache_camera(camera_slug=camera.slug):
+        db.expire_all()
+        job = db.get(AnalysisJob, job_id)
+        if job is None or job.job_type != "auto_startup" or job.status != "succeeded":
+            return False
+        if job.primary_camera_id is None or job.target_result_version_id is None:
+            return False
 
-    materialize_demo_cache_package(
-        db,
-        camera_id=camera.id,
-        result_version_id=target_version.id,
-    )
+        camera = db.get(Camera, job.primary_camera_id)
+        target_version = db.get(AnalysisResultVersion, job.target_result_version_id)
+        if camera is None or target_version is None:
+            return False
+        if not is_demo_cache_eligible(camera_slug=camera.slug):
+            return False
 
-    original_slug = target_version.slug
-    target_version.slug = canonical_slug
-    target_version.display_name = f"{camera.name} Demo Cache"
-    db.add(target_version)
-    try:
-        db.flush()
-        _set_materialized_demo_cache_version_slug(
-            camera_slug=camera.slug,
-            materialized_from_result_version_slug=canonical_slug,
+        canonical_slug = canonical_demo_cache_slug(camera.slug)
+        existing_canonical_version = db.scalar(
+            select(AnalysisResultVersion)
+            .where(AnalysisResultVersion.slug == canonical_slug)
+            .order_by(AnalysisResultVersion.id.desc())
         )
-        published_package = validate_demo_cache_package(
+        if existing_canonical_version is not None and existing_canonical_version.id != target_version.id:
+            return False
+        if target_version.slug == canonical_slug:
+            return False
+
+        materialize_demo_cache_package(
             db,
             camera_id=camera.id,
-            camera_slug=camera.slug,
             result_version_id=target_version.id,
         )
-        if published_package is None:
-            raise ValueError(f"Published demo cache for {camera.slug} did not validate")
-        db.commit()
-    except Exception:
-        db.rollback()
-        _set_materialized_demo_cache_version_slug(
-            camera_slug=camera.slug,
-            materialized_from_result_version_slug=original_slug,
-        )
-        raise
-    return True
+
+        original_slug = target_version.slug
+        target_version.slug = canonical_slug
+        target_version.display_name = f"{camera.name} Demo Cache"
+        db.add(target_version)
+        try:
+            db.flush()
+            _set_materialized_demo_cache_version_slug(
+                camera_slug=camera.slug,
+                materialized_from_result_version_slug=canonical_slug,
+            )
+            published_package = validate_demo_cache_package(
+                db,
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                result_version_id=target_version.id,
+            )
+            if published_package is None:
+                raise ValueError(f"Published demo cache for {camera.slug} did not validate")
+            db.commit()
+        except Exception:
+            db.rollback()
+            _set_materialized_demo_cache_version_slug(
+                camera_slug=camera.slug,
+                materialized_from_result_version_slug=original_slug,
+            )
+            raise
+        return True
