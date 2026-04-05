@@ -4,7 +4,7 @@
 
 **Goal:** Make `/devices` session start automatically bootstrap analysis so new streams can enter the BoxMOT detection/tracking flow, while fixed `demo-01` through `demo-14` cameras can immediately reuse prepared cache and show overlay without recomputation.
 
-**Architecture:** Persist per-session analysis state and active result-version identity on `stream_sessions`, then add a backend bootstrap layer that runs on session start. The bootstrap first tries fixed demo-cache reuse, otherwise queues an `auto_startup` analysis job that reuses the existing Phase 8 worker and Phase 5 result-ingest pipeline. `/devices` and `/realtime` then consume explicit analysis-state fields rather than inferring state from missing boxes.
+**Architecture:** Persist per-session analysis state and active result-version identity on `stream_sessions`, then add a backend bootstrap layer that runs on session start. The bootstrap must follow the spec's full decision order: fixed demo-cache reuse, reusable active realtime result reuse, automatic `auto_startup` job creation, then explicit degraded fallback if bootstrap itself fails. `/devices`, `/realtime`, and `/history` consume explicit session and result-version state so the UI never has to infer analysis readiness from missing boxes alone.
 
 **Tech Stack:** FastAPI, SQLAlchemy, Alembic, Pydantic, pytest, React, TypeScript, Vitest
 
@@ -27,6 +27,8 @@
 - The platform must present a real capability: new video or RTSP sources should automatically start analysis rather than requiring manual history-only re-analysis.
 - The trigger point for automatic analysis is `/devices` session start, not first `/realtime` page entry.
 - Demo reuse should match by fixed camera identity such as `demo-01` through `demo-14`, not by file hash, path similarity, or video content matching.
+- The demonstration optimization is limited to the fixed 14 demo cameras.
+- The platform must not create duplicate automatic analysis jobs for the same camera and active session while one is already queued or processing.
 - The frontend must not run BoxMOT directly. BoxMOT remains a backend worker responsibility.
 - The player continues to consume media, overlay read models, and job/status state; it must not read raw result files directly.
 
@@ -52,9 +54,9 @@
 - Create: `alembic/versions/20260403_0013_phase8_auto_realtime_analysis.py`
   Responsibility: migrate `analysis_jobs` and `stream_sessions` to support automatic startup analysis.
 - Modify: `apps/api/settings.py`
-  Responsibility: add demo-cache runtime flags.
+  Responsibility: add demo-cache runtime flags and validate that configured demo-cache camera ids stay within `demo-01` through `demo-14`.
 - Create: `apps/api/analysis/bootstrap.py`
-  Responsibility: decide demo-cache hit vs auto-startup job creation when a session begins.
+  Responsibility: decide fixed demo-cache hit vs reusable active realtime result hit vs `auto_startup` job creation, with explicit degraded fallback when bootstrap fails.
 
 ### Backend orchestration and read models
 
@@ -67,11 +69,15 @@
 - Modify: `apps/api/devices/schemas.py`
   Responsibility: expose per-session analysis-state fields to `/devices`.
 - Modify: `apps/api/results/service.py`
-  Responsibility: resolve the active result version from the current stream session for realtime overlay and result-status queries.
+  Responsibility: resolve the active result version from the current stream session for realtime overlay and result-status queries, and preserve explicit no-active-version vs no-coverage distinctions.
 - Modify: `apps/api/realtime/schemas.py`
-  Responsibility: expose analysis-state fields and active result-version identity on channel summaries.
+  Responsibility: expose analysis-state fields, explicit overlay status, and active result-version identity on channel summaries.
 - Modify: `apps/api/realtime/service.py`
-  Responsibility: include analysis-state fields in dashboard snapshots and channel refresh events.
+  Responsibility: include analysis-state fields and explicit overlay status in dashboard snapshots and channel refresh events.
+- Modify: `apps/api/history/schemas.py`
+  Responsibility: expose the active monitoring result version and mark whether a selected version is the active monitoring version or a manual alternate.
+- Modify: `apps/api/history/service.py`
+  Responsibility: default `/history` to the current session's active monitoring result version when appropriate while preserving manual version switching.
 
 ### Frontend
 
@@ -85,6 +91,12 @@
   Responsibility: render a startup-analysis banner when video is live but overlay is not ready.
 - Modify: `apps/web/src/layout/AppShell.tsx`
   Responsibility: refresh copy if needed so the history/realtime description still matches the new behavior.
+- Modify: `apps/web/src/history/types.ts`
+  Responsibility: add active-monitoring result-version flags for the version-aware history workspace.
+- Modify: `apps/web/src/history/HistoryResultVersionPanel.tsx`
+  Responsibility: show whether a result version is the active monitoring version or a manual alternate.
+- Modify: `apps/web/src/pages/HistoryPage.tsx`
+  Responsibility: respect the backend-selected active monitoring version while preserving manual switching.
 
 ### Tests and docs
 
@@ -93,13 +105,17 @@
 - Modify: `tests/system/test_stream_sessions.py`
   Responsibility: cover demo-cache hit and automatic startup job creation.
 - Modify: `tests/system/test_results_service.py`
-  Responsibility: verify realtime overlay and status queries follow the session’s active result version.
+  Responsibility: verify realtime overlay and status queries follow the session’s active result version and preserve explicit overlay-status distinctions.
+- Modify: `tests/system/test_history_api.py`
+  Responsibility: verify `/history` defaults to the active monitoring result version and still exposes manual alternate versions.
 - Modify: `tests/system/test_runtime_files.py`
   Responsibility: verify README documents the new startup bootstrap and demo-cache settings.
 - Modify: `apps/web/src/pages/DevicesPage.test.tsx`
   Responsibility: verify `/devices` shows analyzing and ready states.
 - Modify: `apps/web/src/pages/RealtimePage.test.tsx`
-  Responsibility: verify `/realtime` shows the startup-analysis banner and then overlay-ready messaging.
+  Responsibility: verify `/realtime` shows the startup-analysis banner, truthful degraded states, and explicit no-result / no-coverage messaging.
+- Modify: `apps/web/src/pages/HistoryPage.test.tsx`
+  Responsibility: verify `/history` labels the active monitoring result version separately from manual alternates.
 - Modify: `README.md`
   Responsibility: document the new startup bootstrap and demo-cache environment flags.
 
@@ -122,12 +138,13 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect
 
 from apps.api.analysis import ANALYSIS_JOB_TYPES
 from apps.api.db.base import Base
 from apps.api.db.models import AnalysisJob, StreamSession
-from apps.api.settings import get_settings
+from apps.api.settings import Settings, get_settings
 
 
 def test_auto_startup_analysis_contract_is_registered() -> None:
@@ -152,6 +169,14 @@ def test_auto_realtime_analysis_settings_default_to_disabled(monkeypatch) -> Non
 
     assert settings.demo_cache_enabled is False
     assert settings.demo_cache_camera_ids == []
+
+
+def test_auto_realtime_analysis_settings_reject_non_fixed_demo_camera_ids(monkeypatch) -> None:
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["lab-cam-01"]')
+    get_settings.cache_clear()
+
+    with pytest.raises(ValidationError, match="demo-01 through demo-14"):
+        Settings(_env_file=None)
 
 
 def test_phase_eight_auto_realtime_migration_adds_stream_session_analysis_columns(
@@ -302,6 +327,9 @@ class RealtimeChannelSummaryRead(BaseModel):
 
 ```python
 # apps/api/settings.py
+FIXED_DEMO_CAMERA_IDS = tuple(f"demo-{index:02d}" for index in range(1, 15))
+
+
 class Settings(BaseSettings):
     api_prefix: str = "/api/v1"
     database_url: str = "postgresql+psycopg://citymot:citymot@localhost:5432/citymot"
@@ -312,6 +340,14 @@ class Settings(BaseSettings):
     result_manifest_path: Path = Field(default_factory=lambda: Path("runtime/demo/results/manifest.json"))
     demo_cache_enabled: bool = False
     demo_cache_camera_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("demo_cache_camera_ids")
+    @classmethod
+    def validate_demo_cache_camera_ids(cls, value: list[str]) -> list[str]:
+        invalid = [camera_id for camera_id in value if camera_id not in FIXED_DEMO_CAMERA_IDS]
+        if invalid:
+            raise ValueError("CITYMOT_DEMO_CACHE_CAMERA_IDS only supports demo-01 through demo-14")
+        return value
 ```
 
 ```python
@@ -389,7 +425,7 @@ git add apps/api/analysis/__init__.py apps/api/db/models/analysis.py apps/api/db
 git commit -m "feat: add auto realtime analysis persistence"
 ```
 
-## Task 2: Add `/devices` Startup Bootstrap and Automatic Job Creation
+## Task 2: Add `/devices` Startup Bootstrap Decision Order and Failure Fallback
 
 **Files:**
 - Create: `apps/api/analysis/bootstrap.py`
@@ -397,7 +433,7 @@ git commit -m "feat: add auto realtime analysis persistence"
 - Modify: `apps/api/devices/session_service.py`
 - Modify: `tests/system/test_stream_sessions.py`
 
-- [ ] **Step 1: Write the failing bootstrap tests**
+- [ ] **Step 1: Write the failing bootstrap and idempotency tests**
 
 ```python
 def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
@@ -409,7 +445,7 @@ def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
     get_settings.cache_clear()
 
     with SessionLocal() as session:
-        edge_node = EdgeNode(slug="edge-1", name="Edge 1", node_type="simulated_edge")
+        edge_node = EdgeNode(slug="edge-1", name="Edge 1", node_type="single_machine")
         camera = Camera(
             slug="demo-01",
             name="Demo 01",
@@ -436,16 +472,105 @@ def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
         assert session.scalar(select(func.count(AnalysisJob.id))) == 0
 
 
-def test_start_stream_session_queues_auto_startup_job_when_demo_cache_missing(
+def test_bootstrap_stream_session_analysis_reuses_current_active_monitoring_result_before_creating_auto_job(
+    configured_db: str,
+) -> None:
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="edge-1", name="Edge 1", node_type="single_machine")
+        camera = Camera(
+            slug="lab-cam-01",
+            name="Lab Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/2.mp4",
+        )
+        reusable_version = AnalysisResultVersion(
+            slug="realtime-lab-cam-01-session-4",
+            source_type="realtime",
+            display_name="Realtime Lab Cam 01 Session 4",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, reusable_version])
+        session.flush()
+
+        ingest_batch = ResultIngestBatch(
+            analysis_result_version_id=reusable_version.id,
+            camera_id=camera.id,
+            stream_session_id=1,
+            dataset_slug="session-demo-01",
+            batch_sequence=1,
+            payload_checksum="checksum",
+            dataset_started_at=datetime.now(UTC),
+            frame_count=1,
+            status="accepted",
+        )
+        session.add(ingest_batch)
+        session.flush()
+        session.add(
+            FrameResult(
+                analysis_result_version_id=reusable_version.id,
+                ingest_batch_id=ingest_batch.id,
+                camera_id=camera.id,
+                stream_session_id=1,
+                dataset_slug="session-demo-01",
+                source_frame_index=1,
+                source_timestamp_ms=0,
+                absolute_timestamp=datetime.now(UTC),
+                alignment_status="aligned",
+                raw_detections=[],
+                raw_events=[],
+            )
+        )
+        current_stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/2.mp4"},
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=reusable_version.id,
+            active_analysis_job_id=None,
+        )
+        next_stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/2.mp4"},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add_all([current_stream_session, next_stream_session])
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=next_stream_session,
+        )
+        session.refresh(next_stream_session)
+
+        assert next_stream_session.analysis_state == "ready_with_overlay"
+        assert next_stream_session.analysis_origin == "reused_realtime"
+        assert next_stream_session.active_result_version_id == reusable_version.id
+        assert next_stream_session.active_analysis_job_id is None
+        assert session.scalar(select(func.count(AnalysisJob.id))) == 0
+
+
+def test_start_stream_session_queues_auto_startup_job_when_no_reusable_result_exists(
     configured_db: str,
     monkeypatch,
 ) -> None:
-    monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
-    monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
+    monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "false")
     get_settings.cache_clear()
 
     with SessionLocal() as session:
-        edge_node = EdgeNode(slug="edge-1", name="Edge 1", node_type="simulated_edge")
+        edge_node = EdgeNode(slug="edge-1", name="Edge 1", node_type="single_machine")
         camera = Camera(
             slug="demo-01",
             name="Demo 01",
@@ -468,6 +593,100 @@ def test_start_stream_session_queues_auto_startup_job_when_demo_cache_missing(
         assert auto_job.job_type == "auto_startup"
         assert auto_job.requested_by_user_id is None
         assert auto_job.status == "queued"
+
+
+def test_bootstrap_stream_session_analysis_reuses_existing_queued_or_processing_job_for_same_active_session(
+    configured_db: str,
+) -> None:
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="edge-1", name="Edge 1", node_type="single_machine")
+        camera = Camera(
+            slug="lab-cam-03",
+            name="Lab Camera 03",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/4.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={"resolved_uri": "runtime/demo/streams/my14cams/4.mp4"},
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+        first_job_id = stream_session.active_analysis_job_id
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+
+        assert stream_session.active_analysis_job_id == first_job_id
+
+        existing_job = session.get(AnalysisJob, first_job_id)
+        assert existing_job is not None
+        existing_job.status = "processing"
+        session.add(existing_job)
+        session.commit()
+
+        bootstrap_stream_session_analysis(
+            session,
+            camera=camera,
+            stream_session=stream_session,
+        )
+        session.refresh(stream_session)
+
+        assert stream_session.active_analysis_job_id == first_job_id
+        assert session.scalar(select(func.count(AnalysisJob.id)).where(AnalysisJob.primary_camera_id == camera.id)) == 1
+
+
+def test_start_stream_session_marks_video_only_degraded_when_bootstrap_job_creation_fails(
+    configured_db: str,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "apps.api.analysis.bootstrap.create_auto_startup_analysis_job",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("bootstrap failed")),
+    )
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="edge-1", name="Edge 1", node_type="single_machine")
+        camera = Camera(
+            slug="lab-cam-02",
+            name="Lab Camera 02",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="runtime/demo/streams/my14cams/3.mp4",
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+        session.refresh(stream_session)
+
+        assert stream_session.status == "running"
+        assert stream_session.analysis_state == "video_only_degraded"
+        assert stream_session.analysis_origin == "bootstrap_failed"
+        assert stream_session.active_result_version_id is None
+        assert stream_session.active_analysis_job_id is None
+        assert stream_session.analysis_failure_stage == "bootstrap"
+        assert "bootstrap failed" in (stream_session.analysis_failure_reason or "")
 ```
 
 - [ ] **Step 2: Run the stream-session bootstrap tests and verify they fail**
@@ -475,86 +694,44 @@ def test_start_stream_session_queues_auto_startup_job_when_demo_cache_missing(
 Run:
 
 ```bash
-uv run pytest tests/system/test_stream_sessions.py -k "fixed_demo_cache_without_creating_auto_job or queues_auto_startup_job_when_demo_cache_missing" -v
+uv run pytest tests/system/test_stream_sessions.py -k "fixed_demo_cache_without_creating_auto_job or reuses_current_active_monitoring_result_before_creating_auto_job or queues_auto_startup_job_when_no_reusable_result_exists or reuses_existing_queued_or_processing_job_for_same_active_session or marks_video_only_degraded_when_bootstrap_job_creation_fails" -v
 ```
 
-Expected: FAIL because no analysis bootstrap runs during `start_stream_session`.
+Expected: FAIL because no analysis bootstrap runs during `start_stream_session`, there is no safe reusable active-monitoring result path, duplicate queued jobs are not coalesced, and bootstrap failures are not projected onto the stream session.
 
-- [ ] **Step 3: Implement demo-cache resolution and automatic startup job creation**
-
-```python
-# apps/api/analysis/bootstrap.py
-from __future__ import annotations
-
-from sqlalchemy import select
-from sqlalchemy.orm import Session
-
-from apps.api.db.models import AnalysisResultVersion, Camera, StreamSession
-from apps.api.settings import get_settings
-from apps.api.analysis.service import create_auto_startup_analysis_job
-
-
-def _demo_cache_slug(camera_slug: str) -> str:
-    return f"{camera_slug}-demo-cache"
-
-
-def _resolve_fixed_demo_cache_result_version(
-    db: Session,
-    *,
-    camera: Camera,
-) -> AnalysisResultVersion | None:
-    settings = get_settings()
-    if not settings.demo_cache_enabled:
-        return None
-    if camera.slug not in settings.demo_cache_camera_ids:
-        return None
-    return db.scalar(
-        select(AnalysisResultVersion).where(
-            AnalysisResultVersion.slug == _demo_cache_slug(camera.slug),
-            AnalysisResultVersion.source_type == "realtime",
-        )
-    )
-
-
-def bootstrap_stream_session_analysis(
-    db: Session,
-    *,
-    camera: Camera,
-    stream_session: StreamSession,
-) -> StreamSession:
-    fixed_cache = _resolve_fixed_demo_cache_result_version(db, camera=camera)
-    if fixed_cache is not None:
-        stream_session.analysis_state = "ready_with_overlay"
-        stream_session.analysis_origin = "demo_fixed_camera"
-        stream_session.active_result_version_id = fixed_cache.id
-        stream_session.active_analysis_job_id = None
-        stream_session.analysis_failure_stage = None
-        stream_session.analysis_failure_reason = None
-        db.add(stream_session)
-        db.commit()
-        db.refresh(stream_session)
-        return stream_session
-
-    auto_job = create_auto_startup_analysis_job(
-        db,
-        camera_id=camera.id,
-        camera_slug=camera.slug,
-        stream_session_id=stream_session.id,
-    )
-    stream_session.analysis_state = "starting_analysis"
-    stream_session.analysis_origin = "auto_startup"
-    stream_session.active_analysis_job_id = auto_job.id
-    stream_session.active_result_version_id = auto_job.target_result_version.id
-    stream_session.analysis_failure_stage = None
-    stream_session.analysis_failure_reason = None
-    db.add(stream_session)
-    db.commit()
-    db.refresh(stream_session)
-    return stream_session
-```
+- [ ] **Step 3: Implement the full bootstrap decision order and active-session idempotency**
 
 ```python
 # apps/api/analysis/service.py
+def find_reusable_active_monitoring_result_version(
+    db: Session,
+    *,
+    camera_id: int,
+) -> AnalysisResultVersion | None:
+    return db.scalar(
+        select(AnalysisResultVersion)
+        .where(
+            AnalysisResultVersion.source_type == "realtime",
+            AnalysisResultVersion.is_active.is_(True),
+            exists(
+                select(FrameResult.id).where(
+                    FrameResult.camera_id == camera_id,
+                    FrameResult.analysis_result_version_id == AnalysisResultVersion.id,
+                )
+            ),
+            exists(
+                select(StreamSession.id).where(
+                    StreamSession.camera_id == camera_id,
+                    StreamSession.active_result_version_id == AnalysisResultVersion.id,
+                    StreamSession.analysis_state == "ready_with_overlay",
+                    StreamSession.stopped_at.is_(None),
+                )
+            ),
+        )
+        .order_by(AnalysisResultVersion.created_at.desc(), AnalysisResultVersion.id.desc())
+    )
+
+
 def create_auto_startup_analysis_job(
     db: Session,
     *,
@@ -562,6 +739,19 @@ def create_auto_startup_analysis_job(
     camera_slug: str,
     stream_session_id: int,
 ) -> AnalysisJobRead:
+    existing_job = db.scalar(
+        select(AnalysisJob)
+        .where(
+            AnalysisJob.primary_camera_id == camera_id,
+            AnalysisJob.job_type == "auto_startup",
+            AnalysisJob.requested_note == f"auto_startup:{stream_session_id}",
+            AnalysisJob.status.in_(("queued", "processing")),
+        )
+        .order_by(AnalysisJob.id.desc())
+    )
+    if existing_job is not None:
+        return _job_to_read(db, existing_job)
+
     version_slug = f"realtime-{camera_slug}-session-{stream_session_id}"
     target_version = AnalysisResultVersion(
         slug=version_slug,
@@ -595,14 +785,64 @@ def create_auto_startup_analysis_job(
 ```
 
 ```python
+# apps/api/analysis/bootstrap.py
+def bootstrap_stream_session_analysis(
+    db: Session,
+    *,
+    camera: Camera,
+    stream_session: StreamSession,
+) -> StreamSession:
+    try:
+        fixed_cache = _resolve_fixed_demo_cache_result_version(db, camera=camera)
+        if fixed_cache is not None:
+            return _bind_ready_result(
+                db,
+                stream_session=stream_session,
+                result_version=fixed_cache,
+                origin="demo_fixed_camera",
+            )
+
+        reusable_result = find_reusable_active_monitoring_result_version(db, camera_id=camera.id)
+        if reusable_result is not None:
+            return _bind_ready_result(
+                db,
+                stream_session=stream_session,
+                result_version=reusable_result,
+                origin="reused_realtime",
+            )
+
+        auto_job = create_auto_startup_analysis_job(
+            db,
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session.id,
+        )
+        stream_session.analysis_state = "starting_analysis"
+        stream_session.analysis_origin = "auto_startup"
+        stream_session.active_analysis_job_id = auto_job.id
+        stream_session.active_result_version_id = auto_job.target_result_version.id
+        stream_session.analysis_failure_stage = None
+        stream_session.analysis_failure_reason = None
+    except Exception as exc:
+        stream_session.analysis_state = "video_only_degraded"
+        stream_session.analysis_origin = "bootstrap_failed"
+        stream_session.active_analysis_job_id = None
+        stream_session.active_result_version_id = None
+        stream_session.analysis_failure_stage = "bootstrap"
+        stream_session.analysis_failure_reason = str(exc)
+
+    db.add(stream_session)
+    db.commit()
+    db.refresh(stream_session)
+    return stream_session
+```
+
+```python
 # apps/api/devices/session_service.py
-from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
-
-
 def start_stream_session(db: Session, camera_id: int) -> StreamSession:
     runtime_manager.start_session(
         RuntimeSessionDescriptor(
-            camera_id=stream_session.camera_id,
+            camera_id=camera.id,
             camera_slug=camera.slug,
             stream_session_id=stream_session.id,
             stream_session_started_at=stream_session.started_at,
@@ -622,7 +862,16 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
         )
     )
     db.refresh(stream_session)
-    return bootstrap_stream_session_analysis(db, camera=camera, stream_session=stream_session)
+    stream_session = bootstrap_stream_session_analysis(
+        db,
+        camera=camera,
+        stream_session=stream_session,
+    )
+    try:
+        publish_realtime_dashboard_refreshes(camera.id)
+    except Exception:
+        LOGGER.exception("Failed to publish realtime dashboard refresh for started camera %s", camera.id)
+    return stream_session
 ```
 
 - [ ] **Step 4: Run the bootstrap tests and verify they pass**
@@ -630,7 +879,7 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
 Run:
 
 ```bash
-uv run pytest tests/system/test_stream_sessions.py -k "fixed_demo_cache_without_creating_auto_job or queues_auto_startup_job_when_demo_cache_missing" -v
+uv run pytest tests/system/test_stream_sessions.py -k "fixed_demo_cache_without_creating_auto_job or reuses_current_active_monitoring_result_before_creating_auto_job or queues_auto_startup_job_when_no_reusable_result_exists or reuses_existing_queued_or_processing_job_for_same_active_session or marks_video_only_degraded_when_bootstrap_job_creation_fails" -v
 ```
 
 Expected: PASS
@@ -642,15 +891,17 @@ git add apps/api/analysis/bootstrap.py apps/api/analysis/service.py apps/api/dev
 git commit -m "feat: bootstrap analysis on session start"
 ```
 
-## Task 3: Make Worker Completion Activate Session Results and Realtime Reads
+## Task 3: Make Worker Completion Activate Session Results and Publish Truthful Realtime State
 
 **Files:**
 - Modify: `apps/api/analysis/worker.py`
 - Modify: `apps/api/results/service.py`
+- Modify: `apps/api/realtime/schemas.py`
 - Modify: `apps/api/realtime/service.py`
 - Modify: `tests/system/test_results_service.py`
+- Modify: `tests/system/test_realtime_api.py`
 
-- [ ] **Step 1: Write the failing result-resolution tests**
+- [ ] **Step 1: Write the failing backend read-model tests**
 
 ```python
 def test_query_realtime_overlay_uses_active_stream_session_result_version(configured_db: str) -> None:
@@ -665,13 +916,7 @@ def test_query_realtime_overlay_uses_active_stream_session_result_version(config
             display_name="Realtime Demo 01 Session 7",
             is_active=True,
         )
-        offline_version = AnalysisResultVersion(
-            slug="offline-phase8-v1",
-            source_type="offline_reanalysis",
-            display_name="Offline Phase 8 V1",
-            is_active=True,
-        )
-        session.add_all([realtime_version, offline_version])
+        session.add(realtime_version)
         session.flush()
 
         stream_session = StreamSession(
@@ -738,49 +983,96 @@ def test_query_realtime_overlay_uses_active_stream_session_result_version(config
             start=frame.absolute_timestamp - timedelta(seconds=1),
             end=frame.absolute_timestamp + timedelta(seconds=1),
         )
+    assert overlay.result_version_id == realtime_version.id
+    assert overlay.frames[0].tracks[0].track_id == 77
 
-        assert overlay.result_version_id == realtime_version.id
-        assert overlay.frames[0].tracks[0].track_id == 77
 
-
-def test_auto_startup_worker_success_marks_stream_session_overlay_ready(configured_db: str) -> None:
+def test_auto_startup_worker_success_updates_session_and_publishes_refresh(configured_db: str, monkeypatch) -> None:
+    published_camera_ids: list[int] = []
+    monkeypatch.setattr(
+        "apps.api.analysis.worker.publish_realtime_dashboard_refreshes",
+        lambda camera_id: published_camera_ids.append(camera_id),
+    )
     with SessionLocal() as session:
-        job = session.scalar(select(AnalysisJob).where(AnalysisJob.job_type == "auto_startup"))
-        stream_session = session.scalar(select(StreamSession).where(StreamSession.active_analysis_job_id == job.id))
-
-        _set_stream_session_success(
-            session,
-            job_id=job.id,
+        camera = Camera(slug="demo-01", name="Demo 01", source_type="file", source_uri="video.mp4")
+        target_version = AnalysisResultVersion(
+            slug="realtime-demo-01-session-9",
+            source_type="realtime",
+            display_name="Realtime Demo 01 Session 9",
+            is_active=True,
         )
+        session.add_all([camera, target_version])
+        session.flush()
+
+        job = AnalysisJob(
+            requested_by_user_id=None,
+            job_type="auto_startup",
+            status="queued",
+            primary_camera_id=camera.id,
+            requested_camera_ids=[camera.id],
+            requested_anchor_at=datetime.now(UTC),
+            window_start=datetime.now(UTC),
+            window_end=datetime.now(UTC) + timedelta(seconds=1),
+            base_result_version_id=None,
+            target_result_version_id=target_version.id,
+        )
+        session.add(job)
+        session.flush()
+
+        stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=1,
+            normalized_source={"resolved_uri": "video.mp4"},
+            analysis_state="starting_analysis",
+            analysis_origin="auto_startup",
+            active_result_version_id=target_version.id,
+            active_analysis_job_id=job.id,
+        )
+        session.add(stream_session)
+        session.commit()
+
+        _set_stream_session_success(session, job_id=job.id)
         session.refresh(stream_session)
 
-        assert stream_session.analysis_state == "ready_with_overlay"
-        assert stream_session.analysis_failure_stage is None
-        assert stream_session.analysis_failure_reason is None
+    assert stream_session.analysis_state == "ready_with_overlay"
+    assert stream_session.analysis_failure_stage is None
+    assert stream_session.analysis_failure_reason is None
+    assert published_camera_ids == [stream_session.camera_id]
+
+
+def test_realtime_channel_summary_preserves_overlay_status_distinctions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    payload = response.json()
+    channel = next(item for item in payload["channels"] if item["camera_id"] == camera_id)
+    assert channel["overlay_status"] == "no_result_coverage"
+    assert channel["overlay_status_reason"] == "The active monitoring result version has no overlay coverage yet."
 ```
 
-- [ ] **Step 2: Run the result-resolution tests and verify they fail**
+- [ ] **Step 2: Run the backend read-model tests and verify they fail**
 
 Run:
 
 ```bash
-uv run pytest tests/system/test_results_service.py -k "active_stream_session_result_version or worker_success_marks_stream_session_overlay_ready" -v
+uv run pytest tests/system/test_results_service.py -k "active_stream_session_result_version or worker_success_updates_session_and_publishes_refresh" -v
+uv run pytest tests/system/test_realtime_api.py -k "overlay_status_distinctions" -v
 ```
 
-Expected: FAIL because realtime overlay queries do not currently read `stream_sessions.active_result_version_id`, and the worker does not update session analysis state.
+Expected: FAIL because realtime overlay queries do not currently read `stream_sessions.active_result_version_id`, worker completion does not publish dashboard refreshes, and realtime channel summaries do not expose explicit overlay-status distinctions.
 
-- [ ] **Step 3: Implement active-version resolution and worker session updates**
+- [ ] **Step 3: Implement active-version resolution, refresh publication, and explicit overlay status**
 
 ```python
 # apps/api/results/service.py
-def _active_stream_session(db: Session, *, camera_id: int) -> StreamSession | None:
-    return db.scalar(
-        select(StreamSession)
-        .where(StreamSession.camera_id == camera_id, StreamSession.stopped_at.is_(None))
-        .order_by(StreamSession.started_at.desc(), StreamSession.id.desc())
-    )
-
-
 def _active_realtime_result_version_id(db: Session, *, camera_id: int) -> int | None:
     session_row = _active_stream_session(db, camera_id=camera_id)
     if session_row is None:
@@ -795,84 +1087,102 @@ def query_realtime_overlay(
     start: datetime,
     end: datetime,
 ) -> ResultOverlayRead:
-    active_version_id = _active_realtime_result_version_id(db, camera_id=camera_id)
     return query_camera_result_overlay(
         db,
         camera_id=camera_id,
         start=start,
         end=end,
-        result_version_id=active_version_id,
+        result_version_id=_active_realtime_result_version_id(db, camera_id=camera_id),
     )
 ```
 
 ```python
-# apps/api/analysis/worker.py
-def _set_stream_session_success(
-    db: Session,
+# apps/api/realtime/schemas.py
+class RealtimeChannelSummaryRead(BaseModel):
+    camera_id: int
+    camera_slug: str
+    display_name: str
+    active_stream_session_id: int | None = None
+    stream_status: str
+    recording_health: str
+    result_freshness: str
+    analysis_state: Literal["ready_with_overlay", "starting_analysis", "video_only_degraded", "stopped"]
+    overlay_status: Literal[
+        "ready",
+        "analysis_running",
+        "analysis_failed",
+        "no_active_result_version",
+        "no_result_coverage",
+    ]
+    overlay_status_reason: str
+    analysis_origin: str | None = None
+    active_result_version_id: int | None = None
+    active_analysis_job_id: int | None = None
+    analysis_failure_stage: str | None = None
+    analysis_failure_reason: str | None = None
+    alert_count: int
+    latest_detection_count: int = 0
+    latest_track_count: int = 0
+    focus_recommended: bool = False
+    latest_error: str | None = None
+    history_handoff_url: str
+    focused: bool
+```
+
+```python
+# apps/api/realtime/service.py
+def _derive_overlay_status(
     *,
-    job_id: int,
-) -> None:
-    stream_session = db.scalar(
-        select(StreamSession).where(StreamSession.active_analysis_job_id == job_id)
-    )
+    active_session: StreamSession | None,
+    result_status: CameraResultStatusRead | None,
+) -> tuple[str, str]:
+    if active_session is None or active_session.status == "stopped":
+        return "no_active_result_version", "No active monitoring result is bound to this camera."
+    if active_session.analysis_state == "starting_analysis":
+        return "analysis_running", "Analysis is running and overlay will appear when results are ready."
+    if active_session.analysis_state == "video_only_degraded":
+        return "analysis_failed", active_session.analysis_failure_reason or "Analysis failed while video remained live."
+    if active_session.active_result_version_id is None:
+        return "no_active_result_version", "The current stream session has no active monitoring result version."
+    if result_status is None or result_status.latest_frame_timestamp is None:
+        return "no_result_coverage", "The active monitoring result version has no overlay coverage yet."
+    return "ready", "Overlay is ready for the current monitoring session."
+```
+
+```python
+# apps/api/analysis/worker.py
+def _set_stream_session_success(db: Session, *, job_id: int) -> None:
+    stream_session = db.scalar(select(StreamSession).where(StreamSession.active_analysis_job_id == job_id))
     if stream_session is None:
         return
     stream_session.analysis_state = "ready_with_overlay"
+    stream_session.analysis_origin = "auto_startup"
     stream_session.analysis_failure_stage = None
     stream_session.analysis_failure_reason = None
     db.add(stream_session)
+    db.flush()
+    publish_realtime_dashboard_refreshes(stream_session.camera_id)
 
 
-def _set_stream_session_failure(
-    db: Session,
-    *,
-    job_id: int,
-    failure_stage: str,
-    failure_reason: str,
-) -> None:
-    stream_session = db.scalar(
-        select(StreamSession).where(StreamSession.active_analysis_job_id == job_id)
-    )
+def _set_stream_session_failure(db: Session, *, job_id: int, failure_stage: str, failure_reason: str) -> None:
+    stream_session = db.scalar(select(StreamSession).where(StreamSession.active_analysis_job_id == job_id))
     if stream_session is None:
         return
     stream_session.analysis_state = "video_only_degraded"
     stream_session.analysis_failure_stage = failure_stage
     stream_session.analysis_failure_reason = failure_reason
     db.add(stream_session)
+    db.flush()
+    publish_realtime_dashboard_refreshes(stream_session.camera_id)
 ```
 
-```python
-# apps/api/realtime/service.py
-RealtimeChannelSummaryRead(
-    camera_id=camera.id,
-    camera_slug=camera.slug,
-    display_name=camera.name,
-    active_stream_session_id=active_session.id if active_session is not None else None,
-    stream_status=active_session.status if active_session is not None else camera.status,
-    recording_health=recording_status.health if recording_status is not None else "missing",
-    result_freshness=_result_freshness(result_status, now=now),
-    analysis_state=active_session.analysis_state if active_session is not None else "stopped",
-    analysis_origin=active_session.analysis_origin if active_session is not None else None,
-    active_result_version_id=active_session.active_result_version_id if active_session is not None else None,
-    active_analysis_job_id=active_session.active_analysis_job_id if active_session is not None else None,
-    analysis_failure_stage=active_session.analysis_failure_stage if active_session is not None else None,
-    analysis_failure_reason=active_session.analysis_failure_reason if active_session is not None else None,
-    alert_count=alert_count,
-    latest_detection_count=int(latest_frame_summary["latest_detection_count"]),
-    latest_track_count=int(latest_frame_summary["latest_track_count"]),
-    focus_recommended=focus_recommended,
-    latest_error=_coalesce_error(active_session.last_error if active_session else None, camera.last_error),
-    history_handoff_url=history_handoff_url,
-    focused=False,
-)
-```
-
-- [ ] **Step 4: Run the result-resolution tests and verify they pass**
+- [ ] **Step 4: Run the backend read-model tests and verify they pass**
 
 Run:
 
 ```bash
-uv run pytest tests/system/test_results_service.py -k "active_stream_session_result_version or worker_success_marks_stream_session_overlay_ready" -v
+uv run pytest tests/system/test_results_service.py -k "active_stream_session_result_version or worker_success_updates_session_and_publishes_refresh" -v
+uv run pytest tests/system/test_realtime_api.py -k "overlay_status_distinctions" -v
 ```
 
 Expected: PASS
@@ -880,19 +1190,168 @@ Expected: PASS
 - [ ] **Step 5: Commit the backend read-model wiring**
 
 ```bash
-git add apps/api/analysis/worker.py apps/api/results/service.py apps/api/realtime/service.py tests/system/test_results_service.py
-git commit -m "feat: wire auto analysis state into realtime reads"
+git add apps/api/analysis/worker.py apps/api/results/service.py apps/api/realtime/schemas.py apps/api/realtime/service.py tests/system/test_results_service.py tests/system/test_realtime_api.py
+git commit -m "feat: publish truthful realtime analysis state"
 ```
 
-## Task 4: Surface Analysis State in `/devices` and `/realtime`
+## Task 4: Keep `/history` Version-Aware While Defaulting to the Active Monitoring Result
+
+**Files:**
+- Modify: `apps/api/history/schemas.py`
+- Modify: `apps/api/history/service.py`
+- Modify: `tests/system/test_history_api.py`
+
+- [ ] **Step 1: Write the failing history-selection tests**
+
+```python
+def test_history_workspace_defaults_to_active_monitoring_result_version_when_query_omits_result_version(
+    configured_app: TestClient,
+    operator_token: str,
+) -> None:
+    response = configured_app.get(
+        "/api/v1/history/workspace",
+        params={"camera_id": 101},
+        headers=bearer_headers(operator_token),
+    )
+    payload = response.json()
+
+    assert response.status_code == 200
+    assert payload["selected_result_version"]["id"] == payload["detail_summary"]["active_monitoring_result_version_id"]
+    assert payload["selected_result_version"]["is_active_monitoring_version"] is True
+
+
+def test_history_workspace_keeps_manual_alternate_versions_selectable(
+    configured_app: TestClient,
+    operator_token: str,
+) -> None:
+    response = configured_app.get(
+        "/api/v1/history/workspace",
+        params={"camera_id": 101, "result_version_id": 999},
+        headers=bearer_headers(operator_token),
+    )
+    payload = response.json()
+
+    assert response.status_code == 200
+    assert payload["selected_result_version"]["id"] == 999
+    assert payload["selected_result_version"]["is_active_monitoring_version"] is False
+    assert payload["detail_summary"]["active_monitoring_result_version_id"] is not None
+```
+
+- [ ] **Step 2: Run the history-selection tests and verify they fail**
+
+Run:
+
+```bash
+uv run pytest tests/system/test_history_api.py -k "active_monitoring_result_version" -v
+```
+
+Expected: FAIL because `/history` does not yet default to the stream session's active monitoring result version and does not distinguish that version from manual alternates.
+
+- [ ] **Step 3: Implement active-monitoring version selection and flags**
+
+```python
+# apps/api/history/schemas.py
+class HistoryResultVersionOptionRead(BaseModel):
+    id: int
+    slug: str
+    source_type: str
+    display_name: str
+    availability_state: Literal["covered", "no_coverage", "incomplete", "degraded"]
+    is_selectable: bool
+    selected: bool
+    is_active_monitoring_version: bool
+
+
+class HistoryWorkspaceDetailSummaryRead(BaseModel):
+    anchor_at: datetime
+    window_start: datetime
+    window_end: datetime
+    primary_camera_id: int
+    primary_camera_name: str
+    result_version_id: int | None
+    result_version_slug: str | None
+    active_monitoring_result_version_id: int | None
+    active_monitoring_result_version_slug: str | None
+    alignment_warning_count_total: int
+    notes: list[str]
+```
+
+```python
+# apps/api/history/service.py
+def _active_monitoring_result_version_id(
+    db: Session,
+    *,
+    camera_id: int,
+) -> int | None:
+    active_session = db.scalar(
+        select(StreamSession)
+        .where(StreamSession.camera_id == camera_id, StreamSession.stopped_at.is_(None))
+        .order_by(StreamSession.started_at.desc(), StreamSession.id.desc())
+    )
+    if active_session is None:
+        return None
+    return active_session.active_result_version_id
+
+
+def build_history_workspace(
+    db: Session,
+    *,
+    user_id: int,
+    camera_ids: list[int] | None,
+    anchor_at: datetime | None,
+    primary_camera_id: int | None = None,
+    result_version_id: int | None = None,
+) -> HistoryWorkspaceSnapshotRead:
+    active_monitoring_result_version_id = _active_monitoring_result_version_id(
+        db,
+        camera_id=primary_camera.id,
+    )
+    effective_result_version_id = result_version_id or active_monitoring_result_version_id
+    version_options = [
+        HistoryResultVersionOptionRead(
+            id=version.id,
+            slug=version.slug,
+            source_type=version.source_type,
+            display_name=version.display_name,
+            availability_state=version.availability_state,
+            is_selectable=version.availability_state != "degraded",
+            selected=version.id == effective_result_version_id,
+            is_active_monitoring_version=version.id == active_monitoring_result_version_id,
+        )
+        for version in available_versions
+    ]
+```
+
+- [ ] **Step 4: Run the history-selection tests and verify they pass**
+
+Run:
+
+```bash
+uv run pytest tests/system/test_history_api.py -k "active_monitoring_result_version" -v
+```
+
+Expected: PASS
+
+- [ ] **Step 5: Commit the history backend update**
+
+```bash
+git add apps/api/history/schemas.py apps/api/history/service.py tests/system/test_history_api.py
+git commit -m "feat: default history to active monitoring results"
+```
+
+## Task 5: Surface Analysis State in `/devices`, `/realtime`, and `/history`
 
 **Files:**
 - Modify: `apps/web/src/devices/types.ts`
 - Modify: `apps/web/src/pages/DevicesPage.tsx`
 - Modify: `apps/web/src/realtime/types.ts`
 - Modify: `apps/web/src/pages/RealtimePage.tsx`
+- Modify: `apps/web/src/history/types.ts`
+- Modify: `apps/web/src/history/HistoryResultVersionPanel.tsx`
+- Modify: `apps/web/src/pages/HistoryPage.tsx`
 - Modify: `apps/web/src/pages/DevicesPage.test.tsx`
 - Modify: `apps/web/src/pages/RealtimePage.test.tsx`
+- Modify: `apps/web/src/pages/HistoryPage.test.tsx`
 
 - [ ] **Step 1: Write the failing frontend tests**
 
@@ -923,50 +1382,97 @@ test("shows startup analysis state on the devices page", async () => {
       ]),
     ),
   );
-
   render(<DevicesPage accessToken="token" canManageDevices />);
-
   expect(await screen.findByText("Analysis in progress")).toBeInTheDocument();
   expect(screen.getByText("auto startup")).toBeInTheDocument();
 });
 
 
-test("shows analyzing banner while overlay is not ready on realtime page", async () => {
-  mockGetRealtimeDashboard.mockResolvedValue({
-    channels: [
-      {
-        camera_id: 1,
-        camera_slug: "demo-01",
-        display_name: "Demo 01",
-        active_stream_session_id: 5,
-        stream_status: "running",
-        recording_health: "healthy",
-        result_freshness: "missing",
-        analysis_state: "starting_analysis",
-        analysis_origin: "auto_startup",
-        active_result_version_id: 12,
-        active_analysis_job_id: 44,
-        analysis_failure_stage: null,
-        analysis_failure_reason: null,
-        alert_count: 0,
-        latest_detection_count: 0,
-        latest_track_count: 0,
-        focus_recommended: false,
-        latest_error: null,
-        history_handoff_url: "/history?camera_id=1",
-        focused: true,
-      },
-    ],
-    focus: createFocusState(),
-    events: [],
-    media: [createPrimaryMediaDescriptor()],
-    server_time: "2026-04-03T08:00:00Z",
-    ws_ticket: "ticket",
-  });
-
+test("shows explicit overlay status on realtime page while analysis is running", async () => {
+  const dashboard = createDashboard(101);
+  dashboard.channels = dashboard.channels.map((channel) =>
+    channel.camera_id === 101
+      ? Object.assign({}, channel, {
+          analysis_state: "starting_analysis",
+          overlay_status: "analysis_running",
+          overlay_status_reason: "Analyzing stream, overlay will appear when ready.",
+          analysis_origin: "auto_startup",
+          active_result_version_id: 12,
+          active_analysis_job_id: 44,
+          analysis_failure_stage: null,
+          analysis_failure_reason: null,
+        })
+      : channel,
+  );
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(dashboard));
+  vi.stubGlobal("fetch", fetchMock);
   render(<RealtimePage accessToken="token" />);
-
   expect(await screen.findByText("Analyzing stream, overlay will appear when ready.")).toBeInTheDocument();
+});
+
+
+test("shows explicit no coverage messaging on realtime page", async () => {
+  const dashboard = createDashboard(101);
+  dashboard.channels = dashboard.channels.map((channel) =>
+    channel.camera_id === 101
+      ? Object.assign({}, channel, {
+          analysis_state: "ready_with_overlay",
+          overlay_status: "no_result_coverage",
+          overlay_status_reason: "The active monitoring result version has no overlay coverage yet.",
+          analysis_origin: "reused_realtime",
+          active_result_version_id: 12,
+          active_analysis_job_id: null,
+          analysis_failure_stage: null,
+          analysis_failure_reason: null,
+        })
+      : channel,
+  );
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(dashboard));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<RealtimePage accessToken="token" />);
+  expect(await screen.findByText("The active monitoring result version has no overlay coverage yet.")).toBeInTheDocument();
+});
+
+
+test("shows active monitoring badge in history result version panel", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          {
+            id: 9,
+            slug: "realtime-demo-01-session-9",
+            source_type: "realtime",
+            display_name: "Realtime Demo 01 Session 9",
+            availability_state: "covered",
+            is_selectable: true,
+            selected: true,
+            is_active_monitoring_version: true,
+          },
+          {
+            id: 12,
+            slug: "offline-phase8-v1",
+            source_type: "offline_reanalysis",
+            display_name: "Offline Phase 8 V1",
+            availability_state: "covered",
+            is_selectable: true,
+            selected: false,
+            is_active_monitoring_version: false,
+          },
+        ],
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  renderHistoryPage("/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z");
+  expect(await screen.findByText("Active monitoring")).toBeInTheDocument();
+  expect(screen.getByText("Manual alternate")).toBeInTheDocument();
 });
 ```
 
@@ -975,72 +1481,12 @@ test("shows analyzing banner while overlay is not ready on realtime page", async
 Run:
 
 ```bash
-npm --prefix apps/web test -- --run src/pages/DevicesPage.test.tsx src/pages/RealtimePage.test.tsx
+npm --prefix apps/web test -- --run src/pages/DevicesPage.test.tsx src/pages/RealtimePage.test.tsx src/pages/HistoryPage.test.tsx
 ```
 
-Expected: FAIL because the frontend types and components do not know about `analysis_state`.
+Expected: FAIL because the frontend types and components do not yet know about `overlay_status`, `overlay_status_reason`, or the active-monitoring history version flags.
 
 - [ ] **Step 3: Implement the UI state rendering**
-
-```ts
-// apps/web/src/devices/types.ts
-export type SessionAnalysisState =
-  | "ready_with_overlay"
-  | "starting_analysis"
-  | "video_only_degraded"
-  | "stopped";
-
-export type StreamSession = {
-  id: number;
-  camera_id: number;
-  status: SessionStatus;
-  health_state: string;
-  reconnect_attempts: number;
-  reconnect_backoff_seconds: number;
-  normalized_source: Record<string, unknown>;
-  analysis_state: SessionAnalysisState;
-  analysis_origin: string | null;
-  active_result_version_id: number | null;
-  active_analysis_job_id: number | null;
-  analysis_failure_stage: string | null;
-  analysis_failure_reason: string | null;
-  last_error: string | null;
-  started_at: string;
-  last_heartbeat_at: string | null;
-  stopped_at: string | null;
-};
-```
-
-```tsx
-// apps/web/src/pages/DevicesPage.tsx
-function formatAnalysisStateLabel(session: StreamSession | undefined) {
-  switch (session?.analysis_state) {
-    case "ready_with_overlay":
-      return "Analysis ready";
-    case "starting_analysis":
-      return "Analysis in progress";
-    case "video_only_degraded":
-      return "Video only";
-    default:
-      return "Analysis stopped";
-  }
-}
-
-function formatAnalysisStateDetail(session: StreamSession | undefined) {
-  if (session?.analysis_state === "starting_analysis") {
-    return "Platform is extracting frames and preparing BoxMOT overlay.";
-  }
-  if (session?.analysis_state === "video_only_degraded") {
-    return session.analysis_failure_reason ?? "Analysis failed while video remained available.";
-  }
-  if (session?.analysis_state === "ready_with_overlay") {
-    return session.analysis_origin === "demo_fixed_camera"
-      ? "Using prepared demo cache."
-      : "Overlay is active for the current session.";
-  }
-  return "No analysis is active for this session.";
-}
-```
 
 ```ts
 // apps/web/src/realtime/types.ts
@@ -1053,6 +1499,13 @@ export type RealtimeChannelSummary = {
   recording_health: string;
   result_freshness: string;
   analysis_state: "ready_with_overlay" | "starting_analysis" | "video_only_degraded" | "stopped";
+  overlay_status:
+    | "ready"
+    | "analysis_running"
+    | "analysis_failed"
+    | "no_active_result_version"
+    | "no_result_coverage";
+  overlay_status_reason: string;
   analysis_origin: string | null;
   active_result_version_id: number | null;
   active_analysis_job_id: number | null;
@@ -1070,20 +1523,84 @@ export type RealtimeChannelSummary = {
 
 ```tsx
 // apps/web/src/pages/RealtimePage.tsx
-const activeAnalysisState = activeChannel?.analysis_state ?? "stopped";
-const activeAnalysisFailureReason = activeChannel?.analysis_failure_reason ?? null;
+const activeOverlayStatus = activeChannel?.overlay_status ?? "no_active_result_version";
+const activeOverlayStatusReason =
+  activeChannel?.overlay_status_reason ?? "No active monitoring result is bound to this camera.";
 
-{activeAnalysisState === "starting_analysis" ? (
-  <p className="primary-stage__status" role="status">
-    Analyzing stream, overlay will appear when ready.
+{activeOverlayStatus !== "ready" ? (
+  <p className="primary-stage__status" role={activeOverlayStatus === "analysis_failed" ? "alert" : "status"}>
+    {activeOverlayStatusReason}
   </p>
 ) : null}
+```
 
-{activeAnalysisState === "video_only_degraded" ? (
-  <p className="primary-stage__status" role="alert">
-    Overlay unavailable: {activeAnalysisFailureReason ?? "analysis failed while video stayed online."}
-  </p>
-) : null}
+```ts
+// apps/web/src/history/types.ts
+export type HistoryResultVersionOption = {
+  id: number;
+  slug: string;
+  source_type: "realtime" | "offline_reanalysis";
+  display_name: string;
+  availability_state: HistoryResultVersionAvailabilityState;
+  is_selectable: boolean;
+  selected: boolean;
+  is_active_monitoring_version: boolean;
+};
+
+export type HistoryWorkspaceSnapshot = {
+  selection: HistoryWorkspaceSelection;
+  available_cameras: HistoryAvailableCamera[];
+  available_result_versions: HistoryResultVersionOption[];
+  selected_result_version: HistoryResultVersionOption | null;
+  recent_analysis_jobs: HistoryAnalysisJobSummary[];
+  primary_channel: HistoryWorkspaceChannel;
+  secondary_channels: HistoryWorkspaceChannel[];
+  detail_summary: {
+    anchor_at: string;
+    window_start: string;
+    window_end: string;
+    primary_camera_id: number;
+    primary_camera_name: string;
+    result_version_id: number | null;
+    result_version_slug: string | null;
+    active_monitoring_result_version_id: number | null;
+    active_monitoring_result_version_slug: string | null;
+    alignment_warning_count_total: number;
+    notes: string[];
+  };
+  timelines: HistoryTimeline[];
+  overlays: HistoryOverlay[];
+  media: HistoryMediaDescriptor[];
+  export_capabilities: HistoryExportCapabilities;
+  analysis_job_capabilities: {
+    create: boolean;
+    poll: boolean;
+  };
+  track_search_capabilities: {
+    detail: boolean;
+    search: boolean;
+  };
+  server_time: string;
+};
+```
+
+```tsx
+// apps/web/src/history/HistoryResultVersionPanel.tsx
+function formatOptionRoleLabel(option: HistoryResultVersionOption) {
+  return option.is_active_monitoring_version ? "Active monitoring" : "Manual alternate";
+}
+
+<div className="history-phase8-panel__list-meta">
+  <span className="history-phase8-panel__badge">
+    {option.source_type}
+  </span>
+  <span className="history-phase8-panel__badge">
+    {formatOptionRoleLabel(option)}
+  </span>
+  <span className="history-phase8-panel__badge history-phase8-panel__badge--state">
+    {option.availability_state}
+  </span>
+</div>
 ```
 
 - [ ] **Step 4: Run the frontend tests and verify they pass**
@@ -1091,7 +1608,7 @@ const activeAnalysisFailureReason = activeChannel?.analysis_failure_reason ?? nu
 Run:
 
 ```bash
-npm --prefix apps/web test -- --run src/pages/DevicesPage.test.tsx src/pages/RealtimePage.test.tsx
+npm --prefix apps/web test -- --run src/pages/DevicesPage.test.tsx src/pages/RealtimePage.test.tsx src/pages/HistoryPage.test.tsx
 ```
 
 Expected: PASS
@@ -1099,11 +1616,11 @@ Expected: PASS
 - [ ] **Step 5: Commit the UI**
 
 ```bash
-git add apps/web/src/devices/types.ts apps/web/src/pages/DevicesPage.tsx apps/web/src/realtime/types.ts apps/web/src/pages/RealtimePage.tsx apps/web/src/pages/DevicesPage.test.tsx apps/web/src/pages/RealtimePage.test.tsx
-git commit -m "feat: surface realtime analysis state in devices and dashboard"
+git add apps/web/src/devices/types.ts apps/web/src/pages/DevicesPage.tsx apps/web/src/realtime/types.ts apps/web/src/pages/RealtimePage.tsx apps/web/src/history/types.ts apps/web/src/history/HistoryResultVersionPanel.tsx apps/web/src/pages/HistoryPage.tsx apps/web/src/pages/DevicesPage.test.tsx apps/web/src/pages/RealtimePage.test.tsx apps/web/src/pages/HistoryPage.test.tsx
+git commit -m "feat: surface realtime analysis state in ui"
 ```
 
-## Task 5: Update Docs and Run End-to-End Verification
+## Task 6: Update Docs and Run End-to-End Verification
 
 **Files:**
 - Modify: `README.md`
@@ -1112,14 +1629,14 @@ git commit -m "feat: surface realtime analysis state in devices and dashboard"
 - [ ] **Step 1: Write the failing docs expectation test**
 
 ```python
-from pathlib import Path
-
-
-def test_readme_mentions_demo_cache_bootstrap() -> None:
+def test_readme_mentions_auto_realtime_bootstrap_and_history_defaulting() -> None:
     readme = Path("README.md").read_text(encoding="utf-8")
     assert "CITYMOT_DEMO_CACHE_ENABLED" in readme
     assert "CITYMOT_DEMO_CACHE_CAMERA_IDS" in readme
     assert "Starting a camera session from /devices automatically bootstraps analysis" in readme
+    assert "reusable active realtime result" in readme
+    assert "demo-01 through demo-14" in readme
+    assert "history defaults to the active monitoring result version" in readme
 ```
 
 - [ ] **Step 2: Run the docs test and verify it fails**
@@ -1127,10 +1644,10 @@ def test_readme_mentions_demo_cache_bootstrap() -> None:
 Run:
 
 ```bash
-uv run pytest tests/system/test_runtime_files.py -k "demo_cache_bootstrap" -v
+uv run pytest tests/system/test_runtime_files.py -k "auto_realtime_bootstrap_and_history_defaulting" -v
 ```
 
-Expected: FAIL because README does not yet describe the new behavior.
+Expected: FAIL because README does not yet describe the full startup decision order or the `/history` default-selection behavior.
 
 - [ ] **Step 3: Update README workflow documentation**
 
@@ -1140,11 +1657,12 @@ Expected: FAIL because README does not yet describe the new behavior.
 Starting a camera session from `/devices` automatically bootstraps analysis.
 
 - If `CITYMOT_DEMO_CACHE_ENABLED=true` and the camera slug is listed in `CITYMOT_DEMO_CACHE_CAMERA_IDS`, the session first tries the fixed demo cache slug `<camera-slug>-demo-cache`.
-- If the fixed demo cache does not exist, the platform creates an automatic BoxMOT startup job and `/realtime` shows an analyzing state until overlay results arrive.
-- Automatic startup analysis keeps the frozen baseline:
-  - detector: `yolov8m_pretrain_crowdhuman`
-  - reid: `osnet_x0_25_msmt17`
-  - tracker: `bytetrack`
+- `CITYMOT_DEMO_CACHE_CAMERA_IDS` is intentionally limited to the fixed demonstration set `demo-01` through `demo-14`.
+- If fixed demo cache is not available, the platform next tries a reusable active realtime result version for the same camera.
+- If no reusable result exists, the platform creates an automatic BoxMOT startup job and `/realtime` shows an analyzing state until overlay results arrive.
+- If an `auto_startup` job for the same camera and active session is already queued or processing, the platform reuses that job instead of creating a duplicate.
+- If bootstrap fails, the video session can remain live while `/devices` and `/realtime` truthfully show degraded analysis state.
+- `/history` remains version-aware, but defaults to the active monitoring result version when the operator does not manually choose an alternate version.
 ```
 
 - [ ] **Step 4: Run focused verification**
@@ -1153,9 +1671,11 @@ Run:
 
 ```bash
 uv run pytest tests/system/test_analysis_models.py -k "auto_startup_analysis_contract or auto_realtime_analysis_settings or auto_realtime_migration" -v
-uv run pytest tests/system/test_stream_sessions.py -k "fixed_demo_cache_without_creating_auto_job or queues_auto_startup_job_when_demo_cache_missing" -v
-uv run pytest tests/system/test_results_service.py -k "active_stream_session_result_version or worker_success_marks_stream_session_overlay_ready" -v
-npm --prefix apps/web test -- --run src/pages/DevicesPage.test.tsx src/pages/RealtimePage.test.tsx
+uv run pytest tests/system/test_stream_sessions.py -k "fixed_demo_cache_without_creating_auto_job or reuses_current_active_monitoring_result_before_creating_auto_job or queues_auto_startup_job_when_no_reusable_result_exists or reuses_existing_queued_or_processing_job_for_same_active_session or marks_video_only_degraded_when_bootstrap_job_creation_fails" -v
+uv run pytest tests/system/test_results_service.py -k "active_stream_session_result_version or worker_success_updates_session_and_publishes_refresh" -v
+uv run pytest tests/system/test_realtime_api.py -k "overlay_status_distinctions" -v
+uv run pytest tests/system/test_history_api.py -k "active_monitoring_result_version" -v
+npm --prefix apps/web test -- --run src/pages/DevicesPage.test.tsx src/pages/RealtimePage.test.tsx src/pages/HistoryPage.test.tsx
 ```
 
 Expected:
@@ -1166,12 +1686,12 @@ Expected:
 - [ ] **Step 5: Commit docs and final verification**
 
 ```bash
-git add README.md
+git add README.md tests/system/test_runtime_files.py
 git commit -m "docs: describe automatic realtime analysis bootstrap"
 ```
 
 ## Self-Review
 
-- **Spec coverage:** The plan covers automatic `/devices` bootstrap, fixed `demo-01` through `demo-14` reuse, truthful analyzing/degraded frontend states, worker completion updates, and continued `/history` result-version compatibility by keeping result versions active on stream sessions.
-- **Placeholder scan:** Removed vague phrases from the design and replaced them with explicit fields, filenames, commands, and slug conventions.
-- **Type consistency:** The plan consistently uses `analysis_state`, `analysis_origin`, `active_result_version_id`, `active_analysis_job_id`, `analysis_failure_stage`, and `analysis_failure_reason` across models, APIs, and frontend types.
+- **Spec coverage:** The revised plan now covers the full startup decision order from the raw spec: fixed demo cache limited to `demo-01` through `demo-14`, reusable active monitoring realtime result reuse, automatic startup job creation with no duplicate queued/processing jobs for the same active session, and explicit degraded fallback. It also adds explicit `/history` tasks so the active monitoring result version becomes the default selection without removing manual offline re-analysis and manual version switching.
+- **Placeholder scan:** Removed the prior silent narrowing. The new tasks call out the missing reusable-result path, worker-triggered realtime refresh publication, explicit overlay-status distinctions, and `/history` active-monitoring labeling with exact file targets and commands.
+- **Type consistency:** The plan consistently uses `analysis_state`, `analysis_origin`, `active_result_version_id`, `active_analysis_job_id`, `analysis_failure_stage`, `analysis_failure_reason`, `overlay_status`, `overlay_status_reason`, and `is_active_monitoring_version` across backend contracts, read models, and frontend types.
