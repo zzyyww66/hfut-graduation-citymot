@@ -12,6 +12,7 @@ type ApiRequestOptions = {
   accessToken?: string;
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  timeoutMs?: number;
 };
 
 type ErrorPayload = {
@@ -31,6 +32,7 @@ export class ApiError extends Error {
 }
 
 let runtimeConfigPromise: Promise<RuntimeConfig> | null = null;
+const DEFAULT_API_REQUEST_TIMEOUT_MS = 10_000;
 
 function isRuntimeConfig(value: unknown): value is RuntimeConfig {
   if (typeof value !== "object" || value === null) {
@@ -50,7 +52,7 @@ function parseJsonBody(rawBody: string): unknown {
 }
 
 async function loadRuntimeConfig(): Promise<RuntimeConfig> {
-  const response = await fetch(RUNTIME_CONFIG_PATH, {
+  const response = await fetchWithTimeout(RUNTIME_CONFIG_PATH, {
     headers: {
       Accept: "application/json",
     },
@@ -142,6 +144,45 @@ export function resetApiRuntimeConfigForTests(): void {
   runtimeConfigPromise = null;
 }
 
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  timeoutMs: number = DEFAULT_API_REQUEST_TIMEOUT_MS,
+): Promise<Response> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return fetch(input, init);
+  }
+
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => {
+    controller.abort(new DOMException("Request timed out.", "AbortError"));
+  }, timeoutMs);
+  const upstreamSignal = init.signal;
+
+  if (upstreamSignal !== undefined) {
+    if (upstreamSignal.aborted) {
+      controller.abort(upstreamSignal.reason);
+    } else {
+      upstreamSignal.addEventListener(
+        "abort",
+        () => {
+          controller.abort(upstreamSignal.reason);
+        },
+        { once: true },
+      );
+    }
+  }
+
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+  }
+}
+
 export async function apiRequest<T>(
   path: string,
   options: ApiRequestOptions = {},
@@ -159,13 +200,17 @@ export async function apiRequest<T>(
     headers.Authorization = `Bearer ${options.accessToken}`;
   }
 
-  const response = await fetch(await buildApiUrl(path), {
+  const response = await fetchWithTimeout(
+    await buildApiUrl(path),
+    {
     method: options.method ?? (options.body === undefined ? "GET" : "POST"),
     headers,
     body:
       options.body === undefined ? undefined : JSON.stringify(options.body),
     signal: options.signal,
-  });
+    },
+    options.timeoutMs,
+  );
 
   const rawBody = await response.text();
   const parsedBody = parseJsonBody(rawBody);

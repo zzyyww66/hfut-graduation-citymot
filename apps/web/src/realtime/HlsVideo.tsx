@@ -5,8 +5,14 @@ import type { VideoHTMLAttributes } from "react";
 import { resolveRuntimeUrl } from "../lib/api";
 import type { RealtimeMediaDescriptor } from "./types";
 
+export type HlsPlaybackState = {
+  currentTimeSeconds: number;
+  durationSeconds: number | null;
+};
+
 type HlsVideoProps = Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> & {
   media: RealtimeMediaDescriptor | null;
+  onPlaybackStateChange?: (state: HlsPlaybackState | null) => void;
 };
 
 const HLS_MIME_TYPE = "application/vnd.apple.mpegurl";
@@ -15,10 +21,17 @@ function canUseNativeHls(video: HTMLVideoElement) {
   return video.canPlayType(HLS_MIME_TYPE) === "probably";
 }
 
-export function HlsVideo({ media, ...videoProps }: HlsVideoProps) {
+export function HlsVideo({
+  media,
+  onPlaybackStateChange,
+  ...videoProps
+}: HlsVideoProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const playbackStateChangeRef = useRef(onPlaybackStateChange);
   const mediaStatus = media?.status ?? null;
   const playlistUrl = media?.playlist_url ?? null;
+
+  playbackStateChangeRef.current = onPlaybackStateChange;
 
   useEffect(() => {
     const video = videoRef.current;
@@ -30,8 +43,34 @@ export function HlsVideo({ media, ...videoProps }: HlsVideoProps) {
       return;
     }
 
+    const emitPlaybackState = () => {
+      const playbackStateChange = playbackStateChangeRef.current;
+
+      if (playbackStateChange === undefined) {
+        return;
+      }
+
+      const durationSeconds =
+        Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+
+      playbackStateChange({
+        currentTimeSeconds: video.currentTime,
+        durationSeconds,
+      });
+    };
+
+    const handlePlaybackReset = () => {
+      playbackStateChangeRef.current?.(null);
+    };
+
+    video.addEventListener("durationchange", emitPlaybackState);
+    video.addEventListener("emptied", handlePlaybackReset);
+    video.addEventListener("loadedmetadata", emitPlaybackState);
+    video.addEventListener("timeupdate", emitPlaybackState);
+
     if (!src) {
       video.removeAttribute("src");
+      handlePlaybackReset();
       return;
     }
 
@@ -71,6 +110,11 @@ export function HlsVideo({ media, ...videoProps }: HlsVideoProps) {
 
     return () => {
       isCurrent = false;
+      video.removeEventListener("durationchange", emitPlaybackState);
+      video.removeEventListener("emptied", handlePlaybackReset);
+      video.removeEventListener("loadedmetadata", emitPlaybackState);
+      video.removeEventListener("timeupdate", emitPlaybackState);
+      handlePlaybackReset();
       hls?.destroy();
     };
   }, [mediaStatus, playlistUrl]);

@@ -6,6 +6,7 @@ import type {
 type RealtimeOverlayLayerProps = {
   ariaLabel: string;
   className?: string;
+  frameTimestampMs?: number | null;
   overlay: RealtimeOverlay;
 };
 
@@ -19,6 +20,45 @@ const DEFAULT_OVERLAY_HEIGHT = 720;
 
 function getLatestFrame(overlay: RealtimeOverlay) {
   return overlay.frames[overlay.frames.length - 1] ?? null;
+}
+
+function parseTimestampMs(timestamp: string) {
+  const parsed = Date.parse(timestamp);
+
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function getFrameIndexForTimestamp(
+  overlay: RealtimeOverlay,
+  frameTimestampMs: number | null | undefined,
+) {
+  if (
+    frameTimestampMs === null ||
+    frameTimestampMs === undefined ||
+    Number.isNaN(frameTimestampMs) ||
+    overlay.frames.length === 0
+  ) {
+    return overlay.frames.length - 1;
+  }
+
+  let nearestIndex = overlay.frames.length - 1;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+
+  overlay.frames.forEach((frame, index) => {
+    const absoluteTimestampMs = parseTimestampMs(frame.absolute_timestamp);
+
+    if (absoluteTimestampMs === null) {
+      return;
+    }
+
+    const distance = Math.abs(absoluteTimestampMs - frameTimestampMs);
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearestIndex = index;
+    }
+  });
+
+  return nearestIndex;
 }
 
 function getBoxCenter([x1, y1, x2, y2]: RealtimeOverlayBox): OverlayPoint {
@@ -46,10 +86,10 @@ function getViewBox(overlay: RealtimeOverlay) {
   return `0 0 ${width} ${height}`;
 }
 
-function buildTrackTailPoints(overlay: RealtimeOverlay) {
+function buildTrackTailPoints(overlay: RealtimeOverlay, frameIndex: number) {
   const pointsByTrackId = new Map<number, OverlayPoint[]>();
 
-  overlay.frames.forEach((frame) => {
+  overlay.frames.slice(0, frameIndex + 1).forEach((frame) => {
     frame.tracks.forEach((track) => {
       const currentPoints = pointsByTrackId.get(track.track_id) ?? [];
       currentPoints.push(getBoxCenter(track.bbox));
@@ -63,15 +103,18 @@ function buildTrackTailPoints(overlay: RealtimeOverlay) {
 export function RealtimeOverlayLayer({
   ariaLabel,
   className,
+  frameTimestampMs,
   overlay,
 }: RealtimeOverlayLayerProps) {
-  const latestFrame = getLatestFrame(overlay);
+  const frameIndex = getFrameIndexForTimestamp(overlay, frameTimestampMs);
+  const latestFrame =
+    frameIndex < 0 ? getLatestFrame(overlay) : overlay.frames[frameIndex] ?? null;
 
   if (latestFrame === null) {
     return null;
   }
 
-  const trackTailPoints = buildTrackTailPoints(overlay);
+  const trackTailPoints = buildTrackTailPoints(overlay, Math.max(frameIndex, 0));
 
   return (
     <svg

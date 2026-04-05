@@ -17,6 +17,7 @@ function jsonResponse(body: unknown, init: ResponseInit = {}) {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   resetApiRuntimeConfigForTests();
 });
@@ -70,5 +71,43 @@ describe("API runtime config", () => {
       buildApiWebSocketUrl("/realtime/ws?ticket=phase6-ticket"),
     ).resolves.toBe("wss://realtime.citymot.test/api/internal/realtime/ws?ticket=phase6-ticket");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("aborts API requests that exceed the configured timeout", async () => {
+    vi.useFakeTimers();
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+
+      if (url === "/citymot-runtime.json") {
+        return Promise.resolve(
+          jsonResponse({
+            app_name: "Configured City MOT",
+            api_prefix: "/api/internal",
+            api_base_url: "http://localhost:9000/api/internal",
+          }),
+        );
+      }
+
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        });
+      });
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const requestPromise = apiRequest<{ status: string }>("/auth/me", {
+      timeoutMs: 50,
+    });
+    const expectation = expect(requestPromise).rejects.toMatchObject({
+      name: "AbortError",
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+
+    await expectation;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

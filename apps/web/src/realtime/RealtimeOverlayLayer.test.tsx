@@ -45,4 +45,25 @@ describe("RealtimeOverlayLayer", () => {
     expect(layer.querySelectorAll('[data-overlay-kind="track-tail"]')).toHaveLength(1);
     expect(layer.querySelector('[data-overlay-label="track-7"]')).not.toBeNull();
   });
+
+  test("renders the frame nearest to the requested playback timestamp", () => {
+    render(
+      <RealtimeOverlayLayer
+        ariaLabel="Playback-synced overlay layer"
+        frameTimestampMs={Date.parse("2026-03-31T02:00:02Z")}
+        overlay={overlay}
+      />,
+    );
+
+    const layer = screen.getByLabelText("Playback-synced overlay layer");
+    const trackBox = layer.querySelector('[data-overlay-kind="track-box"]');
+    const detectionBox = layer.querySelector('[data-overlay-kind="detection-box"]');
+
+    expect(trackBox).not.toBeNull();
+    expect(detectionBox).not.toBeNull();
+    expect(trackBox).toHaveAttribute("x", "12");
+    expect(trackBox).toHaveAttribute("y", "22");
+    expect(detectionBox).toHaveAttribute("x", "10");
+    expect(detectionBox).toHaveAttribute("y", "20");
+  });
 });

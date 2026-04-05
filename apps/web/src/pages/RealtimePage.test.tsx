@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { resetApiRuntimeConfigForTests } from "../lib/api";
-import type { RealtimeFocusState } from "../realtime/types";
+import type { RealtimeDashboardSnapshot, RealtimeFocusState } from "../realtime/types";
 
 import { RealtimePage } from "./RealtimePage";
 
@@ -30,18 +30,38 @@ const socketMock = vi.hoisted(() => ({
   handlers: null as Record<string, unknown> | null,
 }));
 
+const hlsVideoMock = vi.hoisted(() => ({
+  playbackCallbacks: new Map<
+    number,
+    ((state: { currentTimeSeconds: number; durationSeconds: number | null } | null) => void) | undefined
+  >(),
+}));
+
 vi.mock("../realtime/HlsVideo", () => ({
   HlsVideo: ({
     media,
+    onPlaybackStateChange,
     ...videoProps
   }: {
     media: { camera_id: number; profile: string } | null;
+    onPlaybackStateChange?: (state: {
+      currentTimeSeconds: number;
+      durationSeconds: number | null;
+    } | null) => void;
   } & Record<string, unknown>) => (
-    <video
-      {...videoProps}
-      data-camera-id={media?.camera_id ?? "none"}
-      data-profile={media?.profile ?? "none"}
-    />
+    (() => {
+      if (media?.camera_id !== undefined) {
+        hlsVideoMock.playbackCallbacks.set(media.camera_id, onPlaybackStateChange);
+      }
+
+      return (
+        <video
+          {...videoProps}
+          data-camera-id={media?.camera_id ?? "none"}
+          data-profile={media?.profile ?? "none"}
+        />
+      );
+    })()
   ),
 }));
 
@@ -109,7 +129,7 @@ function createDashboard(
       title: string;
     }>;
   } = {},
-) {
+): RealtimeDashboardSnapshot {
   const channels = Array.from({ length: 16 }, (_, index) => {
     const cameraId = 101 + index;
 
@@ -386,6 +406,7 @@ function installFetchStub({
 
 beforeEach(() => {
   setViewportWidth(1_280);
+  hlsVideoMock.playbackCallbacks.clear();
   socketMock.close.mockClear();
   socketMock.connect.mockClear();
   socketMock.handlers = null;
@@ -1534,6 +1555,80 @@ test("renders the newest overlay counts and actual secondary overlay layers", as
   expect(
     secondaryOverlayLayer.querySelectorAll('[data-overlay-kind="detection-box"]'),
   ).toHaveLength(2);
+});
+
+test("syncs the primary overlay frame to the current primary video playback position", async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = input.toString();
+
+    if (url === "/citymot-runtime.json") {
+      return jsonResponse(runtimeConfig);
+    }
+
+    if (url.endsWith("/realtime/dashboard")) {
+      return jsonResponse(createDashboard(101));
+    }
+
+    if (url.endsWith("/realtime/focus")) {
+      return jsonResponse(createFocusState(101));
+    }
+
+    const overlayMatch = url.match(/\/realtime\/cameras\/(\d+)\/overlay\?/);
+    if (overlayMatch) {
+      return jsonResponse({
+        ...createOverlay(Number(overlayMatch[1])),
+        frames: [
+          {
+            absolute_timestamp: "2026-03-31T02:00:01Z",
+            alignment_status: "aligned",
+            detections: [{ bbox: [20, 30, 150, 210], score: 0.92, class_id: 0 }],
+            id: 1_001,
+            tracks: [{ track_id: 101, bbox: [20, 30, 150, 210], score: 0.89, class_id: 0 }],
+          },
+          {
+            absolute_timestamp: "2026-03-31T02:00:09Z",
+            alignment_status: "aligned",
+            detections: [{ bbox: [24, 34, 154, 214], score: 0.93, class_id: 0 }],
+            id: 1_002,
+            tracks: [{ track_id: 101, bbox: [24, 34, 154, 214], score: 0.91, class_id: 0 }],
+          },
+        ],
+      });
+    }
+
+    throw new Error(`Unhandled request: ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<RealtimePage accessToken="operator-token" />);
+
+  await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
+
+  const callback = hlsVideoMock.playbackCallbacks.get(101);
+  expect(callback).toBeTypeOf("function");
+
+  act(() => {
+    callback?.({ currentTimeSeconds: 0, durationSeconds: 8 });
+  });
+
+  const primaryLayer = screen.getByLabelText("Primary overlay layer");
+  await waitFor(() => {
+    expect(primaryLayer.querySelector('[data-overlay-kind="track-box"]')).toHaveAttribute(
+      "x",
+      "20",
+    );
+  });
+
+  act(() => {
+    callback?.({ currentTimeSeconds: 8, durationSeconds: 8 });
+  });
+
+  await waitFor(() => {
+    expect(primaryLayer.querySelector('[data-overlay-kind="track-box"]')).toHaveAttribute(
+      "x",
+      "24",
+    );
+  });
 });
 
 test("shows explicit realtime overlay status while analysis is running and when coverage is missing", async () => {

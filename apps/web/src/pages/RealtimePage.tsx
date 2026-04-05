@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { HlsVideo } from "../realtime/HlsVideo";
+import type { HlsPlaybackState } from "../realtime/HlsVideo";
 import { RealtimeOverlayLayer } from "../realtime/RealtimeOverlayLayer";
 import {
   getRealtimeDashboard,
@@ -339,6 +340,70 @@ function getLatestOverlayFrameTimestampMs(overlay: RealtimeOverlay | null) {
   return parseTimestampMs(getLatestOverlayFrame(overlay)?.absolute_timestamp);
 }
 
+function getOverlayFrameForPlayback(
+  overlay: RealtimeOverlay | null,
+  playbackState: HlsPlaybackState | null | undefined,
+) {
+  if (overlay === null || overlay.frames.length === 0) {
+    return null;
+  }
+
+  const durationSeconds = playbackState?.durationSeconds ?? null;
+  const currentTimeSeconds = playbackState?.currentTimeSeconds ?? null;
+  const firstFrameTimestampMs = parseTimestampMs(overlay.frames[0]?.absolute_timestamp);
+  const lastFrameTimestampMs = parseTimestampMs(
+    overlay.frames[overlay.frames.length - 1]?.absolute_timestamp,
+  );
+
+  if (
+    firstFrameTimestampMs === null ||
+    lastFrameTimestampMs === null ||
+    durationSeconds === null ||
+    !Number.isFinite(durationSeconds) ||
+    durationSeconds <= 0 ||
+    currentTimeSeconds === null ||
+    !Number.isFinite(currentTimeSeconds)
+  ) {
+    return getLatestOverlayFrame(overlay);
+  }
+
+  const normalizedCurrentTimeSeconds = Math.min(
+    Math.max(currentTimeSeconds, 0),
+    durationSeconds,
+  );
+  const playbackRatio = normalizedCurrentTimeSeconds / durationSeconds;
+  const targetTimestampMs =
+    firstFrameTimestampMs + (lastFrameTimestampMs - firstFrameTimestampMs) * playbackRatio;
+
+  let selectedFrame = overlay.frames[overlay.frames.length - 1] ?? null;
+  let smallestDistance = Number.POSITIVE_INFINITY;
+
+  for (const frame of overlay.frames) {
+    const frameTimestampMs = parseTimestampMs(frame.absolute_timestamp);
+
+    if (frameTimestampMs === null) {
+      continue;
+    }
+
+    const distance = Math.abs(frameTimestampMs - targetTimestampMs);
+    if (distance < smallestDistance) {
+      smallestDistance = distance;
+      selectedFrame = frame;
+    }
+  }
+
+  return selectedFrame;
+}
+
+function getOverlayFrameTimestampMsForPlayback(
+  overlay: RealtimeOverlay | null,
+  playbackState: HlsPlaybackState | null | undefined,
+) {
+  return parseTimestampMs(
+    getOverlayFrameForPlayback(overlay, playbackState)?.absolute_timestamp,
+  );
+}
+
 function getFocusReasonText(focus: RealtimeFocusState | null | undefined) {
   if (focus?.last_switch_reason === null || focus?.last_switch_reason === undefined) {
     return "Operator focus stable";
@@ -436,6 +501,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const [dashboardRefreshDueAtMs, setDashboardRefreshDueAtMs] = useState<number | null>(
     null,
   );
+  const [playbackStateByCameraId, setPlaybackStateByCameraId] = useState<
+    Record<number, HlsPlaybackState | null>
+  >({});
   const activeCameraIdRef = useRef<number | null>(null);
   const dashboardRef = useRef<RealtimeDashboardSnapshot | null>(null);
   const focusRef = useRef<RealtimeFocusState | null>(null);
@@ -1030,6 +1098,8 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   );
   const activeOverlay =
     activeCameraId === null ? null : overlaysByCameraId[activeCameraId] ?? null;
+  const activePlaybackState =
+    activeCameraId === null ? null : playbackStateByCameraId[activeCameraId] ?? null;
   const activeOverlayError =
     activeCameraId === null ? null : overlayErrorsByCameraId[activeCameraId] ?? null;
   const isActiveOverlayLoading =
@@ -1067,9 +1137,30 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     activeChannel?.overlay_status_reason ??
     "No active monitoring result is bound to this camera.";
   const effectiveActiveOverlay = activeOverlayStatus === "ready" ? activeOverlay : null;
-  const effectiveLatestOverlayFrame = getLatestOverlayFrame(effectiveActiveOverlay);
+  const effectiveLatestOverlayFrame = getOverlayFrameForPlayback(
+    effectiveActiveOverlay,
+    activePlaybackState,
+  );
   const effectiveLatestTrackCount = effectiveLatestOverlayFrame?.tracks.length ?? 0;
   const effectiveLatestDetectionCount = effectiveLatestOverlayFrame?.detections.length ?? 0;
+
+  function handlePlaybackStateChange(cameraId: number, playbackState: HlsPlaybackState | null) {
+    setPlaybackStateByCameraId((currentState) => {
+      const existingState = currentState[cameraId] ?? null;
+
+      if (
+        existingState?.currentTimeSeconds === playbackState?.currentTimeSeconds &&
+        existingState?.durationSeconds === playbackState?.durationSeconds
+      ) {
+        return currentState;
+      }
+
+      return {
+        ...currentState,
+        [cameraId]: playbackState,
+      };
+    });
+  }
 
   function renderDetailStack(
     sectionId: string,
@@ -1447,6 +1538,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   className="primary-stage__video"
                   media={primaryMedia}
                   muted
+                  onPlaybackStateChange={(playbackState) => {
+                    if (activeCameraId === null) {
+                      return;
+                    }
+                    handlePlaybackStateChange(activeCameraId, playbackState);
+                  }}
                   onError={() => {
                     markMediaFailure(
                       primaryMedia?.camera_id ?? activeCameraId,
@@ -1465,6 +1562,10 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   <RealtimeOverlayLayer
                     ariaLabel="Primary overlay layer"
                     className="primary-stage__overlay"
+                    frameTimestampMs={getOverlayFrameTimestampMsForPlayback(
+                      effectiveActiveOverlay,
+                      activePlaybackState,
+                    )}
                     overlay={effectiveActiveOverlay}
                   />
                 )}
@@ -1565,6 +1666,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                         className="secondary-tile__video"
                         media={findMedia(dashboard?.media ?? [], channel.camera_id, "tile")}
                         muted
+                        onPlaybackStateChange={(playbackState) => {
+                          handlePlaybackStateChange(channel.camera_id, playbackState);
+                        }}
                         onError={() => {
                           markMediaFailure(channel.camera_id, "tile");
                         }}
@@ -1577,6 +1681,10 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                         <RealtimeOverlayLayer
                           ariaLabel={`Secondary overlay layer ${channel.display_name}`}
                           className="primary-stage__overlay"
+                          frameTimestampMs={getOverlayFrameTimestampMsForPlayback(
+                            effectiveSecondaryOverlay,
+                            playbackStateByCameraId[channel.camera_id] ?? null,
+                          )}
                           overlay={effectiveSecondaryOverlay}
                         />
                       )}

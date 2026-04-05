@@ -194,4 +194,28 @@ describe("HlsVideo", () => {
     expect(hlsSpies.attachMedia).toHaveBeenCalledTimes(1);
     expect(hlsSpies.destroy).not.toHaveBeenCalled();
   });
+
+  test("does not recreate playback when only the playback callback identity changes", () => {
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
+    hlsSpies.isSupported.mockReturnValue(true);
+
+    const view = render(
+      <HlsVideo
+        data-testid="player"
+        media={readyPrimaryMedia}
+        onPlaybackStateChange={vi.fn()}
+      />,
+    );
+
+    view.rerender(
+      <HlsVideo
+        data-testid="player"
+        media={{ ...readyPrimaryMedia }}
+        onPlaybackStateChange={vi.fn()}
+      />,
+    );
+
+    expect(hlsSpies.loadSource).toHaveBeenCalledTimes(1);
+    expect(hlsSpies.attachMedia).toHaveBeenCalledTimes(1);
+  });
 });
