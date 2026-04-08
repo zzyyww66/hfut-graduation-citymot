@@ -547,6 +547,53 @@ def test_recording_segment_hls_provider_advances_media_sequence_when_source_wind
     assert second_sequence > first_sequence
 
 
+def test_recording_segment_hls_provider_reuses_existing_transport_segments_without_rescanning_finalized_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    from apps.api.realtime.media import RecordingSegmentHlsProvider
+
+    provider = RecordingSegmentHlsProvider()
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        first_state = provider.materialize(
+            session,
+            camera_id=camera.id,
+            camera_slug=camera.slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+        )
+
+    assert first_state.profiles["primary"].status == "ready"
+
+    RecordingSegmentHlsProvider._state_cache.clear()
+    monkeypatch.setattr(
+        RecordingSegmentHlsProvider,
+        "_source_mtime",
+        lambda self, source_segment: (_ for _ in ()).throw(
+            AssertionError("finalized transport segments should not rescan source frame mtimes")
+        ),
+    )
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        second_state = provider.materialize(
+            session,
+            camera_id=camera.id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+        )
+
+    assert second_state.profiles["primary"].status == "ready"
+
+
 def test_recording_segment_hls_provider_rejects_failed_or_corrupt_segments(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -915,6 +962,182 @@ def test_mixed_realtime_media_provider_skips_direct_primary_for_unsupported_sour
 
     assert media_state == recording_state
     assert calls == [("materialize", "recording", "primary")]
+
+
+def test_mixed_realtime_media_provider_prefers_recording_for_simulated_edge_source_when_ready(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.normalized_source = {
+            "source_type": "simulated_edge",
+            "resolved_uri": str(tmp_path / "simulated-edge-source.mp4"),
+        }
+        session.add(stream_session)
+        session.commit()
+
+    from apps.api.realtime.provider import MixedRealtimeMediaProvider
+
+    calls: list[tuple[str, str, str]] = []
+    direct_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="direct",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+    )
+    recording_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="recording",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+    )
+    provider = MixedRealtimeMediaProvider(
+        recording_provider=_StubRealtimeProvider(name="recording", state=recording_state, calls=calls),
+        direct_primary_provider=_StubRealtimeProvider(name="direct", state=direct_state, calls=calls),
+    )
+
+    with SessionLocal() as session:
+        media_state = provider.materialize(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+        )
+
+    assert media_state == recording_state
+    assert calls == [("materialize", "recording", "primary")]
+
+
+def test_mixed_realtime_media_provider_falls_back_to_direct_primary_for_simulated_edge_source_when_recording_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.normalized_source = {
+            "source_type": "simulated_edge",
+            "resolved_uri": str(tmp_path / "simulated-edge-source.mp4"),
+        }
+        session.add(stream_session)
+        session.commit()
+
+    from apps.api.realtime.provider import MixedRealtimeMediaProvider
+
+    calls: list[tuple[str, str, str]] = []
+    direct_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="direct",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+        provider_kind="direct_primary",
+    )
+    recording_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="recording",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="primary",
+        status="unavailable",
+        provider_kind="recording",
+        error="No recording segments are available for realtime media",
+    )
+    provider = MixedRealtimeMediaProvider(
+        recording_provider=_StubRealtimeProvider(name="recording", state=recording_state, calls=calls),
+        direct_primary_provider=_StubRealtimeProvider(name="direct", state=direct_state, calls=calls),
+    )
+
+    with SessionLocal() as session:
+        media_state = provider.materialize(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="primary",
+        )
+
+    assert media_state == direct_state
+    assert calls == [
+        ("materialize", "recording", "primary"),
+        ("materialize", "direct", "primary"),
+    ]
+
+
+def test_mixed_realtime_media_provider_keeps_tile_recording_only_for_simulated_edge_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    build_admin_client(monkeypatch, tmp_path)
+    camera_id, stream_session_id, camera_slug = _seed_realtime_media_camera(tmp_path)
+
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert stream_session is not None
+        stream_session.normalized_source = {
+            "source_type": "simulated_edge",
+            "resolved_uri": str(tmp_path / "simulated-edge-source.mp4"),
+        }
+        session.add(stream_session)
+        session.commit()
+
+    from apps.api.realtime.provider import MixedRealtimeMediaProvider
+
+    calls: list[tuple[str, str, str]] = []
+    direct_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="direct",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="tile",
+        provider_kind="direct_primary",
+    )
+    recording_state = _build_stub_media_state(
+        tmp_path,
+        provider_name="recording",
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile="tile",
+        status="unavailable",
+        provider_kind="recording",
+        error="No recording segments are available for realtime media",
+    )
+    provider = MixedRealtimeMediaProvider(
+        recording_provider=_StubRealtimeProvider(name="recording", state=recording_state, calls=calls),
+        direct_primary_provider=_StubRealtimeProvider(name="direct", state=direct_state, calls=calls),
+    )
+
+    with SessionLocal() as session:
+        media_state = provider.materialize(
+            session,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile="tile",
+        )
+
+    assert media_state == recording_state
+    assert calls == [("materialize", "recording", "tile")]
 
 
 def test_mixed_realtime_media_provider_resolves_segment_with_explicit_provider_kind(

@@ -26,6 +26,7 @@ function toRealtimeMediaDescriptor(media: HistoryMediaDescriptor): RealtimeMedia
   return {
     ...media,
     latency_class: "history",
+    status: media.status as RealtimeMediaDescriptor["status"],
   };
 }
 

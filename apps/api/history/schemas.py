@@ -109,6 +109,7 @@ class HistoryWorkspaceDetailSummaryRead(BaseModel):
     result_version_slug: str | None
     active_monitoring_result_version_id: int | None
     active_monitoring_result_version_slug: str | None
+    active_monitoring_result_origin: str | None = None
     alignment_warning_count_total: int
     notes: list[str]
 

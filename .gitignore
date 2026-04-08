@@ -85,3 +85,4 @@ apps/web/dist/
 .env.*
 !.env.system.example
 runtime/
+.codex-debuglogs/

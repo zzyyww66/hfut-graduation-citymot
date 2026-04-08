@@ -76,6 +76,10 @@ export function AppRoutes() {
   const hasVisibleSections = visibleSections.length > 0;
   const hasHistorySection = visibleSections.some((section) => section.key === "history");
   const defaultPath = getDefaultShellPath(session?.sections ?? []);
+  const defaultSection =
+    visibleSections.find((section) => section.path === defaultPath) ??
+    visibleSections[0] ??
+    null;
   const accessToken = session?.access_token ?? "";
   const canManageDevices = session?.permissions.includes("devices:manage") ?? false;
 
@@ -85,6 +89,18 @@ export function AppRoutes() {
 
       <Route element={<ProtectedShell />}>
         {!hasVisibleSections ? <Route index element={null} /> : null}
+        {hasVisibleSections ? (
+          <Route
+            index
+            element={
+              defaultPath === "/" && defaultSection !== null ? (
+                renderSection(defaultSection, accessToken, canManageDevices)
+              ) : (
+                <Navigate replace to={defaultPath} />
+              )
+            }
+          />
+        ) : null}
         {hasHistorySection ? (
           <Route
             path="/history/jobs/:jobId"
@@ -98,13 +114,7 @@ export function AppRoutes() {
           />
         ) : null}
         {visibleSections.map((section) =>
-          section.path === "/" ? (
-            <Route
-              key={section.path}
-              index
-              element={renderSection(section, accessToken, canManageDevices)}
-            />
-          ) : (
+          section.path === "/" ? null : (
             <Route
               key={section.path}
               path={section.path}

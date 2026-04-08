@@ -1,10 +1,13 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from apps.api.db.session import SessionLocal
 from apps.api.analysis.runtime import get_analysis_runtime_manager
 from apps.api.devices.runtime import get_ingestion_runtime_manager
+from apps.api.devices.session_service import recover_interrupted_stream_sessions
 from apps.api.routes.auth import router as auth_router
 from apps.api.routes.devices import router as devices_router
 from apps.api.routes.history import router as history_router
@@ -15,10 +18,18 @@ from apps.api.routes.shell import router as shell_router
 from apps.api.routes.system import runtime_router, system_router
 from apps.api.settings import get_settings
 
+LOGGER = logging.getLogger(__name__)
+
+
 
 @asynccontextmanager
 async def app_lifespan(_: FastAPI):
     get_ingestion_runtime_manager()
+    try:
+        with SessionLocal() as session:
+            recover_interrupted_stream_sessions(session)
+    except Exception:
+        LOGGER.exception("Failed to recover interrupted stream sessions at startup")
     get_analysis_runtime_manager().start()
     try:
         yield

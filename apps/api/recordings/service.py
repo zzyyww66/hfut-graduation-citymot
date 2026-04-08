@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from apps.api.db.models.devices import Camera
@@ -440,3 +440,142 @@ def get_camera_recording_status(
             else _normalize_utc(next_expiry_segment.retention_expires_at)
         ),
     }
+
+
+def list_camera_recording_statuses(
+    db: Session,
+    camera_ids: list[int],
+    *,
+    include_expired: bool = True,
+) -> dict[int, dict[str, object]]:
+    if not camera_ids:
+        return {}
+
+    unique_camera_ids = list(dict.fromkeys(camera_ids))
+    runtime_snapshots = {
+        camera_id: _get_runtime_snapshot(camera_id)
+        for camera_id in unique_camera_ids
+    }
+
+    latest_segment_candidates = (
+        select(
+            RecordingSegment.id.label("segment_id"),
+            RecordingSegment.camera_id.label("camera_id"),
+            func.row_number()
+            .over(
+                partition_by=RecordingSegment.camera_id,
+                order_by=(desc(RecordingSegment.end_timestamp), desc(RecordingSegment.id)),
+            )
+            .label("segment_rank"),
+        )
+        .where(RecordingSegment.camera_id.in_(unique_camera_ids))
+    )
+    if not include_expired:
+        latest_segment_candidates = latest_segment_candidates.where(RecordingSegment.status != "expired")
+
+    latest_segment_candidates = latest_segment_candidates.subquery()
+    latest_segments = {
+        int(segment.camera_id): segment
+        for segment in db.scalars(
+            select(RecordingSegment)
+            .join(
+                latest_segment_candidates,
+                RecordingSegment.id == latest_segment_candidates.c.segment_id,
+            )
+            .where(latest_segment_candidates.c.segment_rank == 1)
+            .order_by(RecordingSegment.camera_id.asc(), RecordingSegment.id.asc())
+        )
+    }
+
+    next_expiry_candidates = (
+        select(
+            RecordingSegment.id.label("segment_id"),
+            RecordingSegment.camera_id.label("camera_id"),
+            func.row_number()
+            .over(
+                partition_by=RecordingSegment.camera_id,
+                order_by=(RecordingSegment.retention_expires_at.asc(), RecordingSegment.id.asc()),
+            )
+            .label("segment_rank"),
+        )
+        .where(
+            RecordingSegment.camera_id.in_(unique_camera_ids),
+            RecordingSegment.retention_expires_at.is_not(None),
+            RecordingSegment.status != "expired",
+        )
+    )
+    next_expiry_candidates = next_expiry_candidates.subquery()
+    next_expiry_segments = {
+        int(segment.camera_id): segment
+        for segment in db.scalars(
+            select(RecordingSegment)
+            .join(
+                next_expiry_candidates,
+                RecordingSegment.id == next_expiry_candidates.c.segment_id,
+            )
+            .where(next_expiry_candidates.c.segment_rank == 1)
+            .order_by(RecordingSegment.camera_id.asc(), RecordingSegment.id.asc())
+        )
+    }
+
+    stale_cutoff_timestamp = datetime.now(UTC).timestamp() - get_settings().recording_health_stale_seconds
+    retention_days = get_settings().recording_retention_days
+    statuses: dict[int, dict[str, object]] = {}
+    for camera_id in unique_camera_ids:
+        runtime_snapshot = runtime_snapshots.get(camera_id)
+        latest_segment = latest_segments.get(camera_id)
+        if latest_segment is None:
+            writer_active = False if runtime_snapshot is None else runtime_snapshot.writer_active
+            statuses[camera_id] = {
+                "camera_id": camera_id,
+                "health_state": "recording" if writer_active else "idle",
+                "writer_active": writer_active,
+                "active_segment_id": None if runtime_snapshot is None else runtime_snapshot.active_segment_id,
+                "latest_error": None if runtime_snapshot is None else runtime_snapshot.last_recorder_error,
+                "last_finalized_at": None if runtime_snapshot is None else runtime_snapshot.latest_finalized_at,
+                "retention_days": retention_days,
+                "next_expiry_at": None,
+            }
+            continue
+
+        latest_finalize_at = (
+            runtime_snapshot.latest_finalized_at
+            if runtime_snapshot is not None and runtime_snapshot.latest_finalized_at is not None
+            else _normalize_utc(latest_segment.end_timestamp)
+        )
+        latest_error = latest_segment.last_error
+        if runtime_snapshot is not None and runtime_snapshot.last_recorder_error is not None:
+            latest_error = runtime_snapshot.last_recorder_error
+
+        health_state = "recording"
+        if (
+            latest_segment.status in {"failed", "partial"}
+            or latest_segment.integrity_flag != "ok"
+            or latest_error is not None
+        ):
+            health_state = "degraded"
+        elif runtime_snapshot is not None and runtime_snapshot.writer_active:
+            health_state = "recording"
+        elif latest_finalize_at.timestamp() < stale_cutoff_timestamp:
+            health_state = "stale"
+
+        next_expiry_segment = next_expiry_segments.get(camera_id)
+        statuses[camera_id] = {
+            "camera_id": camera_id,
+            "health_state": health_state,
+            "writer_active": False if runtime_snapshot is None else runtime_snapshot.writer_active,
+            "active_segment_id": None if runtime_snapshot is None else runtime_snapshot.active_segment_id,
+            "latest_segment_id": latest_segment.id,
+            "latest_segment_status": latest_segment.status,
+            "latest_integrity_flag": latest_segment.integrity_flag,
+            "latest_error": latest_error,
+            "last_finalized_at": latest_finalize_at,
+            "retention_days": retention_days,
+            "next_expiry_at": (
+                None
+                if next_expiry_segment is None or next_expiry_segment.retention_expires_at is None
+                else _normalize_utc(next_expiry_segment.retention_expires_at)
+            ),
+        }
+
+    return statuses

@@ -85,7 +85,7 @@ def build_ingest_payload(
         "camera_id": camera_id,
         "camera_slug": "demo-01",
         "stream_session_id": stream_session_id,
-        "dataset_slug": "city-demo-16",
+        "dataset_slug": "phase8-demo14-boxmot-baseline",
         "dataset_started_at": "2026-03-30T08:30:00Z",
         "result_source_type": result_source_type,
         "channel_offset_ms": 0,

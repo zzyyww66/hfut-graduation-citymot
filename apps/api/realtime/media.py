@@ -293,6 +293,97 @@ class RecordingSegmentHlsProvider:
         )
         return state
 
+    def describe(
+        self,
+        db: Session,
+        *,
+        camera_id: int,
+        camera_slug: str,
+        stream_session_id: int | None,
+        profile: str,
+        provider_kind: str | None = None,
+    ) -> RealtimeHlsSessionState:
+        del provider_kind
+        if profile not in HLS_MEDIA_PROFILES:
+            raise ValueError(f"Unsupported realtime media profile: {profile}")
+
+        if stream_session_id is None:
+            return self._empty_state(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=None,
+                profile=profile,
+                status="unavailable",
+                error="No active stream session is available for realtime media",
+            )
+
+        cache_key = self._cache_key(
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile=profile,
+        )
+        source_rows = self._list_source_segment_rows(
+            db,
+            camera_id=camera_id,
+            stream_session_id=stream_session_id,
+        )
+        source_signature = self._build_source_signature(source_rows)
+        cached = self._state_cache.get(cache_key)
+        if cached is not None and cached.signature == source_signature:
+            cached_profile_state = cached.state.profiles.get(profile)
+            if cached_profile_state is not None and cached_profile_state.status == "degraded":
+                return cached.state
+            if self._cached_state_usable(cached.state):
+                return cached.state
+
+        try:
+            source_segments = self._list_source_segments(source_rows)
+        except OSError as error:
+            return self._empty_state(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                profile=profile,
+                status="degraded",
+                error=str(error),
+            )
+
+        if not source_segments:
+            return self._empty_state(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                profile=profile,
+                status="unavailable",
+                error="No recording segments are available for realtime media",
+            )
+
+        stream_root = self._hls_root / camera_slug / str(stream_session_id)
+        playlist_path = self._profile_root(camera_slug, stream_session_id, profile) / "index.m3u8"
+        asset_names = self._playlist_asset_names(playlist_path) if self._playlist_exists(playlist_path) else ()
+        latest_segment_end = max(
+            (self._normalize_utc(segment.row.end_timestamp) for segment in source_segments),
+            default=None,
+        )
+        return RealtimeHlsSessionState(
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            stream_root=stream_root,
+            profiles={
+                profile: RealtimeHlsProfileState(
+                    profile=profile,
+                    status="ready",
+                    playlist_path=playlist_path,
+                    asset_names=asset_names,
+                    provider_kind="recording",
+                )
+            },
+            latest_segment_end=latest_segment_end,
+            error=None,
+        )
+
     def resolve_asset_path(
         self,
         db: Session,
@@ -409,8 +500,14 @@ class RecordingSegmentHlsProvider:
         height: int,
     ) -> None:
         source_segment = output_segment.source_segment
-        if output_path.exists() and output_path.stat().st_mtime >= self._source_mtime(source_segment):
-            return
+        if output_path.exists():
+            # Finalized recording segments are immutable once published, so an
+            # existing transport segment can be reused without rescanning every
+            # source frame file on each dashboard refresh.
+            if source_segment.status == "finalized":
+                return
+            if output_path.stat().st_mtime >= self._source_mtime(source_segment):
+                return
 
         frame_pattern = source_segment.directory / "frame-%06d.jpg"
         if not any(source_segment.directory.glob("frame-*.jpg")):
@@ -587,6 +684,24 @@ class RecordingSegmentHlsProvider:
             return {}
         return raw_value if isinstance(raw_value, dict) else {}
 
+    def _playlist_exists(self, playlist_path: Path) -> bool:
+        try:
+            return playlist_path.exists() and playlist_path.is_file()
+        except OSError:
+            return False
+
+    def _playlist_asset_names(self, playlist_path: Path) -> tuple[str, ...]:
+        try:
+            return self._playlist_asset_names_from_lines(self._playlist_lines(playlist_path))
+        except OSError:
+            return ()
+
+    def _playlist_lines(self, playlist_path: Path) -> list[str]:
+        return [line.strip() for line in playlist_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _playlist_asset_names_from_lines(self, playlist_lines: list[str]) -> tuple[str, ...]:
+        return tuple(line for line in playlist_lines if not line.startswith("#"))
+
     def _source_mtime(self, source_segment: _SourceSegment) -> float:
         timestamps = [source_segment.directory.stat().st_mtime]
         metadata_path = source_segment.directory / "metadata.json"
@@ -688,7 +803,48 @@ class RecordingSegmentHlsProvider:
         return value.astimezone(UTC)
 
 
+class LiveRecordingSegmentHlsProvider(RecordingSegmentHlsProvider):
+    def _list_source_segment_rows(
+        self,
+        db: Session,
+        *,
+        camera_id: int,
+        stream_session_id: int,
+    ) -> list[RecordingSegment]:
+        return db.scalars(
+            select(RecordingSegment)
+            .where(
+                RecordingSegment.camera_id == camera_id,
+                RecordingSegment.stream_session_id == stream_session_id,
+                RecordingSegment.status.in_(("finalized", "writing")),
+                RecordingSegment.integrity_flag == "ok",
+                RecordingSegment.frame_count > 0,
+            )
+            .order_by(RecordingSegment.segment_index.desc(), RecordingSegment.id.desc())
+            .limit(self._playlist_length)
+        ).all()
+
+    def _list_source_segments(self, rows: list[RecordingSegment]) -> list[_SourceSegment]:
+        segments: list[_SourceSegment] = []
+        for row in reversed(rows):
+            directory = Path(row.local_path)
+            if not directory.exists() or not directory.is_dir():
+                continue
+            source_segment = _SourceSegment(
+                row=row,
+                directory=directory,
+                metadata=self._read_metadata(directory),
+            )
+            if source_segment.status not in {"finalized", "writing"}:
+                continue
+            if source_segment.integrity_flag != "ok" or source_segment.frame_count <= 0:
+                continue
+            segments.append(source_segment)
+        return segments
+
+
 __all__ = [
+    "LiveRecordingSegmentHlsProvider",
     "RealtimeHlsProfileState",
     "RealtimeHlsSessionState",
     "RecordingSegmentHlsProvider",

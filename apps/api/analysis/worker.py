@@ -10,8 +10,20 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from apps.api.analysis import runner as analysis_runner
+from apps.api.analysis.binding_service import (
+    resolve_stream_analysis_binding,
+    sync_stream_session_analysis_binding,
+)
 from apps.api.analysis.demo_cache import publish_auto_startup_demo_cache
-from apps.api.db.models import AnalysisJob, AnalysisJobRun, AnalysisResultVersion, Camera, FrameResult, StreamSession
+from apps.api.db.models import (
+    AnalysisJob,
+    AnalysisJobRun,
+    AnalysisResultVersion,
+    Camera,
+    FrameResult,
+    StreamAnalysisBinding,
+    StreamSession,
+)
 from apps.api.db.session import SessionLocal
 from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
@@ -80,7 +92,9 @@ def _next_lease_token(*, previous_token: datetime | None = None) -> datetime:
 
 def _ingest_reanalysis_batch(
     *,
+    result_source_type: str,
     result_version_slug: str,
+    rebind_live_realtime_overlay: bool = True,
     camera_id: int,
     camera_slug: str,
     batch: analysis_runner.ReanalysisBatch,
@@ -95,8 +109,9 @@ def _ingest_reanalysis_batch(
                     stream_session_id=batch.stream_session_id,
                     dataset_slug=batch.dataset_slug,
                     dataset_started_at=batch.dataset_started_at,
-                    result_source_type="offline_reanalysis",
+                    result_source_type=result_source_type,
                     result_version_slug=result_version_slug,
+                    rebind_live_realtime_overlay=rebind_live_realtime_overlay,
                     batch_sequence=batch.batch_sequence,
                     frames=[
                         ResultFrameIngest(
@@ -317,7 +332,25 @@ def _resolve_auto_startup_stream_session(db: Session, *, job: AnalysisJob) -> St
 
     stream_session = db.scalar(
         select(StreamSession)
-        .where(StreamSession.active_analysis_job_id == job.id)
+        .join(
+            StreamAnalysisBinding,
+            StreamAnalysisBinding.stream_session_id == StreamSession.id,
+        )
+        .where(
+            StreamAnalysisBinding.active_analysis_job_id == job.id,
+            StreamSession.camera_id == job.primary_camera_id,
+        )
+        .order_by(StreamSession.started_at.desc(), StreamSession.id.desc())
+    )
+    if stream_session is not None:
+        return stream_session
+
+    stream_session = db.scalar(
+        select(StreamSession)
+        .where(
+            StreamSession.active_analysis_job_id == job.id,
+            StreamSession.camera_id == job.primary_camera_id,
+        )
         .order_by(StreamSession.started_at.desc(), StreamSession.id.desc())
     )
     if stream_session is not None:
@@ -345,43 +378,55 @@ def _apply_auto_startup_terminal_session_state(
     if stream_session is None:
         return None
 
-    stream_session.active_analysis_job_id = None
+    analysis_binding = resolve_stream_analysis_binding(db, stream_session=stream_session)
 
     preserve_live_realtime_overlay = (
         status != "succeeded"
-        and stream_session.analysis_state == "ready_with_overlay"
-        and stream_session.analysis_origin == "realtime"
-        and stream_session.active_result_version_id is not None
+        and analysis_binding.analysis_state == "ready_with_overlay"
+        and analysis_binding.analysis_origin == "realtime"
+        and analysis_binding.active_result_version_id is not None
         and db.scalar(
             select(FrameResult.id)
             .where(
                 FrameResult.stream_session_id == stream_session.id,
-                FrameResult.analysis_result_version_id == stream_session.active_result_version_id,
+                FrameResult.analysis_result_version_id == analysis_binding.active_result_version_id,
             )
             .limit(1)
         )
         is not None
     )
     if preserve_live_realtime_overlay:
-        stream_session.analysis_failure_stage = None
-        stream_session.analysis_failure_reason = None
-        db.add(stream_session)
+        sync_stream_session_analysis_binding(
+            db,
+            stream_session=stream_session,
+            active_result_version_id=analysis_binding.active_result_version_id,
+            active_analysis_job_id=None,
+            binding_source=analysis_binding.analysis_origin,
+            binding_status=analysis_binding.analysis_state,
+            failure_stage=None,
+            failure_reason=None,
+        )
         return int(stream_session.camera_id)
 
-    stream_session.analysis_origin = "auto_startup"
-    if job.target_result_version_id is not None:
-        stream_session.active_result_version_id = job.target_result_version_id
-
     if status == "succeeded":
-        stream_session.analysis_state = "ready_with_overlay"
-        stream_session.analysis_failure_stage = None
-        stream_session.analysis_failure_reason = None
+        binding_status = "ready_with_overlay"
+        resolved_failure_stage = None
+        resolved_failure_reason = None
     else:
-        stream_session.analysis_state = "video_only_degraded"
-        stream_session.analysis_failure_stage = failure_stage
-        stream_session.analysis_failure_reason = failure_reason
+        binding_status = "video_only_degraded"
+        resolved_failure_stage = failure_stage
+        resolved_failure_reason = failure_reason
 
-    db.add(stream_session)
+    sync_stream_session_analysis_binding(
+        db,
+        stream_session=stream_session,
+        active_result_version_id=job.target_result_version_id,
+        active_analysis_job_id=None,
+        binding_source="auto_startup",
+        binding_status=binding_status,
+        failure_stage=resolved_failure_stage,
+        failure_reason=resolved_failure_reason,
+    )
     return int(stream_session.camera_id)
 
 
@@ -598,28 +643,58 @@ def run_analysis_queue_once(*, worker_id: str) -> int:
                         )
                         return 1
                     camera_slug = camera.slug
-                    resolved_stream_session_id = _resolve_history_stream_session_id(
-                        db=camera_db,
-                        camera_id=camera.id,
-                        camera_slug=camera_slug,
-                        window_start=window_start,
-                        window_end=window_end,
-                    )
+                    if job.job_type == "auto_startup":
+                        resolved_stream_session = _resolve_auto_startup_stream_session(camera_db, job=job)
+                        if resolved_stream_session is None:
+                            _mark_job_terminal(
+                                lease=lease,
+                                status="failed",
+                                failure_reason=(
+                                    f"Auto-startup stream session is unavailable for camera {camera_id}"
+                                ),
+                                failure_stage="job_setup",
+                                activate_target_version=False,
+                            )
+                            return 1
+                        resolved_stream_session_id = int(resolved_stream_session.id)
+                        result_source_type = "realtime"
+                    else:
+                        resolved_stream_session_id = _resolve_history_stream_session_id(
+                            db=camera_db,
+                            camera_id=camera.id,
+                            camera_slug=camera_slug,
+                            window_start=window_start,
+                            window_end=window_end,
+                        )
+                        result_source_type = "offline_reanalysis"
+                    rebind_live_realtime_overlay = job.job_type != "auto_startup"
 
                 with SessionLocal() as runner_db:
-                    batches = analysis_runner.run_offline_reanalysis_job(
-                        db=runner_db,
-                        camera_id=camera_id,
-                        camera_slug=camera_slug,
-                        stream_session_id=resolved_stream_session_id,
-                        window_start=window_start,
-                        window_end=window_end,
-                        target_result_version_id=target_result_version_id,
-                        analysis_job_run_id=lease.run_id,
-                    )
+                    if job.job_type == "auto_startup":
+                        batches = analysis_runner.run_live_startup_analysis_job(
+                            db=runner_db,
+                            camera_id=camera_id,
+                            camera_slug=camera_slug,
+                            stream_session_id=resolved_stream_session_id,
+                            target_result_version_id=target_result_version_id,
+                            analysis_job_run_id=lease.run_id,
+                        )
+                    else:
+                        batches = analysis_runner.run_offline_reanalysis_job(
+                            db=runner_db,
+                            camera_id=camera_id,
+                            camera_slug=camera_slug,
+                            stream_session_id=resolved_stream_session_id,
+                            window_start=window_start,
+                            window_end=window_end,
+                            target_result_version_id=target_result_version_id,
+                            analysis_job_run_id=lease.run_id,
+                        )
                 for batch in batches:
                     _ingest_reanalysis_batch(
+                        result_source_type=result_source_type,
                         result_version_slug=target_version_slug,
+                        rebind_live_realtime_overlay=rebind_live_realtime_overlay,
                         camera_id=camera_id,
                         camera_slug=camera_slug,
                         batch=batch,

@@ -5,7 +5,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-AnalysisState = Literal["ready_with_overlay", "starting_analysis", "video_only_degraded", "stopped"]
+from apps.api.realtime.publication_policy import PublicationPolicy, RealtimeMediaStatus
+
+AnalysisState = Literal[
+    "ready_with_overlay",
+    "starting_analysis",
+    "video_only_degraded",
+    "stopped",
+]
 OverlayStatus = Literal[
     "ready",
     "analysis_running",
@@ -69,7 +76,8 @@ class RealtimeMediaDescriptorRead(BaseModel):
     playlist_url: str
     expires_at: datetime
     latency_class: str
-    status: str
+    status: RealtimeMediaStatus
+    latest_segment_end: datetime | None = None
 
 
 class RealtimeDashboardSnapshotRead(BaseModel):
@@ -77,6 +85,9 @@ class RealtimeDashboardSnapshotRead(BaseModel):
     focus: RealtimeFocusStateRead
     events: list[RealtimeEventRead]
     media: list[RealtimeMediaDescriptorRead]
+    publication_policy: PublicationPolicy
+    projection_revision: int
+    dropped_message_count: int
     server_time: datetime
     ws_ticket: str
 

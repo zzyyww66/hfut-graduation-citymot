@@ -121,6 +121,26 @@ type MockApiError = {
   statusText?: string;
 };
 
+type DemoDatasetDiagnostics = {
+  dataset_slug: string;
+  manifest_path: string;
+  channel_count: number;
+  channels_by_camera_slug: Record<string, {
+    camera_slug: string;
+    video_path: string;
+    result_path: string;
+    result_source_kind: "replay_dataset";
+    result_jsonl_exists: boolean;
+    video_probe: {
+      fps: number;
+      frame_count: number;
+      duration_seconds: number;
+      width: number;
+      height: number;
+    } | null;
+  }>;
+};
+
 function createSession(overrides: Partial<MockSession> = {}): MockSession {
   return {
     access_token: "session-token",
@@ -148,6 +168,33 @@ function jsonResponse(body: unknown, init: ResponseInit = {}) {
   });
 }
 
+function createDemoDatasetDiagnostics(
+  overrides: Partial<DemoDatasetDiagnostics> = {},
+): DemoDatasetDiagnostics {
+  return {
+    dataset_slug: "phase8-demo14-boxmot-baseline",
+    manifest_path: "/runtime/demo/results/manifest.json",
+    channel_count: 1,
+    channels_by_camera_slug: {
+      "north-gate": {
+        camera_slug: "north-gate",
+        video_path: "/runtime/demo/results/videos/north-gate.mp4",
+        result_path: "/runtime/demo/results/results/north-gate.jsonl",
+        result_source_kind: "replay_dataset",
+        result_jsonl_exists: true,
+        video_probe: {
+          fps: 12,
+          frame_count: 48,
+          duration_seconds: 4,
+          width: 640,
+          height: 360,
+        },
+      },
+    },
+    ...overrides,
+  };
+}
+
 function renderAppAtDevices(session: SessionPayload) {
   render(
     <MemoryRouter
@@ -167,6 +214,7 @@ function createDevicesFetchMock({
   recordingStatuses = [],
   recordingQueries = [],
   recordingStatusError = null,
+  demoDataset = createDemoDatasetDiagnostics(),
 }: {
   session?: MockSession;
   edgeNodes?: EdgeNode[];
@@ -175,6 +223,7 @@ function createDevicesFetchMock({
   recordingStatuses?: CameraRecordingStatus[];
   recordingQueries?: RecordingQueryReply[];
   recordingStatusError?: MockApiError | null;
+  demoDataset?: DemoDatasetDiagnostics;
 } = {}) {
   const state = {
     edgeNodes: [...edgeNodes],
@@ -256,6 +305,10 @@ function createDevicesFetchMock({
 
     if (path === "/api/v1/auth/me") {
       return jsonResponse(session);
+    }
+
+    if (path === "/api/v1/system/runtime/demo-dataset" && method === "GET") {
+      return jsonResponse(demoDataset);
     }
 
     if (path === "/api/v1/devices/edge-nodes" && method === "GET") {
@@ -556,6 +609,10 @@ describe("DevicesPage", () => {
         return Promise.resolve(jsonResponse(session));
       }
 
+      if (path === "/api/v1/system/runtime/demo-dataset") {
+        return Promise.resolve(jsonResponse(createDemoDatasetDiagnostics()));
+      }
+
       if (path === "/api/v1/devices/edge-nodes") {
         return edgeNodesResponse.promise;
       }
@@ -589,7 +646,7 @@ describe("DevicesPage", () => {
       expect(screen.getByLabelText("Edge node slug")).toBeEnabled();
       expect(screen.getByLabelText("Camera slug")).toBeEnabled();
     });
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 
   test("loads edge nodes, cameras, and stream sessions with current operating state", async () => {
@@ -1151,6 +1208,10 @@ describe("DevicesPage", () => {
         return Promise.resolve(jsonResponse(session));
       }
 
+      if (path === "/api/v1/system/runtime/demo-dataset") {
+        return Promise.resolve(jsonResponse(createDemoDatasetDiagnostics()));
+      }
+
       if (path === "/api/v1/devices/edge-nodes" && method === "GET") {
         return Promise.resolve(jsonResponse([]));
       }
@@ -1649,7 +1710,7 @@ describe("DevicesPage", () => {
     ];
 
     await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledTimes(10);
+      expect(fetchMock).toHaveBeenCalledTimes(11);
       const healthField = within(recordingPanel).getByText("Health").closest("div");
       const latestSegmentField = within(recordingPanel).getByText("Latest segment").closest("div");
 
@@ -1864,7 +1925,7 @@ describe("DevicesPage", () => {
     );
 
     await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledTimes(10);
+      expect(fetchMock).toHaveBeenCalledTimes(11);
       const refreshedNorthGateCard = screen
         .getByRole("button", { name: "Stop session for North Gate" })
         .closest("li");
@@ -1887,6 +1948,103 @@ describe("DevicesPage", () => {
     expect(within(northGateCard!).getByText("RTSP source timed out after 10 seconds")).toBeInTheDocument();
     expect(screen.getByLabelText("Camera slug")).toHaveValue("draft-camera");
     expect(screen.getByLabelText("Camera slug")).toBeEnabled();
+  });
+
+  test("renders replay dataset diagnostics once without tying the request to the 1s runtime polling loop", async () => {
+    let nextIntervalId = 1;
+    const activeIntervalCallbacks = new Map<number, () => void>();
+    const setIntervalSpy = vi.spyOn(window, "setInterval").mockImplementation(
+      ((handler: TimerHandler) => {
+        if (typeof handler !== "function") {
+          throw new TypeError("Expected polling interval handler to be a function");
+        }
+
+        const intervalId = nextIntervalId++;
+        activeIntervalCallbacks.set(intervalId, () => {
+          handler();
+        });
+
+        return intervalId;
+      }) as typeof window.setInterval,
+    );
+    const clearIntervalSpy = vi.spyOn(window, "clearInterval").mockImplementation(
+      ((intervalId: number) => {
+        activeIntervalCallbacks.delete(intervalId);
+      }) as typeof window.clearInterval,
+    );
+
+    try {
+      const { fetchMock } = createDevicesFetchMock({
+        cameras: [
+          {
+            id: 7,
+            slug: "north-gate",
+            name: "North Gate",
+            edge_node_id: null,
+            source_type: "simulated_edge",
+            source_uri: "/videos/north-gate.mp4",
+            status: "running",
+            last_error: null,
+            config: null,
+            created_at: "2026-03-28T08:05:00Z",
+          },
+        ],
+        streamSessions: [
+          {
+            id: 21,
+            camera_id: 7,
+            status: "running",
+            health_state: "healthy",
+            reconnect_attempts: 0,
+            reconnect_backoff_seconds: 15,
+            normalized_source: { resolved_uri: "/runtime/demo/results/videos/north-gate.mp4" },
+            last_error: null,
+            analysis_state: "ready_with_overlay",
+            analysis_origin: "reused_realtime",
+            active_result_version_id: 9,
+            active_analysis_job_id: null,
+            analysis_failure_stage: null,
+            analysis_failure_reason: null,
+            started_at: "2026-03-28T08:15:00Z",
+            last_heartbeat_at: "2026-03-28T08:15:05Z",
+            stopped_at: null,
+          },
+        ],
+        demoDataset: createDemoDatasetDiagnostics(),
+      });
+
+      renderAppAtDevices(createSession());
+
+      await screen.findByRole("heading", { level: 1, name: "Device Management" });
+
+      const northGateCard = screen
+        .getByRole("button", { name: "Stop session for North Gate" })
+        .closest("li");
+      expect(northGateCard).not.toBeNull();
+      expect(
+        within(northGateCard!).getByText("Replay dataset phase8-demo14-boxmot-baseline"),
+      ).toBeInTheDocument();
+      expect(activeIntervalCallbacks.size).toBe(1);
+
+      await act(async () => {
+        const pollingRefresh = Array.from(activeIntervalCallbacks.values())[0];
+        pollingRefresh();
+        await Promise.resolve();
+      });
+
+      const demoDatasetRequests = fetchMock.mock.calls.filter(([input]) =>
+        input.toString().includes("/system/runtime/demo-dataset"),
+      );
+      const deviceCameraRequests = fetchMock.mock.calls.filter(([input]) =>
+        input.toString().includes("/devices/cameras"),
+      );
+
+      expect(demoDatasetRequests).toHaveLength(1);
+      expect(deviceCameraRequests.length).toBeGreaterThan(1);
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
   });
 
   test("edits and deletes edge nodes and cameras through the management page", async () => {

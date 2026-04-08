@@ -197,6 +197,7 @@ function createHistoryWorkspace(
       result_version_slug: null,
       active_monitoring_result_version_id: null,
       active_monitoring_result_version_slug: null,
+      active_monitoring_result_origin: null,
       window_end: WINDOW_END,
       window_start: WINDOW_START,
     },
@@ -427,6 +428,30 @@ function renderHistoryPage(initialEntry: string) {
   );
 }
 
+function renderHistoryPageWithLocationProbe(initialEntry: string) {
+  function LocationProbe() {
+    const location = useLocation();
+
+    return <output data-testid="history-location-search">{location.search}</output>;
+  }
+
+  render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <Routes>
+        <Route
+          path="/history"
+          element={
+            <>
+              <LocationProbe />
+              <HistoryPage accessToken="phase7-token" />
+            </>
+          }
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -581,6 +606,116 @@ test("canonicalizes the URL with the effective selected result version on initia
       "result_version_id=7",
     );
   });
+});
+
+test("useHistoryWorkspace canonicalizes the selected result version without reloading the workspace", async () => {
+  const { useHistoryWorkspace } = await import("../history/useHistoryWorkspace");
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        available_result_versions: [
+          createResultVersionOption({
+            display_name: "Realtime Monitoring",
+            id: 7,
+            is_active_monitoring_version: true,
+            slug: "realtime-monitoring",
+          }),
+        ],
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          active_monitoring_result_version_id: 7,
+          active_monitoring_result_version_slug: "realtime-monitoring",
+          result_version_id: 7,
+          result_version_slug: "realtime-monitoring",
+        },
+        selected_result_version: createResultVersionOption({
+          display_name: "Realtime Monitoring",
+          id: 7,
+          is_active_monitoring_version: true,
+          slug: "realtime-monitoring",
+        }),
+        selection: {
+          ...createHistoryWorkspace().selection,
+          result_version_id: 7,
+        },
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  function HookHarness() {
+    const location = useLocation();
+    const { isRefreshing, workspace } = useHistoryWorkspace("phase7-token");
+
+    return (
+      <>
+        <output data-testid="history-hook-anchor">
+          {workspace?.selection.anchor_at ?? ""}
+        </output>
+        <output data-testid="history-hook-location-search">{location.search}</output>
+        <output data-testid="history-hook-refreshing">{String(isRefreshing)}</output>
+      </>
+    );
+  }
+
+  render(
+    <MemoryRouter initialEntries={["/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z"]}>
+      <Routes>
+        <Route path="/history" element={<HookHarness />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  expect(await screen.findByTestId("history-hook-anchor")).toHaveTextContent(
+    DEFAULT_ANCHOR,
+  );
+
+  await waitFor(() => {
+    expect(screen.getByTestId("history-hook-location-search")).toHaveTextContent(
+      "result_version_id=7",
+    );
+  });
+
+  expect(screen.getByTestId("history-hook-refreshing")).toHaveTextContent("false");
+  expect(
+    fetchMock.mock.calls.filter(([input]) =>
+      input.toString().includes("/history/workspace?"),
+    ),
+  ).toHaveLength(1);
+});
+
+test("renders the active monitoring source when history detail summary exposes it", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          active_monitoring_result_version_id: 7,
+          active_monitoring_result_version_slug: "realtime-monitoring",
+          active_monitoring_result_origin: "replay_dataset",
+          result_version_id: 3,
+          result_version_slug: "history-manual-v1",
+        } as HistoryWorkspaceSnapshot["detail_summary"],
+        selected_result_version: createResultVersionOption({
+          display_name: "Manual version",
+          id: 3,
+          slug: "history-manual-v1",
+        }),
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPage(
+    "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z&result_version_id=3",
+  );
+
+  expect(await screen.findByText("Active monitoring source")).toBeInTheDocument();
+  expect(screen.getByText("Replay dataset")).toBeInTheDocument();
 });
 
 test("renders available result versions and refetches the workspace when a new version is selected", async () => {
@@ -810,7 +945,7 @@ test("shows the active monitoring version in the detail summary when a manual al
 });
 
 test("changing result version in synchronized replay preserves the current camera_ids", async () => {
-  const secondaryChannel = createChannel(202, "secondary", {
+  const secondaryChannel = createChannel(202, "tile", {
     camera_slug: "camera-202",
     display_name: "Camera 202",
   });
@@ -1997,6 +2132,49 @@ test("scrubbing the timeline updates the shared anchor and refetches aligned wor
   );
 });
 
+test("scrubbing the timeline canonicalizes anchor_at in the URL", async () => {
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(createHistoryWorkspace()));
+  fetchMock.mockResolvedValueOnce(
+    jsonResponse(
+      createHistoryWorkspace({
+        detail_summary: {
+          ...createHistoryWorkspace().detail_summary,
+          anchor_at: SHIFTED_ANCHOR,
+        },
+        selection: {
+          ...createHistoryWorkspace().selection,
+          anchor_at: SHIFTED_ANCHOR,
+        },
+        timelines: [
+          createTimeline(
+            101,
+            createHistoryWorkspace().timelines[0]?.items ?? [],
+            SHIFTED_ANCHOR,
+          ),
+        ],
+      }),
+    ),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPageWithLocationProbe(
+    "/history?camera_id=101&anchor_at=2026-03-30T08:00:12Z",
+  );
+
+  fireEvent.change(
+    await screen.findByRole("slider", { name: "Shared replay anchor" }),
+    { target: { value: "18" } },
+  );
+
+  await waitFor(() => {
+    expect(screen.getByTestId("history-location-search")).toHaveTextContent(
+      "anchor_at=2026-03-30T08%3A00%3A18Z",
+    );
+  });
+});
+
 test("promoting a secondary camera keeps the shared anchor unchanged", async () => {
   const firstWorkspace = createHistoryWorkspace({
     media: [createMedia(101, "primary"), createMedia(202, "tile")],
@@ -2057,6 +2235,66 @@ test("promoting a secondary camera keeps the shared anchor unchanged", async () 
       name: "Camera 202",
     }),
   ).toBeInTheDocument();
+});
+
+test("promoting a secondary camera canonicalizes primary camera selection in the URL", async () => {
+  const firstWorkspace = createHistoryWorkspace({
+    media: [createMedia(101, "primary"), createMedia(202, "tile")],
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [createChannel(202, "tile")],
+    selection: {
+      ...createHistoryWorkspace().selection,
+      camera_ids: [101, 202],
+    },
+    timelines: [
+      createTimeline(101, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(202, createHistoryWorkspace().timelines[0]?.items ?? []),
+    ],
+  });
+  const promotedWorkspace = createHistoryWorkspace({
+    detail_summary: {
+      ...firstWorkspace.detail_summary,
+      primary_camera_id: 202,
+      primary_camera_name: "Camera 202",
+    },
+    media: [createMedia(202, "primary"), createMedia(101, "tile")],
+    overlays: [createOverlay(202), createOverlay(101)],
+    primary_channel: createChannel(202, "primary", { focused: true }),
+    secondary_channels: [createChannel(101, "tile", { focused: false })],
+    selection: {
+      ...firstWorkspace.selection,
+      primary_camera_id: 202,
+    },
+    timelines: [
+      createTimeline(202, firstWorkspace.timelines[0]?.items ?? []),
+      createTimeline(101, firstWorkspace.timelines[0]?.items ?? []),
+    ],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(firstWorkspace));
+  fetchMock.mockResolvedValueOnce(jsonResponse(promotedWorkspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPageWithLocationProbe(
+    "/history?camera_id=101&camera_ids=101&camera_ids=202&anchor_at=2026-03-30T08:00:12Z",
+  );
+
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Promote Camera 202 to primary replay" }),
+  );
+
+  await waitFor(() => {
+    expect(screen.getByTestId("history-location-search")).toHaveTextContent(
+      "camera_id=202",
+    );
+    expect(screen.getByTestId("history-location-search")).toHaveTextContent(
+      "camera_ids=101",
+    );
+    expect(screen.getByTestId("history-location-search")).toHaveTextContent(
+      "camera_ids=202",
+    );
+  });
 });
 
 test("exports a snapshot by creating a job, polling until ready, and downloading the asset", async () => {
@@ -2774,6 +3012,57 @@ test("switching to single-camera replay keeps the detail summary but removes sec
 
   expect(within(secondaryRegion).queryByTestId("history-secondary-playback-202")).not.toBeInTheDocument();
   expect(within(secondaryRegion).getByTestId("history-detail-summary")).toBeInTheDocument();
+});
+
+test("switching to single-camera replay removes secondary camera_ids from the URL", async () => {
+  const synchronizedWorkspace = createHistoryWorkspace({
+    available_cameras: [
+      { camera_id: 101, camera_slug: "camera-101", display_name: "Camera 101" },
+      { camera_id: 202, camera_slug: "camera-202", display_name: "Camera 202" },
+    ],
+    media: [createMedia(101, "primary"), createMedia(202, "tile")],
+    overlays: [createOverlay(101), createOverlay(202)],
+    secondary_channels: [createChannel(202, "tile")],
+    selection: {
+      ...createHistoryWorkspace().selection,
+      camera_ids: [101, 202],
+    },
+    timelines: [
+      createTimeline(101, createHistoryWorkspace().timelines[0]?.items ?? []),
+      createTimeline(202, createHistoryWorkspace().timelines[0]?.items ?? []),
+    ],
+  });
+  const singleWorkspace = createHistoryWorkspace({
+    available_cameras: synchronizedWorkspace.available_cameras,
+    selection: {
+      ...synchronizedWorkspace.selection,
+      camera_ids: [101],
+    },
+    timelines: [createTimeline(101, synchronizedWorkspace.timelines[0]?.items ?? [])],
+  });
+  const fetchMock = vi.fn();
+  fetchMock.mockResolvedValueOnce(jsonResponse(runtimeConfig));
+  fetchMock.mockResolvedValueOnce(jsonResponse(synchronizedWorkspace));
+  fetchMock.mockResolvedValueOnce(jsonResponse(singleWorkspace));
+  vi.stubGlobal("fetch", fetchMock);
+
+  renderHistoryPageWithLocationProbe(
+    "/history?camera_id=101&camera_ids=101&camera_ids=202&anchor_at=2026-03-30T08:00:12Z",
+  );
+
+  fireEvent.click(await screen.findByRole("radio", { name: "Single camera replay" }));
+
+  await waitFor(() => {
+    expect(screen.getByTestId("history-location-search")).toHaveTextContent(
+      "camera_id=101",
+    );
+    expect(screen.getByTestId("history-location-search")).toHaveTextContent(
+      "camera_ids=101",
+    );
+    expect(screen.getByTestId("history-location-search")).not.toHaveTextContent(
+      "camera_ids=202",
+    );
+  });
 });
 
 test("surfaces per-channel gap, no-overlay, and unaligned states without hiding other channels", async () => {

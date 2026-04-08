@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import asc, desc, exists, func, select
+from sqlalchemy import and_, asc, desc, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from apps.api.analysis.schemas import (
@@ -17,6 +17,7 @@ from apps.api.db.models import (
     AnalysisResultVersion,
     Camera,
     FrameResult,
+    StreamAnalysisBinding,
     StreamSession,
 )
 from apps.api.recordings.service import list_recording_segments
@@ -107,9 +108,25 @@ def find_reusable_active_monitoring_result_version(
     active_ready_session_exists = exists(
         select(StreamSession.id).where(
             StreamSession.camera_id == camera_id,
-            StreamSession.active_result_version_id == AnalysisResultVersion.id,
-            StreamSession.analysis_state == "ready_with_overlay",
             StreamSession.stopped_at.is_(None),
+        )
+        .outerjoin(
+            StreamAnalysisBinding,
+            StreamAnalysisBinding.stream_session_id == StreamSession.id,
+        )
+        .where(
+            or_(
+                and_(
+                    StreamAnalysisBinding.stream_session_id.is_not(None),
+                    StreamAnalysisBinding.active_result_version_id == AnalysisResultVersion.id,
+                    StreamAnalysisBinding.binding_status == "ready_with_overlay",
+                ),
+                and_(
+                    StreamAnalysisBinding.stream_session_id.is_(None),
+                    StreamSession.active_result_version_id == AnalysisResultVersion.id,
+                    StreamSession.analysis_state == "ready_with_overlay",
+                ),
+            )
         )
     )
     return db.scalar(

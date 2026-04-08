@@ -12,9 +12,10 @@ from apps.api.realtime.schemas import (
     RealtimeFocusStateRead,
     RealtimeMediaDescriptorRead,
 )
+from apps.api.realtime.projection_revision import reset_realtime_projection_revision
 
 RealtimeHubMessage = dict[str, object]
-REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE = 32
+REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE = 128
 
 
 @dataclass(eq=False, slots=True)
@@ -25,6 +26,7 @@ class RealtimeEventSubscription:
     _ready: asyncio.Event = field(init=False)
     _closed: bool = False
     _wakeup_pending: bool = False
+    dropped_message_count: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
@@ -53,6 +55,8 @@ class RealtimeEventSubscription:
         with self._lock:
             if self._closed:
                 return
+            if len(self._buffer) == self._buffer.maxlen:
+                self.dropped_message_count += 1
             self._buffer.append(message)
             self._schedule_wakeup_locked()
 
@@ -132,6 +136,11 @@ class RealtimeEventHub:
                 if subscriptions
             ]
 
+    def dropped_message_count(self, *, user_id: int) -> int:
+        with self._lock:
+            subscriptions = list(self._subscriptions.get(user_id, []))
+        return sum(subscription.dropped_message_count for subscription in subscriptions)
+
     def reset(self) -> None:
         with self._lock:
             subscriptions = [
@@ -143,6 +152,8 @@ class RealtimeEventHub:
 
         for subscription in subscriptions:
             subscription.close()
+
+        reset_realtime_projection_revision()
 
 
 _event_hub = RealtimeEventHub()

@@ -6,6 +6,15 @@ export type RealtimeFocusMode =
 export type RealtimeEventSourceKind = "result" | "platform";
 export type RealtimeEventSeverity = "info" | "warning" | "critical";
 export type RealtimeMediaProfile = "tile" | "primary";
+export type RealtimeMediaStatus =
+  | "ready"
+  | "standby"
+  | "degraded"
+  | "unavailable";
+export type RealtimePublicationPolicy =
+  | "full_grid"
+  | "bounded_grid"
+  | "focus_only";
 export type RealtimeSocketEventType =
   | "dashboard.snapshot.refreshed"
   | "channel.updated"
@@ -86,7 +95,8 @@ export type RealtimeMediaDescriptor = {
   playlist_url: string;
   expires_at: string;
   latency_class: string;
-  status: string;
+  status: RealtimeMediaStatus;
+  latest_segment_end?: string | null;
 };
 
 export type RealtimeDashboardSnapshot = {
@@ -94,6 +104,9 @@ export type RealtimeDashboardSnapshot = {
   focus: RealtimeFocusState;
   events: RealtimeEvent[];
   media: RealtimeMediaDescriptor[];
+  publication_policy: RealtimePublicationPolicy;
+  projection_revision: number;
+  dropped_message_count: number;
   server_time: string;
   ws_ticket: string;
 };
@@ -156,6 +169,7 @@ export type RealtimeOverlayTrack = {
 export type RealtimeOverlayFrame = {
   id: number;
   absolute_timestamp: string;
+  source_timestamp_ms?: number | null;
   alignment_status: ResultAlignmentStatus;
   detections: RealtimeOverlayDetection[];
   tracks: RealtimeOverlayTrack[];

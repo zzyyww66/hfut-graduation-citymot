@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
+from apps.api.analysis.binding_service import sync_stream_session_analysis_binding
 from apps.api.db.models import (
     AnalysisJob,
     AnalysisResultVersion,
@@ -21,6 +22,8 @@ from apps.api.db.models import (
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from apps.api.realtime import service as realtime_service
+from apps.api.results import service as results_service
+from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest
 from tests.system.test_auth_api import bearer_headers, seed_canonical_role_user
 from tests.system.test_recordings_api import build_admin_client
 from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload, seed_result_targets
@@ -38,6 +41,29 @@ def restore_session_local_bind() -> None:
     original_bind = SessionLocal.kw.get("bind")
     yield
     SessionLocal.configure(bind=original_bind)
+
+
+def set_analysis_binding_state(
+    session,
+    *,
+    stream_session: StreamSession,
+    analysis_state: str,
+    analysis_origin: str | None,
+    active_result_version_id: int | None,
+    active_analysis_job_id: int | None,
+    analysis_failure_stage: str | None,
+    analysis_failure_reason: str | None,
+) -> None:
+    sync_stream_session_analysis_binding(
+        session,
+        stream_session=stream_session,
+        active_result_version_id=active_result_version_id,
+        active_analysis_job_id=active_analysis_job_id,
+        binding_source=analysis_origin,
+        binding_status=analysis_state,
+        failure_stage=analysis_failure_stage,
+        failure_reason=analysis_failure_reason,
+    )
 
 
 def build_operator_client(
@@ -292,12 +318,16 @@ def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_han
     with SessionLocal() as session:
         active_session = session.get(StreamSession, stream_session_id)
         assert active_session is not None
-        active_session.analysis_state = "ready_with_overlay"
-        active_session.analysis_origin = "auto_startup"
-        active_session.active_result_version_id = target_result_version_id
-        active_session.active_analysis_job_id = active_analysis_job_id
-        active_session.analysis_failure_stage = None
-        active_session.analysis_failure_reason = None
+        set_analysis_binding_state(
+            session,
+            stream_session=active_session,
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=target_result_version_id,
+            active_analysis_job_id=active_analysis_job_id,
+            analysis_failure_stage=None,
+            analysis_failure_reason=None,
+        )
         session.commit()
 
     response = client.get("/api/v1/realtime/dashboard", headers=headers)
@@ -343,12 +373,16 @@ def test_realtime_dashboard_snapshot_includes_unified_events_focus_media_and_han
         assert stopped_session is not None
         stopped_session.status = "stopped"
         stopped_session.stopped_at = datetime(2026, 3, 30, 8, 31, tzinfo=UTC)
-        stopped_session.analysis_state = "video_only_degraded"
-        stopped_session.analysis_origin = "auto_startup"
-        stopped_session.active_result_version_id = target_result_version_id
-        stopped_session.active_analysis_job_id = active_analysis_job_id
-        stopped_session.analysis_failure_stage = "result_ingest"
-        stopped_session.analysis_failure_reason = "publisher stalled"
+        set_analysis_binding_state(
+            session,
+            stream_session=stopped_session,
+            analysis_state="video_only_degraded",
+            analysis_origin="auto_startup",
+            active_result_version_id=target_result_version_id,
+            active_analysis_job_id=active_analysis_job_id,
+            analysis_failure_stage="result_ingest",
+            analysis_failure_reason="publisher stalled",
+        )
         session.commit()
 
     response = client.get("/api/v1/realtime/dashboard", headers=headers)
@@ -424,40 +458,60 @@ def test_realtime_channel_summary_preserves_overlay_status_distinctions(
         assert no_active_result_session is not None
         assert no_result_coverage_session is not None
 
-        ready_session.analysis_state = "ready_with_overlay"
-        ready_session.analysis_origin = "auto_startup"
-        ready_session.active_result_version_id = ready_result_version_id
-        ready_session.active_analysis_job_id = None
-        ready_session.analysis_failure_stage = None
-        ready_session.analysis_failure_reason = None
+        set_analysis_binding_state(
+            session,
+            stream_session=ready_session,
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=ready_result_version_id,
+            active_analysis_job_id=None,
+            analysis_failure_stage=None,
+            analysis_failure_reason=None,
+        )
 
-        analysis_running_session.analysis_state = "starting_analysis"
-        analysis_running_session.analysis_origin = "auto_startup"
-        analysis_running_session.active_result_version_id = analysis_running_result_version_id
-        analysis_running_session.active_analysis_job_id = analysis_running_job_id
-        analysis_running_session.analysis_failure_stage = None
-        analysis_running_session.analysis_failure_reason = None
+        set_analysis_binding_state(
+            session,
+            stream_session=analysis_running_session,
+            analysis_state="starting_analysis",
+            analysis_origin="auto_startup",
+            active_result_version_id=analysis_running_result_version_id,
+            active_analysis_job_id=analysis_running_job_id,
+            analysis_failure_stage=None,
+            analysis_failure_reason=None,
+        )
 
-        analysis_failed_session.analysis_state = "video_only_degraded"
-        analysis_failed_session.analysis_origin = "auto_startup"
-        analysis_failed_session.active_result_version_id = analysis_failed_result_version_id
-        analysis_failed_session.active_analysis_job_id = None
-        analysis_failed_session.analysis_failure_stage = "tracker_execution"
-        analysis_failed_session.analysis_failure_reason = "Tracker runtime failed"
+        set_analysis_binding_state(
+            session,
+            stream_session=analysis_failed_session,
+            analysis_state="video_only_degraded",
+            analysis_origin="auto_startup",
+            active_result_version_id=analysis_failed_result_version_id,
+            active_analysis_job_id=None,
+            analysis_failure_stage="tracker_execution",
+            analysis_failure_reason="Tracker runtime failed",
+        )
 
-        no_active_result_session.analysis_state = "stopped"
-        no_active_result_session.analysis_origin = None
-        no_active_result_session.active_result_version_id = None
-        no_active_result_session.active_analysis_job_id = None
-        no_active_result_session.analysis_failure_stage = None
-        no_active_result_session.analysis_failure_reason = None
+        set_analysis_binding_state(
+            session,
+            stream_session=no_active_result_session,
+            analysis_state="stopped",
+            analysis_origin=None,
+            active_result_version_id=None,
+            active_analysis_job_id=None,
+            analysis_failure_stage=None,
+            analysis_failure_reason=None,
+        )
 
-        no_result_coverage_session.analysis_state = "ready_with_overlay"
-        no_result_coverage_session.analysis_origin = "auto_startup"
-        no_result_coverage_session.active_result_version_id = no_result_coverage_result_version_id
-        no_result_coverage_session.active_analysis_job_id = None
-        no_result_coverage_session.analysis_failure_stage = None
-        no_result_coverage_session.analysis_failure_reason = None
+        set_analysis_binding_state(
+            session,
+            stream_session=no_result_coverage_session,
+            analysis_state="ready_with_overlay",
+            analysis_origin="auto_startup",
+            active_result_version_id=no_result_coverage_result_version_id,
+            active_analysis_job_id=None,
+            analysis_failure_stage=None,
+            analysis_failure_reason=None,
+        )
         session.commit()
 
     response = client.get("/api/v1/realtime/dashboard", headers=headers)
@@ -494,6 +548,108 @@ def test_realtime_channel_summary_preserves_overlay_status_distinctions(
     )
 
 
+def test_realtime_dashboard_uses_bound_result_version_for_freshness_and_latest_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    now = datetime.now(UTC)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        stream_session = session.get(StreamSession, stream_session_id)
+        assert camera is not None
+        assert stream_session is not None
+
+        results_service.ingest_result_batch(
+            session,
+            ResultIngestBatchCreate(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                stream_session_id=stream_session.id,
+                dataset_slug="dashboard-canonical",
+                dataset_started_at=now - timedelta(minutes=10),
+                result_source_type="realtime",
+                result_version_slug="realtime",
+                channel_offset_ms=0,
+                batch_sequence=10,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=10,
+                        frame_timestamp_ms=0,
+                        detections=[],
+                        tracks=[],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        results_service.ingest_result_batch(
+            session,
+            ResultIngestBatchCreate(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                stream_session_id=stream_session.id,
+                dataset_slug="dashboard-bound",
+                dataset_started_at=now - timedelta(minutes=1),
+                result_source_type="realtime",
+                result_version_slug="dashboard-bound-version",
+                channel_offset_ms=0,
+                batch_sequence=11,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=11,
+                        frame_timestamp_ms=0,
+                        detections=[
+                            {"bbox": [1, 2, 3, 4], "score": 0.91, "class_id": 0},
+                            {"bbox": [5, 6, 7, 8], "score": 0.89, "class_id": 0},
+                        ],
+                        tracks=[
+                            ResultTrackIngest(track_id=801, bbox=[1, 2, 3, 4], score=0.93, class_id=0),
+                            ResultTrackIngest(track_id=802, bbox=[5, 6, 7, 8], score=0.92, class_id=0),
+                        ],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        canonical_version = session.scalar(
+            select(AnalysisResultVersion).where(AnalysisResultVersion.slug == "realtime")
+        )
+        bound_version = session.scalar(
+            select(AnalysisResultVersion).where(AnalysisResultVersion.slug == "dashboard-bound-version")
+        )
+        assert canonical_version is not None
+        assert bound_version is not None
+        bound_version_id = bound_version.id
+
+        set_analysis_binding_state(
+            session,
+            stream_session=stream_session,
+            analysis_state="ready_with_overlay",
+            analysis_origin="realtime",
+            active_result_version_id=bound_version.id,
+            active_analysis_job_id=None,
+            analysis_failure_stage=None,
+            analysis_failure_reason=None,
+        )
+        stream_session.active_result_version_id = canonical_version.id
+        stream_session.analysis_origin = "auto_startup"
+        session.commit()
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    channel = next(item for item in body["channels"] if item["camera_id"] == camera_id)
+    assert channel["active_result_version_id"] == bound_version_id
+    assert channel["latest_detection_count"] == 2
+    assert channel["latest_track_count"] == 2
+    assert channel["result_freshness"] == "fresh"
+
+
 def test_realtime_dashboard_snapshot_synthesizes_platform_runtime_events_from_current_state(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -521,6 +677,10 @@ def test_realtime_dashboard_snapshot_synthesizes_platform_runtime_events_from_cu
     assert ingest_response.status_code == 202
 
     with SessionLocal() as session:
+        active_stream_session = session.get(StreamSession, stream_session_id)
+        realtime_version = session.scalar(
+            select(AnalysisResultVersion).where(AnalysisResultVersion.slug == "realtime")
+        )
         offline_session = session.get(StreamSession, offline_session_id)
         offline_camera = session.get(Camera, offline_camera_id)
         degraded_segment = session.scalar(
@@ -531,10 +691,22 @@ def test_realtime_dashboard_snapshot_synthesizes_platform_runtime_events_from_cu
             )
             .order_by(RecordingSegment.end_timestamp.desc(), RecordingSegment.id.desc())
         )
+        assert active_stream_session is not None
+        assert realtime_version is not None
         assert offline_session is not None
         assert offline_camera is not None
         assert degraded_segment is not None
 
+        set_analysis_binding_state(
+            session,
+            stream_session=active_stream_session,
+            analysis_state="ready_with_overlay",
+            analysis_origin="realtime",
+            active_result_version_id=realtime_version.id,
+            active_analysis_job_id=None,
+            analysis_failure_stage=None,
+            analysis_failure_reason=None,
+        )
         offline_session.status = "offline"
         offline_session.health_state = "offline"
         offline_session.last_error = "Heartbeat lost from edge device"
@@ -552,7 +724,7 @@ def test_realtime_dashboard_snapshot_synthesizes_platform_runtime_events_from_cu
             if requested_camera_id != camera_id:
                 return None
             return SimpleNamespace(
-                dataset_slug="city-demo-16",
+                dataset_slug="phase8-demo14-boxmot-baseline",
                 replay_state="degraded",
                 publisher_active=False,
                 latest_batch_sequence=1,
@@ -1042,25 +1214,29 @@ def test_realtime_dashboard_snapshot_does_not_treat_historical_alignment_warning
     monkeypatch.setattr(realtime_service, "_result_freshness", lambda result_status, now: "fresh")
     monkeypatch.setattr(
         realtime_service,
-        "get_camera_recording_status",
-        lambda db, camera_id: {
-            "camera_id": camera_id,
-            "health_state": "recording",
-            "writer_active": True,
-            "active_segment_id": None,
-            "latest_segment_id": 1,
-            "latest_segment_status": "finalized",
-            "latest_integrity_flag": "ok",
-            "latest_error": None,
-            "last_finalized_at": datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
-            "retention_days": 7,
-            "next_expiry_at": None,
+        "list_camera_recording_statuses",
+        lambda db, camera_ids, *, include_expired=True: {
+            camera_id: {
+                "camera_id": camera_id,
+                "health_state": "recording",
+                "writer_active": True,
+                "active_segment_id": None,
+                "latest_segment_id": 1,
+                "latest_segment_status": "finalized",
+                "latest_integrity_flag": "ok",
+                "latest_error": None,
+                "last_finalized_at": datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
+                "retention_days": 7,
+                "next_expiry_at": None,
+            }
+            for camera_id in camera_ids
         },
+        raising=False,
     )
     monkeypatch.setattr(
         realtime_service,
         "build_media_descriptors",
-        lambda *, db, user_id, channels, focus_camera_id, now: [
+        lambda *, db, user_id, channels, focus_camera_id, publication_policy, eager_secondary_limit, ttl_seconds, now: [
             realtime_service.RealtimeMediaDescriptorRead(
                 camera_id=channel.camera_id,
                 profile="primary" if channel.camera_id == focus_camera_id else "tile",
@@ -1085,6 +1261,230 @@ def test_realtime_dashboard_snapshot_does_not_treat_historical_alignment_warning
         and event["event_type"] == "alignment_warning"
         for event in body["events"]
     )
+
+
+def test_realtime_dashboard_snapshot_builds_channel_summaries_only_once_per_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    original_build_channel_summaries = realtime_service.build_channel_summaries
+    call_count = 0
+
+    def counting_build_channel_summaries(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return original_build_channel_summaries(*args, **kwargs)
+
+    monkeypatch.setattr(
+        realtime_service,
+        "build_channel_summaries",
+        counting_build_channel_summaries,
+    )
+    monkeypatch.setattr(
+        realtime_service,
+        "build_media_descriptors",
+        lambda *, db, user_id, channels, focus_camera_id, publication_policy, eager_secondary_limit, ttl_seconds, now: [
+            realtime_service.RealtimeMediaDescriptorRead(
+                camera_id=channel.camera_id,
+                profile="primary" if channel.camera_id == focus_camera_id else "tile",
+                playlist_url=f"/api/v1/realtime/media/cameras/{channel.camera_id}/tile/index.m3u8?ticket=test",
+                expires_at=now + timedelta(seconds=30),
+                latency_class="live-window",
+                status="ready",
+            )
+            for channel in channels
+        ],
+    )
+    monkeypatch.setattr(
+        realtime_service,
+        "build_platform_runtime_events",
+        lambda **kwargs: [],
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    assert call_count == 1
+
+
+def test_realtime_dashboard_uses_active_stream_session_accessor_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    batch_calls: list[int] = []
+    original_list_active_stream_sessions = realtime_service.list_active_stream_sessions
+
+    def fail_list_stream_sessions(*args, **kwargs):
+        raise AssertionError("dashboard should not load full stream session history")
+
+    def stub_list_active_stream_sessions(db, *, camera_ids=None):
+        batch_calls.append(1)
+        return original_list_active_stream_sessions(db, camera_ids=camera_ids)
+
+    monkeypatch.setattr(
+        realtime_service,
+        "list_stream_sessions",
+        fail_list_stream_sessions,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        realtime_service,
+        "list_active_stream_sessions",
+        stub_list_active_stream_sessions,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        realtime_service,
+        "build_media_descriptors",
+        lambda *, db, user_id, channels, focus_camera_id, publication_policy, eager_secondary_limit, ttl_seconds, now: [
+            realtime_service.RealtimeMediaDescriptorRead(
+                camera_id=channel.camera_id,
+                profile="primary" if channel.camera_id == focus_camera_id else "tile",
+                playlist_url=f"/api/v1/realtime/media/cameras/{channel.camera_id}/tile/index.m3u8?ticket=test",
+                expires_at=now + timedelta(seconds=30),
+                latency_class="live-window",
+                status="ready",
+            )
+            for channel in channels
+        ],
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    assert batch_calls == [1]
+
+
+def test_realtime_dashboard_uses_batch_recording_status_accessor_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    batch_calls: list[tuple[int, ...]] = []
+
+    def fail_get_camera_recording_status(*args, **kwargs):
+        raise AssertionError("dashboard should not fetch recording status one camera at a time")
+
+    def stub_list_camera_recording_statuses(db, camera_ids, *, include_expired=True):
+        del db, include_expired
+        batch_calls.append(tuple(camera_ids))
+        return {
+            camera_id: {
+                "camera_id": camera_id,
+                "health_state": "recording",
+                "writer_active": True,
+                "active_segment_id": None,
+                "latest_segment_id": 1,
+                "latest_segment_status": "finalized",
+                "latest_integrity_flag": "ok",
+                "latest_error": None,
+                "last_finalized_at": datetime(2026, 3, 30, 8, 30, 30, tzinfo=UTC),
+                "retention_days": 7,
+                "next_expiry_at": None,
+            }
+            for camera_id in camera_ids
+        }
+
+    monkeypatch.setattr(
+        realtime_service,
+        "get_camera_recording_status",
+        fail_get_camera_recording_status,
+    )
+    monkeypatch.setattr(
+        realtime_service,
+        "list_camera_recording_statuses",
+        stub_list_camera_recording_statuses,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        realtime_service,
+        "build_media_descriptors",
+        lambda *, db, user_id, channels, focus_camera_id, publication_policy, eager_secondary_limit, ttl_seconds, now: [
+            realtime_service.RealtimeMediaDescriptorRead(
+                camera_id=channel.camera_id,
+                profile="primary" if channel.camera_id == focus_camera_id else "tile",
+                playlist_url=f"/api/v1/realtime/media/cameras/{channel.camera_id}/tile/index.m3u8?ticket=test",
+                expires_at=now + timedelta(seconds=30),
+                latency_class="live-window",
+                status="ready",
+            )
+            for channel in channels
+        ],
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    assert len(batch_calls) == 1
+    assert set(batch_calls[0]) == {channel["camera_id"] for channel in response.json()["channels"]}
+
+
+def test_realtime_dashboard_uses_batch_analysis_binding_accessor_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    batch_calls: list[tuple[int, ...]] = []
+
+    def fail_resolve_active_result_version_id_for_session(*args, **kwargs):
+        raise AssertionError("dashboard should not resolve active result version one session at a time")
+
+    def stub_resolve_stream_analysis_bindings(db, *, stream_sessions):
+        del db
+        sessions = list(stream_sessions)
+        batch_calls.append(tuple(int(session.id) for session in sessions))
+        return {
+            int(session.id): realtime_service.ResolvedStreamAnalysisBinding(
+                stream_session_id=int(session.id),
+                analysis_state=session.analysis_state,
+                analysis_origin=session.analysis_origin,
+                active_result_version_id=session.active_result_version_id,
+                active_analysis_job_id=session.active_analysis_job_id,
+                analysis_failure_stage=session.analysis_failure_stage,
+                analysis_failure_reason=session.analysis_failure_reason,
+                sourced_from_binding=False,
+            )
+            for session in sessions
+        }
+
+    monkeypatch.setattr(
+        realtime_service,
+        "resolve_active_result_version_id_for_session",
+        fail_resolve_active_result_version_id_for_session,
+    )
+    monkeypatch.setattr(
+        realtime_service,
+        "resolve_stream_analysis_bindings",
+        stub_resolve_stream_analysis_bindings,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        realtime_service,
+        "build_media_descriptors",
+        lambda *, db, user_id, channels, focus_camera_id, publication_policy, eager_secondary_limit, ttl_seconds, now: [
+            realtime_service.RealtimeMediaDescriptorRead(
+                camera_id=channel.camera_id,
+                profile="primary" if channel.camera_id == focus_camera_id else "tile",
+                playlist_url=f"/api/v1/realtime/media/cameras/{channel.camera_id}/tile/index.m3u8?ticket=test",
+                expires_at=now + timedelta(seconds=30),
+                latency_class="live-window",
+                status="ready",
+            )
+            for channel in channels
+        ],
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    assert len(batch_calls) == 1
+    assert len(batch_calls[0]) == len(response.json()["channels"])
 
 
 def test_realtime_dashboard_snapshot_keeps_sparse_recent_result_event_after_many_newer_empty_frames(

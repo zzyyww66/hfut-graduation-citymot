@@ -135,13 +135,37 @@ Use the inline time-range query to inspect indexed segments and explicit gaps.
 
 ## Phase 5 Structured Result Replay Workflow
 
+The active Phase 8 replay dataset contract is the 14-camera package rooted at `runtime/demo/results`:
+
+- `manifest.json`
+- `results/demo-01.jsonl` through `results/demo-14.jsonl`
+- `videos/demo-01.mp4` through `videos/demo-14.mp4`
+
+This replay package is operationally lighter than BoxMOT detector cache trees such as `dets/` and `embs/`, but it is still sizable on disk in the current worktree at about `546 MB`.
+
 1. Put the active replay manifest and per-camera JSONL outputs under `runtime/demo/results`.
-2. Keep the manifest camera slugs aligned with the platform cameras, for example `demo-01` through `demo-16`.
+2. Keep the manifest camera slugs aligned with the platform cameras, for example `demo-01` through `demo-14`.
 3. Set `CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json` in `.env`.
 4. Keep `CITYMOT_EDGE_INGEST_API_BASE_URL=http://127.0.0.1:8000/api/v1` and `CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token` aligned between the API runtime and the simulated replay publisher.
 5. Start the API and web shells, then start simulated-edge camera sessions from `/devices`.
 6. Open `/realtime` to verify replay dataset status, last successful ingest time, duplicate deliveries, latest channel error, and recent overlay output.
-7. Query the protected result status API directly when needed:
+7. Validate the current replay package before a demo:
+
+```bash
+uv run python -m scripts.demo.validate_replay_dataset --manifest runtime/demo/results/manifest.json
+```
+
+The validator reports manifest mismatches, missing JSONL/video artifacts, malformed or empty JSONL, result-duration mismatches, and mixed codec/fps/resolution distributions. It exits non-zero while the package remains heterogeneous or unnormalized.
+
+8. If you need a deterministic demo package, generate a normalized H.264 720p25 copy instead of mutating the source package:
+
+```bash
+uv run python -m scripts.demo.normalize_replay_dataset \
+  --manifest runtime/demo/results/manifest.json \
+  --output-root runtime/demo/results-normalized
+```
+
+9. Query the protected result status API directly when needed:
 
 ```bash
 curl -H "Authorization: Bearer <access-token>" "http://localhost:8000/api/v1/results/statuses?camera_ids=1"
@@ -161,11 +185,14 @@ CITYMOT_REALTIME_MEDIA_TICKET_TTL_SECONDS=120
 CITYMOT_REALTIME_EVENT_LIMIT=25
 CITYMOT_REALTIME_HLS_SEGMENT_SECONDS=2
 CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH=6
+CITYMOT_REALTIME_PUBLICATION_POLICY=full_grid
 CITYMOT_REALTIME_HLS_TILE_WIDTH=480
 CITYMOT_REALTIME_HLS_TILE_HEIGHT=270
 CITYMOT_REALTIME_HLS_PRIMARY_WIDTH=1280
 CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT=720
 ```
+
+For truthful 14-camera demo playback, keep `CITYMOT_REALTIME_PUBLICATION_POLICY=full_grid`. `bounded_grid` and `focus_only` are reduced-capacity operating modes and should not be presented as full live mosaic playback.
 
 1. Run `./scripts/dev/start_system.sh` so the runtime roots for recordings, result replay, and HLS materialization exist before the API starts.
 2. Start the API and web shells, then sign in as an operator with `realtime:view`.
@@ -178,22 +205,53 @@ CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT=720
 
 Starting a camera session from `/devices` automatically bootstraps analysis.
 
-- The fixed demo-cache decision is controlled by `CITYMOT_DEMO_CACHE_ENABLED` and `CITYMOT_DEMO_CACHE_CAMERA_IDS`.
-- `CITYMOT_DEMO_CACHE_CAMERA_IDS` is intentionally limited to the fixed demonstration set demo-01 through demo-14.
-- When `CITYMOT_DEMO_CACHE_ENABLED=true` and the camera slug is listed in `CITYMOT_DEMO_CACHE_CAMERA_IDS`, startup first tries the fixed demo-cache slug `<camera-slug>-demo-cache`.
-- Fixed demo-cache reuse only succeeds when the canonical `<camera-slug>-demo-cache` result still has database frame coverage and the matching disk package validates successfully.
+- The active Phase 8 demo path is replay-dataset reuse from `runtime/demo/results/manifest.json` plus per-camera JSONL and MP4 files.
+- If a camera slug is present in that replay dataset and its JSONL validates, startup binds the session to replay reuse first and the UI reports `replay_dataset` as the active monitoring source.
+- `runtime/demo/cache/<camera-slug>/` is optional fixed demo cache, not the default replay dataset path.
+- Fixed demo-cache reuse is controlled by `CITYMOT_DEMO_CACHE_ENABLED` and `CITYMOT_DEMO_CACHE_CAMERA_IDS`, and only runs after replay-dataset reuse is unavailable.
+- When enabled, fixed demo-cache reuse only succeeds when the canonical `<camera-slug>-demo-cache` result still has database frame coverage and the matching disk package validates successfully.
 - If that disk package is missing or invalid, startup treats fixed demo cache as a miss and the UI does not claim fixed-cache readiness.
-- If fixed demo cache is not available, the platform next tries a reusable active realtime result for the same camera.
-- If no reusable active realtime result exists, the backend creates an automatic `auto_startup` analysis job and the UI stays in an analyzing state until overlay coverage arrives.
-- The first successful `auto_startup` run for an eligible demo camera materializes `runtime/demo/cache/<camera-slug>/` and canonically promotes the result version to `<camera-slug>-demo-cache`.
+- If neither replay reuse nor fixed demo cache is available, the backend creates an automatic `auto_startup` live analysis job and the UI stays in an analyzing state until overlay coverage arrives.
+- The first successful `auto_startup` run for an eligible demo camera can still materialize `runtime/demo/cache/<camera-slug>/` and canonically promote the result version to `<camera-slug>-demo-cache`.
 - If an `auto_startup` job for the same camera and active session is already queued or processing, the platform reuses that job instead of creating a duplicate.
 - If the bootstrap path itself fails, `/devices` and `/realtime` truthfully show degraded analysis state while the session remains available for video-only monitoring.
 - `/history` remains version-aware, but history defaults to the active monitoring result version while preserving manual alternate selection.
 
+## Phase 8 Verification
+
+Verified on 2026-04-07 in the `phase-8-historical-reanalysis-versioning` worktree:
+
+- Backend:
+
+```bash
+uv run pytest tests/system/test_results_dataset_health.py tests/system/test_demo_dataset_tools.py tests/system/test_analysis_binding.py tests/system/test_startup_orchestrator.py tests/system/test_history_api.py tests/system/test_results_service.py tests/system/test_result_replay_runtime.py tests/system/test_realtime_projection_revision.py tests/system/test_realtime_publication_policy.py tests/system/test_realtime_ws_api.py tests/system/test_result_models.py tests/system/test_results_api.py tests/system/test_realtime_api.py tests/system/test_stream_sessions.py tests/system/test_runtime_files.py -q
+```
+
+  Result: `256 passed`
+
+- Frontend:
+
+```bash
+npm --prefix apps/web test -- --run
+```
+
+  Result: `143 passed`
+
+- Runtime smoke:
+
+```bash
+uv run python -m apps.api.main
+uv run python -m scripts.demo.validate_replay_dataset --manifest runtime/demo/results/manifest.json
+```
+
+  Results:
+  `python -m apps.api.main` exited `0`.
+  The dataset validator exited `1` and reported the current mixed codec, resolution, and fps distribution, which is expected until a normalized package is generated.
+
 ## Phase 1 Frozen Defaults
 
 - Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + `osnet_x0_25_msmt17` ReID + `bytetrack` with `boxmot/configs/trackers/bytetrack_dual_tuned.yaml`.
-- Demo stream convention: 16 simulated-edge replay channels named `demo-01` through `demo-16`, mapped to user-provided video streams.
+- Demo stream convention: 14 simulated-edge replay channels named `demo-01` through `demo-14`, mapped to user-provided video streams.
 - Demo video roots stay runtime-configured; Phase 1 does not hard-code local video dataset paths into platform boot code.
 - These defaults are also exposed through `GET /api/v1/meta` so later phases reuse one canonical platform contract.
 

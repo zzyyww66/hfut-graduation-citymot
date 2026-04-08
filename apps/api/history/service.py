@@ -6,6 +6,10 @@ from pathlib import Path
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
+from apps.api.analysis.binding_service import (
+    ResolvedStreamAnalysisBinding,
+    resolve_stream_analysis_binding,
+)
 from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, FrameResult, RecordingSegment, StreamSession
 from apps.api.devices.service import list_cameras
 from apps.api.history.schemas import (
@@ -334,11 +338,11 @@ def _build_media_descriptor(
     )
 
 
-def _active_monitoring_result_version_id(
+def _active_monitoring_binding(
     db: Session,
     *,
     camera_id: int,
-) -> int | None:
+) -> ResolvedStreamAnalysisBinding | None:
     active_session = db.scalar(
         select(StreamSession)
         .where(
@@ -347,9 +351,12 @@ def _active_monitoring_result_version_id(
         )
         .order_by(desc(StreamSession.started_at), desc(StreamSession.id))
     )
-    if active_session is None or active_session.active_result_version_id is None:
+    if active_session is None:
         return None
-    return int(active_session.active_result_version_id)
+    return resolve_stream_analysis_binding(
+        db,
+        stream_session=active_session,
+    )
 
 
 def build_history_workspace(
@@ -368,9 +375,14 @@ def build_history_workspace(
         camera_ids=camera_ids,
         primary_camera_id=primary_camera_id,
     )
-    active_monitoring_result_version_id = _active_monitoring_result_version_id(
+    active_monitoring_binding = _active_monitoring_binding(
         db,
         camera_id=primary_camera.id,
+    )
+    active_monitoring_result_version_id = (
+        None
+        if active_monitoring_binding is None
+        else active_monitoring_binding.active_result_version_id
     )
     requested_or_active_result_version_id = (
         result_version_id
@@ -607,6 +619,11 @@ def build_history_workspace(
             active_monitoring_result_version_id=active_monitoring_result_version_id,
             active_monitoring_result_version_slug=(
                 None if active_monitoring_result_version is None else active_monitoring_result_version.slug
+            ),
+            active_monitoring_result_origin=(
+                None
+                if active_monitoring_binding is None
+                else active_monitoring_binding.analysis_origin
             ),
             alignment_warning_count_total=sum(timeline.alignment_warning_count_total for timeline in timelines),
             notes=detail_notes,

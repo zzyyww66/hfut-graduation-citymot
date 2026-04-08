@@ -15,6 +15,7 @@ from apps.api.realtime import (
     DEFAULT_REALTIME_MEDIA_TICKET_TTL_SECONDS,
     DEFAULT_REALTIME_WS_TICKET_TTL_SECONDS,
 )
+from apps.api.realtime.publication_policy import RealtimePublicationPolicy
 
 FIXED_DEMO_CACHE_CAMERA_IDS = tuple(f"demo-{index:02d}" for index in range(1, 15))
 
@@ -42,6 +43,8 @@ class Settings(BaseSettings):
     realtime_ws_ticket_ttl_seconds: int = Field(default=DEFAULT_REALTIME_WS_TICKET_TTL_SECONDS, gt=0)
     realtime_media_ticket_ttl_seconds: int = Field(default=DEFAULT_REALTIME_MEDIA_TICKET_TTL_SECONDS, gt=0)
     realtime_event_limit: int = Field(default=DEFAULT_REALTIME_EVENT_LIMIT, gt=0)
+    realtime_publication_policy: RealtimePublicationPolicy = "full_grid"
+    realtime_dashboard_eager_secondary_limit: int = Field(default=0, ge=0)
     realtime_hls_segment_seconds: int = Field(default=DEFAULT_REALTIME_HLS_SEGMENT_SECONDS, gt=0)
     realtime_hls_playlist_length: int = Field(default=DEFAULT_REALTIME_HLS_PLAYLIST_LENGTH, gt=1)
     realtime_hls_tile_width: int = Field(default=DEFAULT_REALTIME_HLS_TILE_WIDTH, gt=0)
@@ -66,6 +69,7 @@ class Settings(BaseSettings):
     rtsp_connect_timeout_seconds: int = Field(default=10, gt=0)
     stream_reconnect_backoff_seconds: int = Field(default=5, gt=0)
     stream_health_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    recording_enabled: bool = False
     recording_segment_duration_seconds: int = Field(default=15, gt=0)
     recording_retention_days: int = Field(default=7, gt=0)
     recording_health_stale_seconds: int = Field(default=30, gt=0)

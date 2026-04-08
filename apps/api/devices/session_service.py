@@ -80,6 +80,23 @@ def _persist_runtime_source(stream_session: StreamSession, normalized_source: No
     stream_session.normalized_source = normalized_source.to_json()
 
 
+def _start_runtime_session_with_timeout_tolerance(
+    runtime_manager,
+    descriptor: RuntimeSessionDescriptor,
+) -> None:
+    try:
+        runtime_manager.start_session(descriptor)
+    except TimeoutError:
+        if not runtime_manager.has_active_session(descriptor.camera_id):
+            raise
+        LOGGER.warning(
+            "Camera %s stream session %s timed out waiting for initial runtime state; "
+            "continuing because the runtime worker is still active",
+            descriptor.camera_id,
+            descriptor.stream_session_id,
+        )
+
+
 def _collapse_active_stream_sessions(
     db: Session,
     camera: Camera,
@@ -120,7 +137,8 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
             normalized_source = _resolve_runtime_source(camera)
             _persist_runtime_source(existing_stream_session, normalized_source)
             db.add(existing_stream_session)
-            runtime_manager.start_session(
+            _start_runtime_session_with_timeout_tolerance(
+                runtime_manager,
                 RuntimeSessionDescriptor(
                     camera_id=camera_id,
                     camera_slug=camera.slug,
@@ -131,6 +149,7 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
                     reconnect_backoff_seconds=existing_stream_session.reconnect_backoff_seconds,
                     health_poll_interval_seconds=settings.stream_health_poll_interval_seconds,
                     recordings_root=str(settings.recordings_root),
+                    recording_enabled=settings.recording_enabled,
                     recording_segment_duration_seconds=settings.recording_segment_duration_seconds,
                     recording_retention_days=settings.recording_retention_days,
                     result_manifest_path=str(settings.result_manifest_path),
@@ -139,7 +158,7 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
                     edge_ingest_api_base_url=settings.edge_ingest_api_base_url,
                     edge_ingest_token=settings.edge_ingest_token.get_secret_value(),
                     database_url=_database_url_for_session(db),
-                )
+                ),
             )
         db.commit()
         stream_session = bootstrap_stream_session_analysis(
@@ -175,7 +194,8 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
     db.add(camera)
     db.commit()
     db.refresh(stream_session)
-    runtime_manager.start_session(
+    _start_runtime_session_with_timeout_tolerance(
+        runtime_manager,
         RuntimeSessionDescriptor(
             camera_id=camera_id,
             camera_slug=camera.slug,
@@ -186,6 +206,7 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
             reconnect_backoff_seconds=stream_session.reconnect_backoff_seconds,
             health_poll_interval_seconds=settings.stream_health_poll_interval_seconds,
             recordings_root=str(settings.recordings_root),
+            recording_enabled=settings.recording_enabled,
             recording_segment_duration_seconds=settings.recording_segment_duration_seconds,
             recording_retention_days=settings.recording_retention_days,
             result_manifest_path=str(settings.result_manifest_path),
@@ -194,7 +215,7 @@ def start_stream_session(db: Session, camera_id: int) -> StreamSession:
             edge_ingest_api_base_url=settings.edge_ingest_api_base_url,
             edge_ingest_token=settings.edge_ingest_token.get_secret_value(),
             database_url=_database_url_for_session(db),
-        )
+        ),
     )
     db.refresh(stream_session)
     stream_session = bootstrap_stream_session_analysis(
@@ -235,3 +256,25 @@ def stop_stream_session(db: Session, camera_id: int) -> StreamSession:
         except Exception:
             LOGGER.exception("Failed to publish realtime dashboard refresh for stopped camera %s", camera_id)
     return stream_session
+
+
+def recover_interrupted_stream_sessions(db: Session) -> list[StreamSession]:
+    runtime_manager = get_ingestion_runtime_manager()
+    camera_ids = list(
+        db.scalars(
+            select(StreamSession.camera_id)
+            .where(StreamSession.stopped_at.is_(None))
+            .distinct()
+            .order_by(StreamSession.camera_id.asc())
+        )
+    )
+    recovered_sessions: list[StreamSession] = []
+    for camera_id in camera_ids:
+        if runtime_manager.has_active_session(camera_id):
+            continue
+        try:
+            stop_stream_session(db, camera_id)
+            recovered_sessions.append(start_stream_session(db, camera_id))
+        except Exception:
+            LOGGER.exception("Failed to recover interrupted stream session for camera %s", camera_id)
+    return recovered_sessions

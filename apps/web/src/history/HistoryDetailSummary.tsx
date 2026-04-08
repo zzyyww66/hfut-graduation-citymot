@@ -17,6 +17,25 @@ function formatResultVersion(
   return `${resultVersionSlug} (#${resultVersionId})`;
 }
 
+function formatActiveMonitoringSource(source: string | null | undefined) {
+  if (source === null || source === undefined || source === "") {
+    return "Unavailable";
+  }
+
+  switch (source) {
+    case "replay_dataset":
+      return "Replay dataset";
+    case "fixed_demo_cache":
+      return "Fixed demo cache";
+    case "realtime":
+      return "Realtime";
+    case "auto_startup":
+      return "Auto startup";
+    default:
+      return source.replace(/[_-]+/g, " ");
+  }
+}
+
 function hasDistinctActiveMonitoringResultVersion(
   detailSummary: HistoryWorkspaceSnapshot["detail_summary"],
 ) {
@@ -73,6 +92,16 @@ export function HistoryDetailSummary({
               {formatResultVersion(
                 detailSummary.active_monitoring_result_version_id,
                 detailSummary.active_monitoring_result_version_slug,
+              )}
+            </dd>
+          </div>
+        ) : null}
+        {detailSummary.active_monitoring_result_origin ? (
+          <div>
+            <dt>Active monitoring source</dt>
+            <dd>
+              {formatActiveMonitoringSource(
+                detailSummary.active_monitoring_result_origin,
               )}
             </dd>
           </div>

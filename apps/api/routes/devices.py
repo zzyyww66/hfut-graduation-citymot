@@ -21,6 +21,8 @@ from apps.api.devices.service import (
     list_cameras,
     list_edge_nodes,
     list_stream_sessions,
+    stream_session_to_read,
+    stream_sessions_to_read,
     update_camera,
     update_edge_node,
 )
@@ -35,6 +37,10 @@ def _not_found(error: ValueError) -> HTTPException:
 
 def _conflict(error: ValueError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+
+
+def _service_unavailable(error: TimeoutError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error))
 
 
 @router.get("/edge-nodes", response_model=list[EdgeNodeRead])
@@ -144,7 +150,7 @@ def get_stream_sessions(
     db: Session = Depends(get_db),
     _: object = Depends(require_permission("devices:view")),
 ) -> list[StreamSessionRead]:
-    return [StreamSessionRead.model_validate(stream_session) for stream_session in list_stream_sessions(db)]
+    return stream_sessions_to_read(db, list_stream_sessions(db))
 
 
 @router.post("/cameras/{camera_id}/start", response_model=StreamSessionRead)
@@ -157,7 +163,9 @@ def start_camera(
         stream_session = start_stream_session(db, camera_id)
     except ValueError as error:
         raise _not_found(error) from error
-    return StreamSessionRead.model_validate(stream_session)
+    except TimeoutError as error:
+        raise _service_unavailable(error) from error
+    return stream_session_to_read(db, stream_session)
 
 
 @router.post("/cameras/{camera_id}/stop", response_model=StreamSessionRead)
@@ -170,4 +178,4 @@ def stop_camera(
         stream_session = stop_stream_session(db, camera_id)
     except ValueError as error:
         raise _not_found(error) from error
-    return StreamSessionRead.model_validate(stream_session)
+    return stream_session_to_read(db, stream_session)

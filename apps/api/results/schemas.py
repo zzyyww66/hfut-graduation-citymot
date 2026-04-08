@@ -44,6 +44,7 @@ class ResultIngestBatchCreate(BaseModel):
     dataset_started_at: datetime
     result_source_type: Literal["realtime", "offline_reanalysis"] = "realtime"
     result_version_slug: str | None = None
+    rebind_live_realtime_overlay: bool = True
     channel_offset_ms: int = 0
     batch_sequence: int
     frames: list[ResultFrameIngest] = Field(default_factory=list)
@@ -92,6 +93,7 @@ class ResultOverlayTrackRead(BaseModel):
 class ResultOverlayFrameRead(BaseModel):
     id: int
     absolute_timestamp: datetime
+    source_timestamp_ms: int | None = None
     alignment_status: str
     detections: list[dict[str, object]]
     tracks: list[ResultOverlayTrackRead]

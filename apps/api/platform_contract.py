@@ -10,7 +10,7 @@ PHASE_ONE_TRACKING_BASELINE: Final[dict[str, str]] = {
 }
 
 DEMO_CAMERA_IDS: Final[tuple[str, ...]] = tuple(
-    f"demo-{camera_index:02d}" for camera_index in range(1, 17)
+    f"demo-{camera_index:02d}" for camera_index in range(1, 15)
 )
 
 

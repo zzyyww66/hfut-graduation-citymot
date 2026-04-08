@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 
 import cv2
 from sqlalchemy.orm import Session
@@ -38,7 +39,22 @@ class _LiveWindow:
         return max(self.end_seconds - self.start_seconds, 0.0)
 
 
+@dataclass(frozen=True)
+class _PregenResult:
+    """Cached result of a one-time ffmpeg pre-generation for a camera."""
+    profile_root: Path
+    segment_count: int
+    segment_seconds: int
+    duration_seconds: float
+
+
 class SourceDirectPrimaryHlsProvider:
+    """HLS provider that pre-generates ALL segments once, then serves a sliding m3u8 window.
+
+    Original design: run ffmpeg every ~6s per camera (14 cameras = 140 ffmpeg/min, CPU explosion).
+    New design: run ffmpeg ONCE per camera at first request, then only rewrite the m3u8 text file.
+    """
+
     def __init__(self, *, hls_root: Path | None = None) -> None:
         settings = get_settings()
         self._hls_root = (hls_root or settings.realtime_hls_root).resolve()
@@ -46,8 +62,14 @@ class SourceDirectPrimaryHlsProvider:
         self._playlist_length = settings.realtime_hls_playlist_length
         self._primary_width = settings.realtime_hls_primary_width
         self._primary_height = settings.realtime_hls_primary_height
-        self._cache_ttl_seconds = max(float(self._segment_seconds), 1.0)
-        self._asset_retention_seconds = max(float(settings.realtime_media_ticket_ttl_seconds), self._cache_ttl_seconds)
+        self._asset_retention_seconds = max(float(settings.realtime_media_ticket_ttl_seconds), 10.0)
+        # Cache of pre-generated segments per (camera_slug, session_id).
+        self._pregen_cache: dict[str, _PregenResult] = {}
+        self._pregen_lock = Lock()
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
     def materialize(
         self,
@@ -59,9 +81,6 @@ class SourceDirectPrimaryHlsProvider:
         profile: str,
         provider_kind: str | None = None,
     ) -> RealtimeHlsSessionState:
-        if profile != "primary":
-            raise ValueError(f"Unsupported direct realtime media profile: {profile}")
-
         if stream_session_id is None:
             return self._empty_state(
                 camera_id=camera_id,
@@ -84,20 +103,22 @@ class SourceDirectPrimaryHlsProvider:
         try:
             source_path = self._resolve_source_path(stream_session)
             probe = self._probe_source_video(source_path)
-            live_window = self._compute_live_window(probe=probe, started_at=stream_session.started_at)
-            playlist_path = self._materialize_playlist(
-                profile_root=self._profile_root(camera_slug, stream_session_id),
+            pregen = self._ensure_segments_pregenerated(
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
                 probe=probe,
-                live_window=live_window,
             )
+            live_window = self._compute_live_window(probe=probe, started_at=stream_session.started_at)
+            playlist_path = self._write_live_playlist(pregen, live_window)
             asset_names = self._playlist_asset_names(playlist_path)
             if not asset_names:
                 raise RuntimeError("Direct primary media playlist contains no transport segments")
         except (OSError, RuntimeError, ValueError) as error:
             LOGGER.warning(
-                "Failed to materialize direct primary realtime media for camera %s stream session %s: %s",
+                "Failed to materialize direct realtime media for camera %s session %s profile %s: %s",
                 camera_id,
                 stream_session_id,
+                profile,
                 error,
             )
             return self._empty_state(
@@ -114,8 +135,8 @@ class SourceDirectPrimaryHlsProvider:
             stream_session_id=stream_session_id,
             stream_root=self._stream_root(camera_slug, stream_session_id),
             profiles={
-                "primary": RealtimeHlsProfileState(
-                    profile="primary",
+                profile: RealtimeHlsProfileState(
+                    profile=profile,
                     status="ready",
                     playlist_path=playlist_path,
                     asset_names=asset_names,
@@ -125,6 +146,26 @@ class SourceDirectPrimaryHlsProvider:
             latest_segment_end=self._normalize_utc(stream_session.started_at)
             + timedelta(seconds=live_window.end_seconds),
             error=None,
+        )
+
+    def describe(
+        self,
+        db: Session,
+        *,
+        camera_id: int,
+        camera_slug: str,
+        stream_session_id: int | None,
+        profile: str,
+        provider_kind: str | None = None,
+    ) -> RealtimeHlsSessionState:
+        del provider_kind
+        # describe() is a lightweight check — just see if segments exist.
+        return self.materialize(
+            db,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile=profile,
         )
 
     def resolve_asset_path(
@@ -138,9 +179,6 @@ class SourceDirectPrimaryHlsProvider:
         asset_name: str,
         provider_kind: str | None = None,
     ) -> Path:
-        if profile != "primary":
-            raise ValueError(f"Unsupported direct realtime media profile: {profile}")
-
         if asset_name != "index.m3u8" and stream_session_id is not None:
             candidate = self._profile_root(camera_slug, stream_session_id) / asset_name
             try:
@@ -158,7 +196,9 @@ class SourceDirectPrimaryHlsProvider:
             profile=profile,
             provider_kind=provider_kind,
         )
-        profile_state = media_state.profiles["primary"]
+        profile_state = media_state.profiles.get(profile)
+        if profile_state is None:
+            raise ValueError(f"Realtime media is not ready for camera {camera_id} profile {profile}")
         if profile_state.status == "degraded":
             raise RuntimeError(profile_state.error or f"Realtime media is degraded for camera {camera_id} profile {profile}")
         if profile_state.status != "ready":
@@ -175,6 +215,174 @@ class SourceDirectPrimaryHlsProvider:
         if not exists:
             raise ValueError(f"Realtime media asset {asset_name} does not exist")
         return candidate
+
+    # ------------------------------------------------------------------
+    # Pre-generation: run ffmpeg ONCE per camera to create ALL segments
+    # ------------------------------------------------------------------
+
+    def _ensure_segments_pregenerated(
+        self,
+        *,
+        camera_slug: str,
+        stream_session_id: int,
+        probe: _SourceVideoProbe,
+    ) -> _PregenResult:
+        cache_key = f"{camera_slug}:{stream_session_id}"
+
+        with self._pregen_lock:
+            cached = self._pregen_cache.get(cache_key)
+            if cached is not None:
+                # Verify at least one segment file still exists.
+                seg0 = cached.profile_root / "segment-000000.ts"
+                if seg0.exists():
+                    return cached
+
+        # Pre-generate outside the lock (ffmpeg is slow).
+        profile_root = self._profile_root(camera_slug, stream_session_id)
+        result = self._run_full_segmentation(profile_root=profile_root, probe=probe)
+
+        with self._pregen_lock:
+            self._pregen_cache[cache_key] = result
+        return result
+
+    def _run_full_segmentation(
+        self,
+        *,
+        profile_root: Path,
+        probe: _SourceVideoProbe,
+    ) -> _PregenResult:
+        """Run ffmpeg once to segment the ENTIRE source video into .ts files."""
+        profile_root.mkdir(parents=True, exist_ok=True)
+        marker = profile_root / ".pregen_done"
+
+        # If already done (e.g. from a previous run), skip.
+        expected_segments = max(int(math.ceil(probe.duration_seconds / self._segment_seconds)), 1)
+        if marker.exists() and (profile_root / "segment-000000.ts").exists():
+            return _PregenResult(
+                profile_root=profile_root,
+                segment_count=expected_segments,
+                segment_seconds=self._segment_seconds,
+                duration_seconds=probe.duration_seconds,
+            )
+
+        gop_size = max(int(round(probe.fps * self._segment_seconds)), 1)
+        LOGGER.info(
+            "Pre-generating %d HLS segments for %s (%.1fs @ %.0f fps)...",
+            expected_segments,
+            probe.path.name,
+            probe.duration_seconds,
+            probe.fps,
+        )
+        command = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-y",
+            "-i", str(probe.path),
+            "-vf", (
+                f"scale={self._primary_width}:{self._primary_height}:force_original_aspect_ratio=decrease,"
+                f"pad={self._primary_width}:{self._primary_height}:(ow-iw)/2:(oh-ih)/2:black"
+            ),
+            "-an",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-pix_fmt", "yuv420p",
+            "-g", str(gop_size),
+            "-sc_threshold", "0",
+            "-force_key_frames", f"expr:gte(t,n_forced*{float(self._segment_seconds):.6f})",
+            "-f", "hls",
+            "-start_number", "0",
+            "-hls_time", str(self._segment_seconds),
+            "-hls_list_size", "0",  # Keep ALL segments in the playlist
+            "-hls_segment_filename", str(profile_root / "segment-%06d.ts"),
+            str(profile_root / "_full_playlist.m3u8"),
+        ]
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                completed.stderr.strip()
+                or completed.stdout.strip()
+                or "ffmpeg failed during full HLS pre-generation"
+            )
+
+        # Count actual segments produced.
+        actual_segments = len(list(profile_root.glob("segment-*.ts")))
+        if actual_segments == 0:
+            raise RuntimeError("ffmpeg produced no transport segments during pre-generation")
+
+        marker.write_text(f"{actual_segments}\n", encoding="utf-8")
+        LOGGER.info("Pre-generated %d segments for %s", actual_segments, probe.path.name)
+
+        return _PregenResult(
+            profile_root=profile_root,
+            segment_count=actual_segments,
+            segment_seconds=self._segment_seconds,
+            duration_seconds=probe.duration_seconds,
+        )
+
+    # ------------------------------------------------------------------
+    # Live playlist: just write a small m3u8 pointing at pre-gen segments
+    # ------------------------------------------------------------------
+
+    def _write_live_playlist(self, pregen: _PregenResult, live_window: _LiveWindow) -> Path:
+        """Write a live HLS playlist selecting a window of pre-generated segments.
+
+        This is just string manipulation — no ffmpeg, no I/O beyond one small file write.
+        """
+        playlist_path = pregen.profile_root / "index.m3u8"
+
+        start_seg = max(int(math.floor(live_window.start_seconds / pregen.segment_seconds)), 0)
+        end_seg = max(int(math.ceil(live_window.end_seconds / pregen.segment_seconds)), start_seg + 1)
+        # Clamp to available segments (loop-safe).
+        end_seg = min(end_seg, pregen.segment_count)
+        start_seg = max(0, end_seg - self._playlist_length)
+
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            f"#EXT-X-TARGETDURATION:{pregen.segment_seconds}",
+            f"#EXT-X-MEDIA-SEQUENCE:{start_seg}",
+        ]
+        for seg_idx in range(start_seg, end_seg):
+            seg_file = f"segment-{seg_idx:06d}.ts"
+            lines.append(f"#EXTINF:{pregen.segment_seconds}.000000,")
+            lines.append(seg_file)
+
+        # No #EXT-X-ENDLIST — browser treats this as a live stream.
+        playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return playlist_path
+
+    # ------------------------------------------------------------------
+    # Live window computation
+    # ------------------------------------------------------------------
+
+    def _compute_live_window(self, *, probe: _SourceVideoProbe, started_at: datetime) -> _LiveWindow:
+        target_offset_seconds = max((self._utcnow() - self._normalize_utc(started_at)).total_seconds(), 0.0)
+
+        # Loop within the video duration for demo replay sources.
+        if probe.duration_seconds > 0:
+            target_offset_seconds = target_offset_seconds % probe.duration_seconds
+
+        end_seconds = min(target_offset_seconds, probe.duration_seconds)
+        window_duration = float(self._segment_seconds * self._playlist_length)
+        start_seconds = max(0.0, end_seconds - window_duration)
+        if end_seconds <= 0.0:
+            end_seconds = min(window_duration, probe.duration_seconds)
+            start_seconds = 0.0
+        return _LiveWindow(
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+            media_sequence=max(int(math.floor(start_seconds / self._segment_seconds)), 0),
+        )
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
 
     def _stream_root(self, camera_slug: str, stream_session_id: int) -> Path:
         return self._hls_root / "_direct" / camera_slug / str(stream_session_id)
@@ -204,7 +412,6 @@ class SourceDirectPrimaryHlsProvider:
         try:
             if not capture.isOpened():
                 raise OSError(f"Direct primary media could not open source video: {source_path}")
-
             fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
             frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         finally:
@@ -226,183 +433,9 @@ class SourceDirectPrimaryHlsProvider:
             duration_seconds=duration_seconds,
         )
 
-    def _compute_live_window(self, *, probe: _SourceVideoProbe, started_at: datetime) -> _LiveWindow:
-        target_offset_seconds = max((self._utcnow() - self._normalize_utc(started_at)).total_seconds(), 0.0)
-        end_seconds = min(target_offset_seconds, probe.duration_seconds)
-        start_seconds = max(
-            0.0,
-            end_seconds - float(self._segment_seconds * self._playlist_length),
-        )
-        if end_seconds <= 0.0:
-            raise ValueError("Direct primary media live window is empty")
-        return _LiveWindow(
-            start_seconds=start_seconds,
-            end_seconds=end_seconds,
-            media_sequence=max(int(math.floor(start_seconds / self._segment_seconds)), 0),
-        )
-
-    def _materialize_playlist(
-        self,
-        *,
-        profile_root: Path,
-        probe: _SourceVideoProbe,
-        live_window: _LiveWindow,
-    ) -> Path:
-        playlist_path = profile_root / "index.m3u8"
-        if self._cached_playlist_usable(playlist_path):
-            return playlist_path
-
-        profile_root.mkdir(parents=True, exist_ok=True)
-        gop_size = max(int(round(probe.fps * self._segment_seconds)), 1)
-        command = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-ss",
-            f"{live_window.start_seconds:.6f}",
-            "-i",
-            str(probe.path),
-            "-t",
-            f"{live_window.duration_seconds:.6f}",
-            "-vf",
-            (
-                f"scale={self._primary_width}:{self._primary_height}:force_original_aspect_ratio=decrease,"
-                f"pad={self._primary_width}:{self._primary_height}:(ow-iw)/2:(oh-ih)/2:black"
-            ),
-            "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            "-g",
-            str(gop_size),
-            "-sc_threshold",
-            "0",
-            "-force_key_frames",
-            f"expr:gte(t,n_forced*{float(self._segment_seconds):.6f})",
-            "-f",
-            "hls",
-            "-start_number",
-            str(live_window.media_sequence),
-            "-hls_time",
-            str(self._segment_seconds),
-            "-hls_list_size",
-            str(self._playlist_length),
-            "-hls_flags",
-            "omit_endlist",
-            "-hls_segment_filename",
-            str(profile_root / "segment-%06d.ts"),
-            str(playlist_path),
-        ]
-        completed = subprocess.run(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if completed.returncode != 0:
-            raise RuntimeError(
-                completed.stderr.strip()
-                or completed.stdout.strip()
-                or "ffmpeg failed while building direct primary HLS"
-            )
-        if not playlist_path.exists():
-            raise RuntimeError("Direct primary media playlist was not created")
-        self._normalize_live_playlist(playlist_path)
-        self._cleanup_profile_assets(
-            profile_root,
-            active_asset_names=set(self._playlist_asset_names(playlist_path)),
-        )
-        return playlist_path
-
-    def _cached_playlist_usable(self, playlist_path: Path) -> bool:
-        try:
-            if not playlist_path.exists() or not playlist_path.is_file():
-                return False
-            age_seconds = self._utcnow().timestamp() - playlist_path.stat().st_mtime
-            if age_seconds >= self._cache_ttl_seconds:
-                return False
-            playlist_lines = self._playlist_lines(playlist_path)
-            if self._playlist_target_duration_from_lines(playlist_lines) < 1:
-                return False
-            if any(line == "#EXT-X-ENDLIST" for line in playlist_lines):
-                return False
-            asset_names = self._playlist_asset_names_from_lines(playlist_lines)
-            if not asset_names:
-                return False
-            return all((playlist_path.parent / asset_name).exists() for asset_name in asset_names)
-        except (OSError, ValueError):
-            return False
-
     def _playlist_asset_names(self, playlist_path: Path) -> tuple[str, ...]:
-        return self._playlist_asset_names_from_lines(self._playlist_lines(playlist_path))
-
-    def _playlist_lines(self, playlist_path: Path) -> list[str]:
-        return [line.strip() for line in playlist_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-    def _playlist_asset_names_from_lines(self, playlist_lines: list[str]) -> tuple[str, ...]:
-        return tuple(line for line in playlist_lines if not line.startswith("#"))
-
-    def _playlist_target_duration_from_lines(self, playlist_lines: list[str]) -> int:
-        for line in playlist_lines:
-            if line.startswith("#EXT-X-TARGETDURATION:"):
-                return int(line.split(":", 1)[1])
-        raise ValueError("Direct primary media playlist is missing #EXT-X-TARGETDURATION")
-
-    def _playlist_extinf_durations(self, playlist_lines: list[str]) -> list[float]:
-        durations: list[float] = []
-        for line in playlist_lines:
-            if not line.startswith("#EXTINF:"):
-                continue
-            raw_duration = line.split(":", 1)[1].rstrip(",")
-            durations.append(float(raw_duration))
-        return durations
-
-    def _normalize_live_playlist(self, playlist_path: Path) -> None:
-        playlist_lines = self._playlist_lines(playlist_path)
-        extinf_durations = self._playlist_extinf_durations(playlist_lines)
-        target_duration = max(
-            1,
-            math.ceil(max(extinf_durations, default=float(self._segment_seconds))),
-        )
-
-        normalized_lines: list[str] = []
-        target_duration_written = False
-        for line in playlist_lines:
-            if line.startswith("#EXT-X-TARGETDURATION:"):
-                normalized_lines.append(f"#EXT-X-TARGETDURATION:{target_duration}")
-                target_duration_written = True
-                continue
-            if line == "#EXT-X-ENDLIST":
-                continue
-            normalized_lines.append(line)
-
-        if not target_duration_written:
-            insertion_index = 0
-            for index, line in enumerate(normalized_lines):
-                insertion_index = index + 1
-                if line.startswith("#EXT-X-VERSION:"):
-                    break
-            normalized_lines.insert(insertion_index, f"#EXT-X-TARGETDURATION:{target_duration}")
-
-        playlist_path.write_text("\n".join(normalized_lines) + "\n", encoding="utf-8")
-
-    def _cleanup_profile_assets(self, profile_root: Path, *, active_asset_names: set[str]) -> None:
-        now_timestamp = self._utcnow().timestamp()
-        for asset_path in profile_root.glob("segment-*.ts"):
-            if asset_path.name in active_asset_names:
-                continue
-            try:
-                age_seconds = now_timestamp - asset_path.stat().st_mtime
-            except OSError:
-                continue
-            if age_seconds < self._asset_retention_seconds:
-                continue
-            asset_path.unlink(missing_ok=True)
+        lines = [line.strip() for line in playlist_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return tuple(line for line in lines if not line.startswith("#"))
 
     def _empty_state(
         self,

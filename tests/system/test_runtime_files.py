@@ -103,8 +103,8 @@ def test_readme_freezes_phase_one_tracking_and_demo_conventions() -> None:
         "`boxmot/configs/trackers/bytetrack_dual_tuned.yaml`."
     ) in readme
     assert (
-        "- Demo stream convention: 16 simulated-edge replay channels named "
-        "`demo-01` through `demo-16`, mapped to user-provided video streams."
+        "- Demo stream convention: 14 simulated-edge replay channels named "
+        "`demo-01` through `demo-14`, mapped to user-provided video streams."
     ) in readme
     assert (
         "- Demo video roots stay runtime-configured; Phase 1 does not hard-code "
@@ -125,6 +125,10 @@ def test_readme_documents_phase_five_result_replay_workflow() -> None:
     readme = Path("README.md").read_text(encoding="utf-8")
 
     assert "## Phase 5 Structured Result Replay Workflow" in readme
+    assert (
+        "Keep the manifest camera slugs aligned with the platform cameras, for example "
+        "`demo-01` through `demo-14`."
+    ) in readme
     assert "CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json" in readme
     assert "CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token" in readme
     assert (
@@ -164,25 +168,26 @@ def test_readme_mentions_auto_realtime_bootstrap_and_history_defaulting() -> Non
     ].split("\n## ", 1)[0]
     expected_lines = [
         "Starting a camera session from `/devices` automatically bootstraps analysis.",
-        "- The fixed demo-cache decision is controlled by `CITYMOT_DEMO_CACHE_ENABLED` "
-        "and `CITYMOT_DEMO_CACHE_CAMERA_IDS`.",
-        "- `CITYMOT_DEMO_CACHE_CAMERA_IDS` is intentionally limited to the fixed "
-        "demonstration set demo-01 through demo-14.",
-        "- When `CITYMOT_DEMO_CACHE_ENABLED=true` and the camera slug is listed in "
-        "`CITYMOT_DEMO_CACHE_CAMERA_IDS`, startup first tries the fixed demo-cache slug "
-        "`<camera-slug>-demo-cache`.",
-        "- Fixed demo-cache reuse only succeeds when the canonical "
+        "- The active Phase 8 demo path is replay-dataset reuse from "
+        "`runtime/demo/results/manifest.json` plus per-camera JSONL and MP4 files.",
+        "- If a camera slug is present in that replay dataset and its JSONL validates, "
+        "startup binds the session to replay reuse first and the UI reports "
+        "`replay_dataset` as the active monitoring source.",
+        "- `runtime/demo/cache/<camera-slug>/` is optional fixed demo cache, not the "
+        "default replay dataset path.",
+        "- Fixed demo-cache reuse is controlled by `CITYMOT_DEMO_CACHE_ENABLED` and "
+        "`CITYMOT_DEMO_CACHE_CAMERA_IDS`, and only runs after replay-dataset reuse is "
+        "unavailable.",
+        "- When enabled, fixed demo-cache reuse only succeeds when the canonical "
         "`<camera-slug>-demo-cache` result still has database frame coverage and the "
         "matching disk package validates successfully.",
         "- If that disk package is missing or invalid, startup treats fixed demo cache as "
         "a miss and the UI does not claim fixed-cache readiness.",
-        "- If fixed demo cache is not available, the platform next tries a reusable "
-        "active realtime result for the same camera.",
-        "- If no reusable active realtime result exists, the backend creates an automatic "
-        "`auto_startup` analysis job and the UI stays in an analyzing state until overlay "
-        "coverage arrives.",
-        "- The first successful `auto_startup` run for an eligible demo camera "
-        "materializes `runtime/demo/cache/<camera-slug>/` and canonically promotes the "
+        "- If neither replay reuse nor fixed demo cache is available, the backend creates "
+        "an automatic `auto_startup` live analysis job and the UI stays in an analyzing "
+        "state until overlay coverage arrives.",
+        "- The first successful `auto_startup` run for an eligible demo camera can still "
+        "materialize `runtime/demo/cache/<camera-slug>/` and canonically promote the "
         "result version to `<camera-slug>-demo-cache`.",
         "- If an `auto_startup` job for the same camera and active session is already "
         "queued or processing, the platform reuses that job instead of creating a duplicate.",
@@ -207,19 +212,19 @@ def test_readme_mentions_demo_cache_materialization_for_fixed_demo_cameras() -> 
     ].split("\n## ", 1)[0]
 
     expected_lines = [
-        "- When `CITYMOT_DEMO_CACHE_ENABLED=true` and the camera slug is listed in "
-        "`CITYMOT_DEMO_CACHE_CAMERA_IDS`, startup first tries the fixed demo-cache slug "
-        "`<camera-slug>-demo-cache`.",
-        "- Fixed demo-cache reuse only succeeds when the canonical "
+        "- Fixed demo-cache reuse is controlled by `CITYMOT_DEMO_CACHE_ENABLED` and "
+        "`CITYMOT_DEMO_CACHE_CAMERA_IDS`, and only runs after replay-dataset reuse is "
+        "unavailable.",
+        "- When enabled, fixed demo-cache reuse only succeeds when the canonical "
         "`<camera-slug>-demo-cache` result still has database frame coverage and the "
         "matching disk package validates successfully.",
         "- If that disk package is missing or invalid, startup treats fixed demo cache as "
         "a miss and the UI does not claim fixed-cache readiness.",
-        "- If no reusable active realtime result exists, the backend creates an automatic "
-        "`auto_startup` analysis job and the UI stays in an analyzing state until overlay "
-        "coverage arrives.",
-        "- The first successful `auto_startup` run for an eligible demo camera "
-        "materializes `runtime/demo/cache/<camera-slug>/` and canonically promotes the "
+        "- If neither replay reuse nor fixed demo cache is available, the backend creates "
+        "an automatic `auto_startup` live analysis job and the UI stays in an analyzing "
+        "state until overlay coverage arrives.",
+        "- The first successful `auto_startup` run for an eligible demo camera can still "
+        "materialize `runtime/demo/cache/<camera-slug>/` and canonically promote the "
         "result version to `<camera-slug>-demo-cache`.",
     ]
 

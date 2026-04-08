@@ -589,7 +589,7 @@ def test_blank_auth_secret_rejects_bearer_token_validation(
 
 
 def test_missing_auth_secret_rejects_login(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    client = build_client(monkeypatch, tmp_path, auth_secret=None)
+    client = build_client(monkeypatch, tmp_path, auth_secret="")
 
     response = client.post(
         "/api/v1/auth/login",
@@ -603,7 +603,7 @@ def test_missing_auth_secret_rejects_login(monkeypatch: pytest.MonkeyPatch, tmp_
 def test_missing_auth_secret_rejects_bearer_token_validation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    client = build_client(monkeypatch, tmp_path, auth_secret=None)
+    client = build_client(monkeypatch, tmp_path, auth_secret="")
 
     response = client.get("/api/v1/auth/me", headers=bearer_headers("irrelevant-token"))
 

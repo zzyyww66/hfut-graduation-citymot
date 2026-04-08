@@ -76,7 +76,7 @@ def _resolve_contained_path(base_dir: Path, relpath: str, field_name: str) -> Pa
     return candidate
 
 
-def load_replay_dataset_manifest(manifest_path: Path) -> ReplayDatasetManifest:
+def load_replay_manifest_document(manifest_path: Path) -> dict[str, Any]:
     try:
         raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
@@ -84,7 +84,11 @@ def load_replay_dataset_manifest(manifest_path: Path) -> ReplayDatasetManifest:
     except json.JSONDecodeError as exc:
         raise ReplayDatasetManifestError(f"Replay manifest is not valid JSON: {manifest_path}") from exc
 
-    manifest = _required_mapping(raw_manifest, "manifest")
+    return _required_mapping(raw_manifest, "manifest")
+
+
+def load_replay_dataset_manifest(manifest_path: Path) -> ReplayDatasetManifest:
+    manifest = load_replay_manifest_document(manifest_path)
     dataset_slug = _required_string(manifest, "dataset_slug")
     dataset_start_at = _parse_datetime(_required_string(manifest, "dataset_start_at"), "dataset_start_at")
 
@@ -147,5 +151,6 @@ __all__ = [
     "ReplayDatasetManifest",
     "ReplayDatasetManifestError",
     "load_replay_dataset_manifest",
+    "load_replay_manifest_document",
     "resolve_result_frame_timestamp_ms",
 ]

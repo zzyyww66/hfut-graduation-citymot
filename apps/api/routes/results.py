@@ -1,12 +1,15 @@
+import logging
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_edge_ingest_token, require_permission
 from apps.api.db.models import AnalysisResultVersion, Camera
 from apps.api.devices.runtime import get_ingestion_runtime_manager
+from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.results.schemas import (
     CameraResultStatusRead,
     ResultCoverageRead,
@@ -23,6 +26,7 @@ from apps.api.results.service import (
 )
 
 router = APIRouter(prefix="/results", tags=["results"])
+LOGGER = logging.getLogger(__name__)
 
 
 def _conflict(error: ValueError) -> HTTPException:
@@ -54,9 +58,21 @@ def post_ingest_batch(
     _: str = Depends(require_edge_ingest_token),
 ) -> ResultIngestBatchRead:
     try:
-        return ingest_result_batch(db, payload)
+        response = ingest_result_batch(db, payload)
     except ResultIngestConflictError as error:
         raise _conflict(error) from error
+
+    if response.status == "accepted":
+        try:
+            publish_realtime_dashboard_refreshes(response.camera_id)
+        except Exception:
+            LOGGER.exception(
+                "Failed to publish realtime dashboard refresh for camera %s batch %s",
+                response.camera_id,
+                response.batch_sequence,
+            )
+
+    return response
 
 
 @router.get("/statuses", response_model=list[CameraResultStatusRead])
@@ -81,7 +97,7 @@ def get_result_statuses(
     )
 
 
-@router.get("/cameras/{camera_id}/overlay", response_model=ResultOverlayRead)
+@router.get("/cameras/{camera_id}/overlay")
 def get_camera_overlay(
     camera_id: int,
     start: datetime,
@@ -92,13 +108,14 @@ def get_camera_overlay(
 ) -> ResultOverlayRead:
     _require_cameras_exist(db, [camera_id])
     _require_result_version_exists(db, result_version_id)
-    return query_camera_result_overlay(
+    result = query_camera_result_overlay(
         db,
         camera_id,
         start=start,
         end=end,
         result_version_id=result_version_id,
     )
+    return JSONResponse(content=result.model_dump(mode="json"))
 
 
 @router.get("/cameras/{camera_id}/coverage", response_model=ResultCoverageRead)

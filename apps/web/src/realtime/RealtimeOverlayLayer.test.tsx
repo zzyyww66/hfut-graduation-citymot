@@ -8,7 +8,7 @@ import { RealtimeOverlayLayer } from "./RealtimeOverlayLayer";
 const overlay: RealtimeOverlay = {
   alignment_warning_count_total: 1,
   camera_id: 101,
-  dataset_slug: "city-demo-16",
+  dataset_slug: "phase8-demo14-boxmot-baseline",
   frames: [
     {
       absolute_timestamp: "2026-03-31T02:00:01Z",

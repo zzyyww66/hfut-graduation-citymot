@@ -140,6 +140,7 @@ export type HistoryWorkspaceSnapshot = {
     result_version_slug: string | null;
     active_monitoring_result_version_id: number | null;
     active_monitoring_result_version_slug: string | null;
+    active_monitoring_result_origin: string | null;
     alignment_warning_count_total: number;
     notes: string[];
   };

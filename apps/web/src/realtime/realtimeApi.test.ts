@@ -49,6 +49,9 @@ describe("realtimeApi", () => {
         return_camera_id: null,
       },
       media: [],
+      dropped_message_count: 0,
+      projection_revision: 1,
+      publication_policy: "full_grid",
       server_time: "2026-03-31T02:00:00Z",
       ws_ticket: "ticket-123",
     };
@@ -123,7 +126,7 @@ describe("realtimeApi", () => {
     const overlay: RealtimeOverlay = {
       alignment_warning_count_total: 1,
       camera_id: 7,
-      dataset_slug: "city-demo-16",
+      dataset_slug: "phase8-demo14-boxmot-baseline",
       frames: [],
       result_version_id: 3,
       result_version_slug: "realtime",

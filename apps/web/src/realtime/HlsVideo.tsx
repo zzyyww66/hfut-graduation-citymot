@@ -11,6 +11,7 @@ export type HlsPlaybackState = {
 };
 
 type HlsVideoProps = Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> & {
+  enabled?: boolean;
   media: RealtimeMediaDescriptor | null;
   onPlaybackStateChange?: (state: HlsPlaybackState | null) => void;
 };
@@ -21,7 +22,14 @@ function canUseNativeHls(video: HTMLVideoElement) {
   return video.canPlayType(HLS_MIME_TYPE) === "probably";
 }
 
+function resetVideoElement(video: HTMLVideoElement) {
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+}
+
 export function HlsVideo({
+  enabled = true,
   media,
   onPlaybackStateChange,
   ...videoProps
@@ -35,7 +43,7 @@ export function HlsVideo({
 
   useEffect(() => {
     const video = videoRef.current;
-    const src = mediaStatus === "ready" ? playlistUrl : null;
+    const src = enabled && mediaStatus === "ready" ? playlistUrl : null;
     let isCurrent = true;
     let hls: Hls | null = null;
 
@@ -68,10 +76,22 @@ export function HlsVideo({
     video.addEventListener("loadedmetadata", emitPlaybackState);
     video.addEventListener("timeupdate", emitPlaybackState);
 
-    if (!src) {
-      video.removeAttribute("src");
+    const cleanup = () => {
+      isCurrent = false;
+      hls?.destroy();
+      hls = null;
+      video.removeEventListener("durationchange", emitPlaybackState);
+      video.removeEventListener("emptied", handlePlaybackReset);
+      video.removeEventListener("loadedmetadata", emitPlaybackState);
+      video.removeEventListener("timeupdate", emitPlaybackState);
+      resetVideoElement(video);
       handlePlaybackReset();
-      return;
+    };
+
+    if (!src) {
+      resetVideoElement(video);
+      handlePlaybackReset();
+      return cleanup;
     }
 
     const startPlayback = (resolvedSrc: string) => {
@@ -85,9 +105,43 @@ export function HlsVideo({
       }
 
       if (Hls.isSupported()) {
-        hls = new Hls();
-        hls.loadSource(resolvedSrc);
-        hls.attachMedia(video);
+        let mediaRecoveryAttempts = 0;
+
+        const attachHls = () => {
+          if (!isCurrent) return;
+          hls = new Hls();
+          hls.loadSource(resolvedSrc);
+          hls.attachMedia(video);
+
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            video.play().catch(() => {
+              // Autoplay blocked by browser policy — user must interact first.
+            });
+          });
+
+          hls.on(Hls.Events.ERROR, (_event, data) => {
+            if (!data.fatal) return;
+
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              hls?.startLoad();
+            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              if (mediaRecoveryAttempts < 2) {
+                mediaRecoveryAttempts++;
+                hls?.recoverMediaError();
+              } else {
+                mediaRecoveryAttempts = 0;
+                hls?.destroy();
+                hls = null;
+                attachHls();
+              }
+            } else {
+              hls?.destroy();
+              hls = null;
+            }
+          });
+        };
+
+        attachHls();
         return;
       }
 
@@ -108,16 +162,8 @@ export function HlsVideo({
         });
     }
 
-    return () => {
-      isCurrent = false;
-      video.removeEventListener("durationchange", emitPlaybackState);
-      video.removeEventListener("emptied", handlePlaybackReset);
-      video.removeEventListener("loadedmetadata", emitPlaybackState);
-      video.removeEventListener("timeupdate", emitPlaybackState);
-      handlePlaybackReset();
-      hls?.destroy();
-    };
-  }, [mediaStatus, playlistUrl]);
+    return cleanup;
+  }, [enabled, mediaStatus, playlistUrl]);
 
   return <video ref={videoRef} {...videoProps} />;
 }

@@ -11,6 +11,7 @@ export type ShellSection = {
   description: string;
   phaseTag: string;
   futurePhases: string[];
+  placeholderOnly?: boolean;
 };
 
 export const SHELL_SECTIONS: ShellSection[] = [
@@ -22,6 +23,7 @@ export const SHELL_SECTIONS: ShellSection[] = [
     description:
       "Phase 1 establishes the platform shell, API boundary, and navigation structure.",
     phaseTag: "Phase 1",
+    placeholderOnly: true,
     futurePhases: [
       "Online device count",
       "Active streams",
@@ -60,6 +62,7 @@ export const SHELL_SECTIONS: ShellSection[] = [
     description:
       "Reserved for frame-accurate tracker explanation and baseline-vs-improved comparison.",
     phaseTag: "Reserved for Phase 10",
+    placeholderOnly: true,
     futurePhases: [
       "Evolution mode",
       "Decision explanations",
@@ -88,6 +91,7 @@ export const SHELL_SECTIONS: ShellSection[] = [
     description:
       "Reserved for users, permissions, audit logs, analysis jobs, and platform settings.",
     phaseTag: "Reserved for Phase 2 and later",
+    placeholderOnly: true,
     futurePhases: [
       "Users, roles, and permissions",
       "Audit logs",
@@ -103,7 +107,12 @@ export function getVisibleShellSections(sectionKeys: AppSectionKey[]): ShellSect
 }
 
 export function getDefaultShellPath(sectionKeys: AppSectionKey[]): string {
-  return getVisibleShellSections(sectionKeys)[0]?.path ?? "/";
+  const visibleSections = getVisibleShellSections(sectionKeys);
+  const functionalSections = visibleSections.filter(
+    (section) => !section.placeholderOnly,
+  );
+
+  return functionalSections[0]?.path ?? visibleSections[0]?.path ?? "/";
 }
 
 export function AppShell() {

@@ -157,9 +157,9 @@ async function fetchWithTimeout(
   const timeoutId = globalThis.setTimeout(() => {
     controller.abort(new DOMException("Request timed out.", "AbortError"));
   }, timeoutMs);
-  const upstreamSignal = init.signal;
+  const upstreamSignal = init?.signal;
 
-  if (upstreamSignal !== undefined) {
+  if (upstreamSignal != null) {
     if (upstreamSignal.aborted) {
       controller.abort(upstreamSignal.reason);
     } else {

@@ -1,9 +1,10 @@
-from sqlalchemy import select
+from sqlalchemy import desc, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from apps.api.analysis.binding_service import resolve_stream_analysis_binding
 from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
-from apps.api.devices.schemas import CameraCreate, CameraUpdate, EdgeNodeCreate, EdgeNodeUpdate
+from apps.api.devices.schemas import CameraCreate, CameraUpdate, EdgeNodeCreate, EdgeNodeUpdate, StreamSessionRead
 
 CAMERA_SOURCE_FIELDS = frozenset({"edge_node_id", "source_type", "source_uri"})
 
@@ -178,3 +179,48 @@ def delete_camera(db: Session, camera_id: int) -> None:
 def list_stream_sessions(db: Session) -> list[StreamSession]:
     statement = select(StreamSession).order_by(StreamSession.started_at.desc(), StreamSession.id.desc())
     return list(db.scalars(statement))
+
+
+def list_active_stream_sessions(
+    db: Session,
+    *,
+    camera_ids: list[int] | None = None,
+) -> list[StreamSession]:
+    statement = select(StreamSession).where(StreamSession.stopped_at.is_(None))
+    if camera_ids is not None:
+        statement = statement.where(StreamSession.camera_id.in_(camera_ids))
+    statement = statement.order_by(
+        StreamSession.camera_id.asc(),
+        desc(StreamSession.started_at),
+        desc(StreamSession.id),
+    )
+    return list(db.scalars(statement))
+
+
+def stream_session_to_read(db: Session, stream_session: StreamSession) -> StreamSessionRead:
+    analysis_binding = resolve_stream_analysis_binding(db, stream_session=stream_session)
+    return StreamSessionRead.model_validate(
+        {
+            "id": stream_session.id,
+            "camera_id": stream_session.camera_id,
+            "status": stream_session.status,
+            "health_state": stream_session.health_state,
+            "reconnect_attempts": stream_session.reconnect_attempts,
+            "reconnect_backoff_seconds": stream_session.reconnect_backoff_seconds,
+            "normalized_source": stream_session.normalized_source,
+            "last_error": stream_session.last_error,
+            "analysis_state": analysis_binding.analysis_state,
+            "analysis_origin": analysis_binding.analysis_origin,
+            "active_result_version_id": analysis_binding.active_result_version_id,
+            "active_analysis_job_id": analysis_binding.active_analysis_job_id,
+            "analysis_failure_stage": analysis_binding.analysis_failure_stage,
+            "analysis_failure_reason": analysis_binding.analysis_failure_reason,
+            "started_at": stream_session.started_at,
+            "last_heartbeat_at": stream_session.last_heartbeat_at,
+            "stopped_at": stream_session.stopped_at,
+        }
+    )
+
+
+def stream_sessions_to_read(db: Session, stream_sessions: list[StreamSession]) -> list[StreamSessionRead]:
+    return [stream_session_to_read(db, stream_session) for stream_session in stream_sessions]

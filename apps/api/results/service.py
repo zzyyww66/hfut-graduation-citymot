@@ -22,7 +22,6 @@ from apps.api.db.models.results import (
 )
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
 from apps.api.realtime.event_hub import publish_overlay_updated, publish_result_events
-from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.realtime.schemas import RealtimeEventRead
 from apps.api.results.schemas import (
     AnalysisResultVersionRead,
@@ -109,7 +108,11 @@ def ensure_analysis_result_version(
 
 def _checksum(payload: ResultIngestBatchCreate) -> str:
     return hashlib.sha256(
-        json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            payload.model_dump(mode="json", exclude={"rebind_live_realtime_overlay"}),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
     ).hexdigest()
 
 
@@ -475,81 +478,63 @@ def _resolve_effective_version_id_for_camera(
     )
 
 
-def _active_stream_session_result_version_id(db: Session, *, camera_id: int) -> int | None:
-    active_stream_session = db.scalar(
-        select(StreamSession)
-        .where(
-            StreamSession.camera_id == camera_id,
-            StreamSession.stopped_at.is_(None),
-        )
-        .order_by(desc(StreamSession.started_at), desc(StreamSession.id))
-    )
-    if active_stream_session is None or active_stream_session.active_result_version_id is None:
-        return None
-    return int(active_stream_session.active_result_version_id)
-
-
-def _stream_session_version_has_coverage(
+def _resolve_camera_effective_result_version_ids(
     db: Session,
+    camera_ids: list[int],
     *,
-    stream_session_id: int,
-    result_version_id: int,
-) -> bool:
-    return (
-        db.scalar(
-            select(FrameResult.id)
-            .where(
-                FrameResult.stream_session_id == stream_session_id,
-                FrameResult.analysis_result_version_id == result_version_id,
-            )
-            .limit(1)
+    result_version_id: int | None = None,
+    result_version_ids_by_camera: Mapping[int, int | None] | None = None,
+) -> tuple[dict[int, int | None], set[int]]:
+    effective_version_ids_by_camera: dict[int, int | None] = {}
+    authoritative_none_camera_ids: set[int] = set()
+
+    cached_default_version_id = result_version_id
+    default_version_loaded = result_version_id is not None
+    for camera_id in camera_ids:
+        has_authoritative_version_override = (
+            result_version_ids_by_camera is not None and camera_id in result_version_ids_by_camera
         )
-        is not None
-    )
+        if has_authoritative_version_override:
+            effective_version_id = result_version_ids_by_camera[camera_id]
+            if effective_version_id is None:
+                authoritative_none_camera_ids.add(camera_id)
+        else:
+            if not default_version_loaded:
+                cached_default_version_id = _resolve_effective_version_id_for_camera(
+                    db,
+                    camera_id,
+                    result_version_id=result_version_id,
+                )
+                default_version_loaded = True
+            effective_version_id = cached_default_version_id
+        effective_version_ids_by_camera[camera_id] = effective_version_id
+
+    return effective_version_ids_by_camera, authoritative_none_camera_ids
 
 
-def _bind_live_realtime_overlay_version(
-    db: Session,
+def _build_camera_result_filters(
+    camera_ids: list[int],
     *,
-    stream_session: StreamSession,
-    result_version_id: int,
-) -> None:
-    if stream_session.stopped_at is not None or stream_session.status == "stopped":
-        return
-
-    current_version_id = stream_session.active_result_version_id
-    should_rebind = False
-    if current_version_id is None:
-        should_rebind = True
-    elif int(current_version_id) == result_version_id:
-        should_rebind = (
-            stream_session.analysis_state != "ready_with_overlay"
-            or stream_session.analysis_origin != "realtime"
-            or stream_session.analysis_failure_stage is not None
-            or stream_session.analysis_failure_reason is not None
-        )
-    else:
-        should_rebind = (
-            stream_session.analysis_state != "ready_with_overlay"
-            and not _stream_session_version_has_coverage(
-                db,
-                stream_session_id=int(stream_session.id),
-                result_version_id=int(current_version_id),
+    effective_version_ids_by_camera: Mapping[int, int | None],
+    authoritative_none_camera_ids: set[int],
+    camera_column,
+    version_column,
+) -> list[object]:
+    filters = []
+    for camera_id in camera_ids:
+        if camera_id in authoritative_none_camera_ids:
+            continue
+        effective_version_id = effective_version_ids_by_camera[camera_id]
+        if effective_version_id is None:
+            filters.append(camera_column == camera_id)
+            continue
+        filters.append(
+            and_(
+                camera_column == camera_id,
+                version_column == effective_version_id,
             )
         )
-
-    if not should_rebind:
-        return
-
-    stream_session.analysis_state = "ready_with_overlay"
-    stream_session.analysis_origin = "realtime"
-    stream_session.active_result_version_id = result_version_id
-    stream_session.active_analysis_job_id = None
-    stream_session.analysis_failure_stage = None
-    stream_session.analysis_failure_reason = None
-    db.add(stream_session)
-
-
+    return filters
 def list_analysis_result_versions(
     db: Session,
     *,
@@ -673,7 +658,10 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                 raise ResultIngestConflictError(
                     f"Stream session {payload.stream_session_id} does not belong to camera {payload.camera_id}"
                 )
-            requires_active_stream_session = payload.result_source_type != "offline_reanalysis"
+            requires_active_stream_session = payload.result_source_type not in (
+                "offline_reanalysis",
+                "realtime",  # demo replay datasets cycle through EOF/reconnect
+            )
             if requires_active_stream_session and (
                 stream_session.status == "stopped" or stream_session.stopped_at is not None
             ):
@@ -862,12 +850,6 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                         latest_frame = frame_row
 
                     if duplicate_response is None:
-                        if payload.result_source_type == "realtime":
-                            _bind_live_realtime_overlay_version(
-                                db,
-                                stream_session=stream_session,
-                                result_version_id=version.id,
-                            )
                         accepted_response = _build_ingest_batch_read(batch, result_version_slug=version.slug)
         if conflict_message is not None:
             raise ResultIngestConflictError(conflict_message)
@@ -920,14 +902,6 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                 accepted_response.camera_id,
                 accepted_response.batch_sequence,
             )
-        try:
-            publish_realtime_dashboard_refreshes(accepted_response.camera_id)
-        except Exception:
-            LOGGER.exception(
-                "Failed to publish realtime dashboard refresh for camera %s batch %s",
-                accepted_response.camera_id,
-                accepted_response.batch_sequence,
-            )
         return accepted_response
 
 
@@ -937,53 +911,198 @@ def list_camera_result_statuses(
     runtime_snapshots: Mapping[int, object],
     *,
     result_version_id: int | None = None,
+    result_version_ids_by_camera: Mapping[int, int | None] | None = None,
 ) -> list[CameraResultStatusRead]:
     """Aggregate latest result-ingest status for each camera."""
 
+    if not camera_ids:
+        return []
+
+    effective_version_ids_by_camera, authoritative_none_camera_ids = _resolve_camera_effective_result_version_ids(
+        db,
+        camera_ids,
+        result_version_id=result_version_id,
+        result_version_ids_by_camera=result_version_ids_by_camera,
+    )
+    batch_filters = _build_camera_result_filters(
+        camera_ids,
+        effective_version_ids_by_camera=effective_version_ids_by_camera,
+        authoritative_none_camera_ids=authoritative_none_camera_ids,
+        camera_column=ResultIngestBatch.camera_id,
+        version_column=ResultIngestBatch.analysis_result_version_id,
+    )
+    frame_filters = _build_camera_result_filters(
+        camera_ids,
+        effective_version_ids_by_camera=effective_version_ids_by_camera,
+        authoritative_none_camera_ids=authoritative_none_camera_ids,
+        camera_column=FrameResult.camera_id,
+        version_column=FrameResult.analysis_result_version_id,
+    )
+
+    latest_batches_by_camera: dict[int, object] = {}
+    latest_successful_batches_by_camera: dict[int, object] = {}
+    batch_totals_by_camera: dict[int, object] = {}
+    latest_frames_by_camera: dict[int, object] = {}
+    versions_by_id: dict[int, AnalysisResultVersion] = {}
+
+    if batch_filters:
+        ranked_latest_batches = (
+            select(
+                ResultIngestBatch.camera_id.label("camera_id"),
+                ResultIngestBatch.analysis_result_version_id.label("result_version_id"),
+                ResultIngestBatch.stream_session_id.label("stream_session_id"),
+                ResultIngestBatch.batch_sequence.label("batch_sequence"),
+                ResultIngestBatch.dataset_slug.label("dataset_slug"),
+                ResultIngestBatch.last_received_at.label("last_received_at"),
+                func.row_number()
+                .over(
+                    partition_by=ResultIngestBatch.camera_id,
+                    order_by=(desc(ResultIngestBatch.last_received_at), desc(ResultIngestBatch.id)),
+                )
+                .label("batch_rank"),
+            )
+            .where(or_(*batch_filters))
+            .subquery()
+        )
+        latest_batches_by_camera = {
+            int(row.camera_id): row
+            for row in db.execute(
+                select(
+                    ranked_latest_batches.c.camera_id,
+                    ranked_latest_batches.c.result_version_id,
+                    ranked_latest_batches.c.stream_session_id,
+                    ranked_latest_batches.c.batch_sequence,
+                    ranked_latest_batches.c.dataset_slug,
+                    ranked_latest_batches.c.last_received_at,
+                ).where(ranked_latest_batches.c.batch_rank == 1)
+            ).all()
+        }
+
+        ranked_latest_successful_batches = (
+            select(
+                ResultIngestBatch.camera_id.label("camera_id"),
+                ResultIngestBatch.last_received_at.label("last_received_at"),
+                ResultIngestBatch.alignment_warning_count.label("alignment_warning_count"),
+                func.row_number()
+                .over(
+                    partition_by=ResultIngestBatch.camera_id,
+                    order_by=(desc(ResultIngestBatch.last_received_at), desc(ResultIngestBatch.id)),
+                )
+                .label("successful_rank"),
+            )
+            .where(or_(*batch_filters), ResultIngestBatch.status == "accepted")
+            .subquery()
+        )
+        latest_successful_batches_by_camera = {
+            int(row.camera_id): row
+            for row in db.execute(
+                select(
+                    ranked_latest_successful_batches.c.camera_id,
+                    ranked_latest_successful_batches.c.last_received_at,
+                    ranked_latest_successful_batches.c.alignment_warning_count,
+                ).where(ranked_latest_successful_batches.c.successful_rank == 1)
+            ).all()
+        }
+
+        batch_totals_by_camera = {
+            int(row.camera_id): row
+            for row in db.execute(
+                select(
+                    ResultIngestBatch.camera_id.label("camera_id"),
+                    func.coalesce(func.sum(ResultIngestBatch.duplicate_delivery_count), 0).label(
+                        "duplicate_delivery_count_total"
+                    ),
+                    func.coalesce(func.sum(ResultIngestBatch.alignment_warning_count), 0).label(
+                        "alignment_warning_count_total"
+                    ),
+                )
+                .where(or_(*batch_filters))
+                .group_by(ResultIngestBatch.camera_id)
+            ).all()
+        }
+
+    if frame_filters:
+        ranked_latest_frames = (
+            select(
+                FrameResult.camera_id.label("camera_id"),
+                FrameResult.absolute_timestamp.label("absolute_timestamp"),
+                func.row_number()
+                .over(
+                    partition_by=FrameResult.camera_id,
+                    order_by=(desc(FrameResult.absolute_timestamp), desc(FrameResult.id)),
+                )
+                .label("frame_rank"),
+            )
+            .where(or_(*frame_filters))
+            .subquery()
+        )
+        latest_frames_by_camera = {
+            int(row.camera_id): row
+            for row in db.execute(
+                select(
+                    ranked_latest_frames.c.camera_id,
+                    ranked_latest_frames.c.absolute_timestamp,
+                ).where(ranked_latest_frames.c.frame_rank == 1)
+            ).all()
+        }
+
+    resolved_version_ids = set()
+    for camera_id in camera_ids:
+        if camera_id in authoritative_none_camera_ids:
+            continue
+        resolved_version_id = (
+            latest_batches_by_camera[camera_id].result_version_id
+            if camera_id in latest_batches_by_camera
+            else effective_version_ids_by_camera[camera_id]
+        )
+        if resolved_version_id is not None:
+            resolved_version_ids.add(int(resolved_version_id))
+    if resolved_version_ids:
+        versions_by_id = {
+            version.id: version
+            for version in db.scalars(
+                select(AnalysisResultVersion).where(AnalysisResultVersion.id.in_(resolved_version_ids))
+            ).all()
+        }
+
     statuses: list[CameraResultStatusRead] = []
     for camera_id in camera_ids:
-        effective_version_id = _resolve_effective_version_id_for_camera(
-            db,
-            camera_id,
-            result_version_id=result_version_id,
-        )
-        batch_filters = [ResultIngestBatch.camera_id == camera_id]
-        frame_filters = [FrameResult.camera_id == camera_id]
-        if effective_version_id is not None:
-            batch_filters.append(ResultIngestBatch.analysis_result_version_id == effective_version_id)
-            frame_filters.append(FrameResult.analysis_result_version_id == effective_version_id)
-
-        latest_batch = db.scalar(
-            select(ResultIngestBatch).where(*batch_filters).order_by(
-                desc(ResultIngestBatch.last_received_at),
-                desc(ResultIngestBatch.id),
-            )
-        )
-        latest_successful_batch = db.scalar(
-            select(ResultIngestBatch)
-            .where(*batch_filters, ResultIngestBatch.status == "accepted")
-            .order_by(
-                desc(ResultIngestBatch.last_received_at),
-                desc(ResultIngestBatch.id),
-            )
-        )
-        latest_frame = db.scalar(
-            select(FrameResult).where(*frame_filters).order_by(
-                desc(FrameResult.absolute_timestamp),
-                desc(FrameResult.id),
-            )
-        )
-        resolved_version_id = latest_batch.analysis_result_version_id if latest_batch is not None else effective_version_id
-        version = db.get(AnalysisResultVersion, resolved_version_id) if resolved_version_id is not None else None
-        duplicate_delivery_count_total = db.scalar(
-            select(func.coalesce(func.sum(ResultIngestBatch.duplicate_delivery_count), 0)).where(*batch_filters)
-        )
-        alignment_warning_count_total = db.scalar(
-            select(func.coalesce(func.sum(ResultIngestBatch.alignment_warning_count), 0)).where(*batch_filters)
-        )
+        effective_version_id = effective_version_ids_by_camera[camera_id]
         runtime_snapshot = runtime_snapshots.get(camera_id)
         runtime_dataset_slug = getattr(runtime_snapshot, "dataset_slug", None)
         latest_alignment_warning_count = getattr(runtime_snapshot, "alignment_warning_count", None)
+        if camera_id in authoritative_none_camera_ids:
+            statuses.append(
+                CameraResultStatusRead(
+                    camera_id=camera_id,
+                    result_version_id=None,
+                    result_version_slug=None,
+                    dataset_slug=runtime_dataset_slug,
+                    replay_state=getattr(runtime_snapshot, "replay_state", "idle"),
+                    publisher_active=getattr(runtime_snapshot, "publisher_active", False),
+                    latest_stream_session_id=None,
+                    latest_batch_sequence=None,
+                    last_successful_ingest_at=None,
+                    latest_frame_timestamp=None,
+                    duplicate_delivery_count_total=0,
+                    latest_alignment_warning_count=int(latest_alignment_warning_count or 0),
+                    alignment_warning_count_total=0,
+                    latest_error=getattr(runtime_snapshot, "last_publish_error", None),
+                )
+            )
+            continue
+        latest_batch = latest_batches_by_camera.get(camera_id)
+        latest_successful_batch = latest_successful_batches_by_camera.get(camera_id)
+        latest_frame = latest_frames_by_camera.get(camera_id)
+        batch_totals = batch_totals_by_camera.get(camera_id)
+        resolved_version_id = latest_batch.result_version_id if latest_batch is not None else effective_version_id
+        version = versions_by_id.get(int(resolved_version_id)) if resolved_version_id is not None else None
+        duplicate_delivery_count_total = (
+            batch_totals.duplicate_delivery_count_total if batch_totals is not None else 0
+        )
+        alignment_warning_count_total = (
+            batch_totals.alignment_warning_count_total if batch_totals is not None else 0
+        )
         if latest_alignment_warning_count is None:
             latest_alignment_warning_count = (
                 latest_successful_batch.alignment_warning_count if latest_successful_batch is not None else 0
@@ -1022,40 +1141,79 @@ def list_camera_latest_frame_summaries(
     camera_ids: list[int],
     *,
     result_version_id: int | None = None,
+    result_version_ids_by_camera: Mapping[int, int | None] | None = None,
 ) -> dict[int, dict[str, int]]:
     """Return latest-frame detection/track counts per camera."""
 
-    summaries: dict[int, dict[str, int]] = {}
-    for camera_id in camera_ids:
-        effective_version_id = _resolve_effective_version_id_for_camera(
-            db,
-            camera_id,
-            result_version_id=result_version_id,
-        )
-        frame_filters = [FrameResult.camera_id == camera_id]
-        if effective_version_id is not None:
-            frame_filters.append(FrameResult.analysis_result_version_id == effective_version_id)
+    if not camera_ids:
+        return {}
 
-        latest_frame = db.scalar(
-            select(FrameResult)
-            .where(*frame_filters)
-            .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
-        )
-        if latest_frame is None:
-            summaries[camera_id] = {
-                "latest_detection_count": 0,
-                "latest_track_count": 0,
-            }
-            continue
+    effective_version_ids_by_camera, authoritative_none_camera_ids = _resolve_camera_effective_result_version_ids(
+        db,
+        camera_ids,
+        result_version_id=result_version_id,
+        result_version_ids_by_camera=result_version_ids_by_camera,
+    )
+    summaries: dict[int, dict[str, int]] = {
+        camera_id: {
+            "latest_detection_count": 0,
+            "latest_track_count": 0,
+        }
+        for camera_id in camera_ids
+    }
+    frame_filters = _build_camera_result_filters(
+        camera_ids,
+        effective_version_ids_by_camera=effective_version_ids_by_camera,
+        authoritative_none_camera_ids=authoritative_none_camera_ids,
+        camera_column=FrameResult.camera_id,
+        version_column=FrameResult.analysis_result_version_id,
+    )
 
-        latest_track_count = db.scalar(
-            select(func.count(TrackObservation.id)).where(
-                TrackObservation.frame_result_id == latest_frame.id,
+    if not frame_filters:
+        return summaries
+
+    ranked_latest_frames = (
+        select(
+            FrameResult.id.label("frame_result_id"),
+            FrameResult.camera_id.label("camera_id"),
+            FrameResult.raw_detections.label("raw_detections"),
+            func.row_number()
+            .over(
+                partition_by=FrameResult.camera_id,
+                order_by=(desc(FrameResult.absolute_timestamp), desc(FrameResult.id)),
             )
+            .label("frame_rank"),
         )
-        summaries[camera_id] = {
-            "latest_detection_count": len(latest_frame.raw_detections or []),
-            "latest_track_count": int(latest_track_count or 0),
+        .where(or_(*frame_filters))
+        .subquery()
+    )
+    latest_frame_rows = db.execute(
+        select(
+            ranked_latest_frames.c.camera_id,
+            ranked_latest_frames.c.frame_result_id,
+            ranked_latest_frames.c.raw_detections,
+        ).where(ranked_latest_frames.c.frame_rank == 1)
+    ).all()
+
+    latest_frame_ids = [int(row.frame_result_id) for row in latest_frame_rows]
+    latest_track_counts_by_frame_id: dict[int, int] = {}
+    if latest_frame_ids:
+        latest_track_counts_by_frame_id = {
+            int(frame_result_id): int(track_count)
+            for frame_result_id, track_count in db.execute(
+                select(
+                    TrackObservation.frame_result_id,
+                    func.count(TrackObservation.id),
+                )
+                .where(TrackObservation.frame_result_id.in_(latest_frame_ids))
+                .group_by(TrackObservation.frame_result_id)
+            ).all()
+        }
+
+    for row in latest_frame_rows:
+        summaries[int(row.camera_id)] = {
+            "latest_detection_count": len(row.raw_detections or []),
+            "latest_track_count": latest_track_counts_by_frame_id.get(int(row.frame_result_id), 0),
         }
 
     return summaries
@@ -1070,17 +1228,13 @@ def query_camera_result_overlay(
 ) -> ResultOverlayRead:
     """Return frame and track overlays for a camera/time window."""
 
-    effective_version_id = result_version_id
-    if effective_version_id is None:
-        effective_version_id = _active_stream_session_result_version_id(db, camera_id=camera_id)
-    if effective_version_id is None:
-        effective_version_id = _resolve_effective_version_id_for_camera(
-            db,
-            camera_id,
-            result_version_id=result_version_id,
-            start=start,
-            end=end,
-        )
+    effective_version_id = _resolve_effective_version_id_for_camera(
+        db,
+        camera_id,
+        result_version_id=result_version_id,
+        start=start,
+        end=end,
+    )
     frame_filters = [
         FrameResult.camera_id == camera_id,
         FrameResult.absolute_timestamp >= start,
@@ -1092,6 +1246,47 @@ def query_camera_result_overlay(
     frame_rows = db.scalars(
         select(FrameResult).where(*frame_filters).order_by(asc(FrameResult.absolute_timestamp), asc(FrameResult.id))
     ).all()
+
+    # Fallback for demo replay: if the requested time window returns no data
+    # (because demo datasets use historical timestamps), fetch frames covering
+    # the entire source video, sampled at ~5fps to keep response size manageable.
+    if not frame_rows and effective_version_id is not None:
+        _SAMPLE_INTERVAL_MS = 200  # 5 fps sampling
+        all_source_ms = db.execute(
+            select(FrameResult.source_timestamp_ms)
+            .where(
+                FrameResult.camera_id == camera_id,
+                FrameResult.analysis_result_version_id == effective_version_id,
+                FrameResult.source_timestamp_ms.is_not(None),
+            )
+            .distinct()
+            .order_by(asc(FrameResult.source_timestamp_ms))
+        ).scalars().all()
+        if all_source_ms:
+            # Sample: pick one timestamp every _SAMPLE_INTERVAL_MS
+            sampled_ms: list[int] = []
+            next_threshold = 0
+            for ms in all_source_ms:
+                if ms >= next_threshold:
+                    sampled_ms.append(ms)
+                    next_threshold = ms + _SAMPLE_INTERVAL_MS
+            frame_rows = db.scalars(
+                select(FrameResult)
+                .where(
+                    FrameResult.camera_id == camera_id,
+                    FrameResult.analysis_result_version_id == effective_version_id,
+                    FrameResult.source_timestamp_ms.in_(sampled_ms),
+                )
+                .order_by(asc(FrameResult.source_timestamp_ms), asc(FrameResult.id))
+            ).all()
+            # Deduplicate: keep only one frame per source_timestamp_ms
+            seen_ms: set[int | None] = set()
+            deduped: list[FrameResult] = []
+            for fr in frame_rows:
+                if fr.source_timestamp_ms not in seen_ms:
+                    seen_ms.add(fr.source_timestamp_ms)
+                    deduped.append(fr)
+            frame_rows = deduped
 
     track_rows_by_frame_id: dict[int, list[TrackObservation]] = {}
     if frame_rows:
@@ -1115,6 +1310,7 @@ def query_camera_result_overlay(
             ResultOverlayFrameRead(
                 id=frame_row.id,
                 absolute_timestamp=_ensure_utc_timestamp(frame_row.absolute_timestamp),
+                source_timestamp_ms=frame_row.source_timestamp_ms,
                 alignment_status=frame_row.alignment_status,
                 detections=frame_row.raw_detections,
                 tracks=[

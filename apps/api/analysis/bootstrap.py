@@ -3,72 +3,30 @@ from __future__ import annotations
 from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
-from apps.api.analysis.demo_cache import canonical_demo_cache_slug, validate_demo_cache_package
-from apps.api.analysis.service import (
-    create_auto_startup_analysis_job,
-    find_reusable_active_monitoring_result_version,
+from apps.api.analysis.binding_service import (
+    resolve_stream_analysis_binding,
+    sync_stream_session_analysis_binding,
 )
-from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, StreamSession
-from apps.api.settings import FIXED_DEMO_CACHE_CAMERA_IDS, get_settings
-
-
-def _resolve_fixed_demo_cache_result_version(
-    db: Session,
-    *,
-    camera: Camera,
-) -> AnalysisResultVersion | None:
-    settings = get_settings()
-    if not settings.demo_cache_enabled:
-        return None
-    if camera.slug not in FIXED_DEMO_CACHE_CAMERA_IDS:
-        return None
-    if camera.slug not in settings.demo_cache_camera_ids:
-        return None
-    candidate = db.scalar(
-        select(AnalysisResultVersion)
-        .where(
-            AnalysisResultVersion.slug == canonical_demo_cache_slug(camera.slug),
-        )
-        .order_by(AnalysisResultVersion.id.desc())
-    )
-    if candidate is None:
-        return None
-    package = validate_demo_cache_package(
-        db,
-        camera_id=camera.id,
-        camera_slug=camera.slug,
-    )
-    if package is None:
-        return None
-    return candidate
-
-
-def _bind_ready_result(
-    *,
-    stream_session: StreamSession,
-    result_version: AnalysisResultVersion,
-    origin: str,
-) -> StreamSession:
-    stream_session.analysis_state = "ready_with_overlay"
-    stream_session.analysis_origin = origin
-    stream_session.active_result_version_id = result_version.id
-    stream_session.active_analysis_job_id = None
-    stream_session.analysis_failure_stage = None
-    stream_session.analysis_failure_reason = None
-    return stream_session
+from apps.api.analysis.startup_orchestrator import orchestrate_startup_analysis
+from apps.api.db.models import AnalysisJob, Camera, StreamSession
 
 
 def _bind_bootstrap_failure(
+    db: Session,
     *,
     stream_session: StreamSession,
     reason: str,
 ) -> StreamSession:
-    stream_session.analysis_state = "video_only_degraded"
-    stream_session.analysis_origin = "bootstrap_failed"
-    stream_session.active_result_version_id = None
-    stream_session.active_analysis_job_id = None
-    stream_session.analysis_failure_stage = "bootstrap"
-    stream_session.analysis_failure_reason = reason
+    sync_stream_session_analysis_binding(
+        db,
+        stream_session=stream_session,
+        active_result_version_id=None,
+        active_analysis_job_id=None,
+        binding_source="bootstrap_failed",
+        binding_status="video_only_degraded",
+        failure_stage="bootstrap",
+        failure_reason=reason,
+    )
     return stream_session
 
 
@@ -106,22 +64,23 @@ def _release_bootstrap_noop_transaction(
 
 
 def _has_valid_bound_analysis_state(db: Session, *, stream_session: StreamSession) -> bool:
+    analysis_binding = resolve_stream_analysis_binding(db, stream_session=stream_session)
     if (
-        stream_session.analysis_state == "ready_with_overlay"
-        and stream_session.active_result_version_id is not None
+        analysis_binding.analysis_state == "ready_with_overlay"
+        and analysis_binding.active_result_version_id is not None
     ):
         return True
     if (
-        stream_session.analysis_state != "starting_analysis"
-        or stream_session.active_analysis_job_id is None
-        or stream_session.active_result_version_id is None
+        analysis_binding.analysis_state != "starting_analysis"
+        or analysis_binding.active_analysis_job_id is None
+        or analysis_binding.active_result_version_id is None
     ):
         return False
 
-    active_job = db.get(AnalysisJob, stream_session.active_analysis_job_id)
+    active_job = db.get(AnalysisJob, analysis_binding.active_analysis_job_id)
     return (
         active_job is not None
-        and active_job.target_result_version_id == stream_session.active_result_version_id
+        and active_job.target_result_version_id == analysis_binding.active_result_version_id
         and active_job.status in {"queued", "processing"}
     )
 
@@ -150,34 +109,11 @@ def bootstrap_stream_session_analysis(
         return persisted_stream_session
 
     try:
-        fixed_cache = _resolve_fixed_demo_cache_result_version(db, camera=camera)
-        if fixed_cache is not None:
-            _bind_ready_result(
-                stream_session=persisted_stream_session,
-                result_version=fixed_cache,
-                origin="demo_fixed_camera",
-            )
-        else:
-            reusable_result = find_reusable_active_monitoring_result_version(db, camera_id=camera.id)
-            if reusable_result is not None:
-                _bind_ready_result(
-                    stream_session=persisted_stream_session,
-                    result_version=reusable_result,
-                    origin="reused_realtime",
-                )
-            else:
-                auto_job = create_auto_startup_analysis_job(
-                    db,
-                    camera_id=camera.id,
-                    camera_slug=camera.slug,
-                    stream_session_id=stream_session_id,
-                )
-                persisted_stream_session.analysis_state = "starting_analysis"
-                persisted_stream_session.analysis_origin = "auto_startup"
-                persisted_stream_session.active_result_version_id = auto_job.target_result_version.id
-                persisted_stream_session.active_analysis_job_id = auto_job.id
-                persisted_stream_session.analysis_failure_stage = None
-                persisted_stream_session.analysis_failure_reason = None
+        orchestrate_startup_analysis(
+            db,
+            camera=camera,
+            stream_session=persisted_stream_session,
+        )
         db.add(persisted_stream_session)
         db.commit()
         db.refresh(persisted_stream_session)
@@ -197,6 +133,7 @@ def bootstrap_stream_session_analysis(
             )
             return persisted_stream_session
         _bind_bootstrap_failure(
+            db,
             stream_session=persisted_stream_session,
             reason=str(exc),
         )

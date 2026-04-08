@@ -8,9 +8,11 @@ import numpy as np
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql, sqlite
 
+from apps.api.main import create_app
 from apps.api.db.models import AnalysisJob, AnalysisResultVersion, FrameResult, ResultIngestBatch
 from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.db.session import SessionLocal, configure_session_local
@@ -44,7 +46,7 @@ def write_result_manifest(root: Path, *, channels: list[dict[str, object]]) -> P
     manifest_path.write_text(
         json.dumps(
             {
-                "dataset_slug": "city-demo-16",
+                "dataset_slug": "phase8-demo14-boxmot-baseline",
                 "dataset_start_at": "2026-03-30T08:00:00Z",
                 "channels": channels,
             }
@@ -102,6 +104,13 @@ def write_demo_cache_package(
         encoding="utf-8",
     )
     return manifest_path
+
+
+def disable_replay_dataset_startup_reuse(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv(
+        "CITYMOT_RESULT_MANIFEST_PATH",
+        str(tmp_path / "missing-results-manifest.json"),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -222,6 +231,40 @@ def test_file_camera_session_starts_running(configured_db: str, tmp_path: Path) 
         monkeypatch.undo()
 
 
+def test_start_stream_session_uses_legacy_analysis_fields_when_binding_table_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase3_sessions_legacy_binding.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    command.upgrade(Config("alembic.ini"), "20260403_0013")
+    configure_session_local(database_url)
+    patch_endless_frame_loader(monkeypatch)
+
+    video_file = tmp_path / "legacy-binding-start.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="legacy-binding-node", name="Legacy Binding Node", node_type="single_machine")
+        camera = Camera(
+            slug="legacy-binding-cam-01",
+            name="Legacy Binding Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        stream_session = start_stream_session(session, camera.id)
+
+        assert stream_session.status in {"starting", "running"}
+        assert stream_session.analysis_state == "starting_analysis"
+        assert stream_session.analysis_origin == "auto_startup"
+        assert stream_session.active_result_version_id is not None
+        assert stream_session.active_analysis_job_id is not None
+
+
 def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_path: Path) -> None:
     class EndlessFrameLoader:
         def __init__(self, source: str) -> None:
@@ -259,6 +302,60 @@ def test_repeated_start_returns_existing_active_session(configured_db: str, tmp_
             assert sessions[0].status == "running"
     finally:
         monkeypatch.undo()
+
+
+def test_start_stream_session_returns_persisted_session_when_runtime_initial_state_times_out_but_worker_stays_active(
+    configured_db: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del configured_db
+
+    class TimeoutButActiveRuntimeManager:
+        def __init__(self) -> None:
+            self._active_camera_ids: set[int] = set()
+
+        def start_session(self, descriptor) -> None:
+            self._active_camera_ids.add(int(descriptor.camera_id))
+            raise TimeoutError(
+                f"Timed out waiting for runtime session {descriptor.stream_session_id} to start"
+            )
+
+        def has_active_session(self, camera_id: int) -> bool:
+            return camera_id in self._active_camera_ids
+
+        def stop_session(self, camera_id: int) -> None:
+            self._active_camera_ids.discard(camera_id)
+
+    monkeypatch.setattr(
+        session_service,
+        "get_ingestion_runtime_manager",
+        lambda: TimeoutButActiveRuntimeManager(),
+    )
+
+    video_file = tmp_path / "timeout-active-runtime.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="timeout-runtime-node", name="Timeout Runtime Node", node_type="single_machine")
+        camera = Camera(
+            slug="timeout-runtime-cam-01",
+            name="Timeout Runtime Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+
+        started = start_stream_session(session, camera.id)
+        session.refresh(started)
+
+        assert started.camera_id == camera.id
+        assert started.status == "starting"
+        assert started.stopped_at is None
+        assert started.analysis_state == "starting_analysis"
+        assert started.active_analysis_job_id is not None
 
 
 def test_repeated_start_releases_noop_bootstrap_transaction_for_existing_active_session(
@@ -314,6 +411,7 @@ def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
     monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
     get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "demo-01-cache.mp4"
@@ -398,7 +496,7 @@ def test_start_stream_session_binds_fixed_demo_cache_without_creating_auto_job(
         assert session.scalars(select(AnalysisJob)).all() == []
 
 
-def test_start_stream_session_reuses_realtime_when_fixed_demo_cache_package_is_missing(
+def test_start_stream_session_queues_auto_startup_when_fixed_demo_cache_package_is_missing(
     configured_db: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -409,6 +507,7 @@ def test_start_stream_session_reuses_realtime_when_fixed_demo_cache_package_is_m
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
     monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
     get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "demo-01-reuse-missing-package.mp4"
@@ -530,12 +629,20 @@ def test_start_stream_session_reuses_realtime_when_fixed_demo_cache_package_is_m
             stream_session=next_stream_session,
         )
         session.refresh(next_stream_session)
+        auto_job = session.get(AnalysisJob, next_stream_session.active_analysis_job_id)
 
-        assert next_stream_session.analysis_state == "ready_with_overlay"
-        assert next_stream_session.analysis_origin == "reused_realtime"
-        assert next_stream_session.active_result_version_id == reusable_version.id
-        assert next_stream_session.active_analysis_job_id is None
-        assert session.scalars(select(AnalysisJob)).all() == []
+        assert next_stream_session.analysis_state == "starting_analysis"
+        assert next_stream_session.analysis_origin == "auto_startup"
+        assert next_stream_session.active_analysis_job_id is not None
+        assert next_stream_session.active_result_version_id is not None
+        assert next_stream_session.active_result_version_id not in {
+            fixed_cache_version.id,
+            reusable_version.id,
+        }
+        assert auto_job is not None
+        assert auto_job.job_type == "auto_startup"
+        assert auto_job.target_result_version_id == next_stream_session.active_result_version_id
+        assert len(session.scalars(select(AnalysisJob)).all()) == 1
 
 
 def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_missing(
@@ -547,6 +654,7 @@ def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_missin
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
     monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
     get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "demo-01-missing-package.mp4"
@@ -628,7 +736,7 @@ def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_missin
         assert auto_job.job_type == "auto_startup"
 
 
-def test_start_stream_session_reuses_realtime_when_fixed_demo_cache_package_is_invalid(
+def test_start_stream_session_queues_auto_startup_when_fixed_demo_cache_package_is_invalid(
     configured_db: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -639,6 +747,7 @@ def test_start_stream_session_reuses_realtime_when_fixed_demo_cache_package_is_i
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
     monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
     get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "demo-01-reuse-invalid-package.mp4"
@@ -767,12 +876,20 @@ def test_start_stream_session_reuses_realtime_when_fixed_demo_cache_package_is_i
             stream_session=next_stream_session,
         )
         session.refresh(next_stream_session)
+        auto_job = session.get(AnalysisJob, next_stream_session.active_analysis_job_id)
 
-        assert next_stream_session.analysis_state == "ready_with_overlay"
-        assert next_stream_session.analysis_origin == "reused_realtime"
-        assert next_stream_session.active_result_version_id == reusable_version.id
-        assert next_stream_session.active_analysis_job_id is None
-        assert session.scalars(select(AnalysisJob)).all() == []
+        assert next_stream_session.analysis_state == "starting_analysis"
+        assert next_stream_session.analysis_origin == "auto_startup"
+        assert next_stream_session.active_analysis_job_id is not None
+        assert next_stream_session.active_result_version_id is not None
+        assert next_stream_session.active_result_version_id not in {
+            fixed_cache_version.id,
+            reusable_version.id,
+        }
+        assert auto_job is not None
+        assert auto_job.job_type == "auto_startup"
+        assert auto_job.target_result_version_id == next_stream_session.active_result_version_id
+        assert len(session.scalars(select(AnalysisJob)).all()) == 1
 
 
 def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_invalid(
@@ -784,6 +901,7 @@ def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_invali
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
     monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
     get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "demo-01-invalid-package.mp4"
@@ -872,7 +990,7 @@ def test_start_stream_session_skips_fixed_demo_cache_when_disk_package_is_invali
         assert auto_job.job_type == "auto_startup"
 
 
-def test_start_stream_session_ignores_fixed_demo_cache_for_non_demo_camera(
+def test_start_stream_session_queues_auto_startup_for_non_demo_camera_when_fixed_demo_cache_exists(
     configured_db: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -883,6 +1001,7 @@ def test_start_stream_session_ignores_fixed_demo_cache_for_non_demo_camera(
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
     monkeypatch.setenv("CITYMOT_RESULTS_ROOT", str(tmp_path / "runtime/demo/results"))
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
     get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "lab-cam-01-non-demo.mp4"
@@ -1010,12 +1129,20 @@ def test_start_stream_session_ignores_fixed_demo_cache_for_non_demo_camera(
             stream_session=next_stream_session,
         )
         session.refresh(next_stream_session)
+        auto_job = session.get(AnalysisJob, next_stream_session.active_analysis_job_id)
 
-        assert next_stream_session.analysis_state == "ready_with_overlay"
-        assert next_stream_session.analysis_origin == "reused_realtime"
-        assert next_stream_session.active_result_version_id == reusable_version.id
-        assert next_stream_session.active_analysis_job_id is None
-        assert session.scalars(select(AnalysisJob)).all() == []
+        assert next_stream_session.analysis_state == "starting_analysis"
+        assert next_stream_session.analysis_origin == "auto_startup"
+        assert next_stream_session.active_analysis_job_id is not None
+        assert next_stream_session.active_result_version_id is not None
+        assert next_stream_session.active_result_version_id not in {
+            fixed_cache_version.id,
+            reusable_version.id,
+        }
+        assert auto_job is not None
+        assert auto_job.job_type == "auto_startup"
+        assert auto_job.target_result_version_id == next_stream_session.active_result_version_id
+        assert len(session.scalars(select(AnalysisJob)).all()) == 1
 
 
 def test_start_stream_session_skips_empty_fixed_demo_cache_and_queues_auto_job(
@@ -1026,6 +1153,7 @@ def test_start_stream_session_skips_empty_fixed_demo_cache_and_queues_auto_job(
     del configured_db
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "true")
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_CAMERA_IDS", '["demo-01"]')
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
     get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "demo-01-empty-cache.mp4"
@@ -1062,11 +1190,16 @@ def test_start_stream_session_skips_empty_fixed_demo_cache_and_queues_auto_job(
         assert auto_job.job_type == "auto_startup"
 
 
-def test_bootstrap_stream_session_analysis_reuses_current_active_monitoring_result_before_creating_auto_job(
+def test_bootstrap_stream_session_analysis_queues_auto_startup_when_current_monitoring_result_exists(
     configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     del configured_db
     from apps.api.analysis.bootstrap import bootstrap_stream_session_analysis
+
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
+    get_settings.cache_clear()
 
     with SessionLocal() as session:
         edge_node = EdgeNode(slug="reuse-node", name="Reuse Node", node_type="single_machine")
@@ -1150,21 +1283,27 @@ def test_bootstrap_stream_session_analysis_reuses_current_active_monitoring_resu
             stream_session=next_stream_session,
         )
         session.refresh(next_stream_session)
+        auto_job = session.get(AnalysisJob, next_stream_session.active_analysis_job_id)
 
-        assert next_stream_session.analysis_state == "ready_with_overlay"
-        assert next_stream_session.analysis_origin == "reused_realtime"
-        assert next_stream_session.active_result_version_id == reusable_version.id
-        assert next_stream_session.active_analysis_job_id is None
-        assert session.scalars(select(AnalysisJob)).all() == []
+        assert next_stream_session.analysis_state == "starting_analysis"
+        assert next_stream_session.analysis_origin == "auto_startup"
+        assert next_stream_session.active_analysis_job_id is not None
+        assert next_stream_session.active_result_version_id is not None
+        assert next_stream_session.active_result_version_id != reusable_version.id
+        assert auto_job is not None
+        assert auto_job.job_type == "auto_startup"
+        assert auto_job.target_result_version_id == next_stream_session.active_result_version_id
+        assert len(session.scalars(select(AnalysisJob)).all()) == 1
 
 
-def test_start_stream_session_queues_auto_startup_job_when_no_reusable_result_exists(
+def test_start_stream_session_queues_auto_startup_job_when_replay_and_demo_cache_are_unavailable(
     configured_db: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     del configured_db
     monkeypatch.setenv("CITYMOT_DEMO_CACHE_ENABLED", "false")
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
     get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "auto-start.mp4"
@@ -1351,6 +1490,7 @@ def test_bootstrap_stream_session_analysis_returns_persisted_starting_analysis_f
 ) -> None:
     del configured_db
     import apps.api.analysis.bootstrap as bootstrap_module
+    import apps.api.analysis.startup_orchestrator as startup_orchestrator_module
 
     with SessionLocal() as session:
         edge_node = EdgeNode(slug="stale-node", name="Stale Node", node_type="single_machine")
@@ -1434,7 +1574,7 @@ def test_bootstrap_stream_session_analysis_returns_persisted_starting_analysis_f
             raise RuntimeError("should not create a new auto-startup job")
 
         monkeypatch.setattr(
-            bootstrap_module,
+            startup_orchestrator_module,
             "create_auto_startup_analysis_job",
             unexpected_auto_startup_job_creation,
         )
@@ -1475,6 +1615,7 @@ def test_bootstrap_stream_session_analysis_preserves_bound_session_after_race_fa
 ) -> None:
     del configured_db
     import apps.api.analysis.bootstrap as bootstrap_module
+    import apps.api.analysis.startup_orchestrator as startup_orchestrator_module
 
     with SessionLocal() as session:
         edge_node = EdgeNode(slug="race-node", name="Race Node", node_type="single_machine")
@@ -1551,7 +1692,7 @@ def test_bootstrap_stream_session_analysis_preserves_bound_session_after_race_fa
             raise RuntimeError("lost race after another request bound the session")
 
         monkeypatch.setattr(
-            bootstrap_module,
+            startup_orchestrator_module,
             "create_auto_startup_analysis_job",
             bind_in_other_session_and_fail,
         )
@@ -1594,11 +1735,13 @@ def test_start_stream_session_marks_video_only_degraded_when_bootstrap_job_creat
     tmp_path: Path,
 ) -> None:
     del configured_db
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
+    get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "bootstrap-failure.mp4"
     video_file.write_bytes(b"fake-video")
     monkeypatch.setattr(
-        "apps.api.analysis.bootstrap.create_auto_startup_analysis_job",
+        "apps.api.analysis.startup_orchestrator.create_auto_startup_analysis_job",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("bootstrap failed")),
     )
 
@@ -1632,6 +1775,7 @@ def test_bootstrap_stream_session_analysis_rolls_back_auto_startup_job_when_bind
 ) -> None:
     del configured_db
     import apps.api.analysis.bootstrap as bootstrap_module
+    import apps.api.analysis.startup_orchestrator as startup_orchestrator_module
 
     with SessionLocal() as session:
         edge_node = EdgeNode(slug="rollback-node", name="Rollback Node", node_type="single_machine")
@@ -1657,7 +1801,9 @@ def test_bootstrap_stream_session_analysis_rolls_back_auto_startup_job_when_bind
         session.add_all([edge_node, camera, stream_session])
         session.commit()
 
-        original_create_auto_startup_analysis_job = bootstrap_module.create_auto_startup_analysis_job
+        original_create_auto_startup_analysis_job = (
+            startup_orchestrator_module.create_auto_startup_analysis_job
+        )
         original_commit = session.commit
         fail_binding_commit = {"armed": False}
 
@@ -1673,7 +1819,7 @@ def test_bootstrap_stream_session_analysis_rolls_back_auto_startup_job_when_bind
             original_commit()
 
         monkeypatch.setattr(
-            bootstrap_module,
+            startup_orchestrator_module,
             "create_auto_startup_analysis_job",
             create_auto_startup_analysis_job_and_fail_commit,
         )
@@ -1706,6 +1852,8 @@ def test_start_stream_session_returns_degraded_session_when_auto_startup_creatio
     tmp_path: Path,
 ) -> None:
     del configured_db
+    disable_replay_dataset_startup_reuse(monkeypatch, tmp_path)
+    get_settings.cache_clear()
     patch_endless_frame_loader(monkeypatch)
     video_file = tmp_path / "slug-conflict.mp4"
     video_file.write_bytes(b"fake-video")
@@ -1851,10 +1999,14 @@ def test_start_repairs_duplicate_active_sessions(configured_db: str, tmp_path: P
         assert stopped_sessions[0].id == older_session.id
 
 
-def test_missing_simulated_edge_source_starts_degraded(
+def test_missing_simulated_edge_source_starts_degraded_when_manifest_binding_is_unavailable(
     configured_db: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("CITYMOT_SIMULATED_EDGE_ROOT", str(tmp_path / "demo"))
+    monkeypatch.setenv(
+        "CITYMOT_RESULT_MANIFEST_PATH",
+        str(tmp_path / "missing-results-manifest.json"),
+    )
     get_settings.cache_clear()
 
     with SessionLocal() as session:
@@ -2313,6 +2465,81 @@ def test_start_stream_session_launches_runtime_and_records_heartbeat(
         assert first_heartbeat.last_error is None
         assert updated_heartbeat.last_heartbeat_at is not None
         assert get_ingestion_runtime_manager().has_active_session(camera.id)
+
+
+def test_app_startup_recovers_active_runtime_sessions_from_database(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    monkeypatch.setenv("CITYMOT_STREAM_HEALTH_POLL_INTERVAL_SECONDS", "0.01")
+    get_settings.cache_clear()
+    patch_endless_frame_loader(monkeypatch)
+
+    video_file = tmp_path / "startup-recovery.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="startup-node", name="Startup Node", node_type="single_machine")
+        camera = Camera(
+            slug="startup-cam-01",
+            name="Startup Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+            status="running",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={
+                "source_type": "file",
+                "resolved_uri": str(video_file),
+                "health_state": "healthy",
+                "last_error": None,
+            },
+            started_at=datetime.now(UTC) - timedelta(seconds=1),
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+        camera_id = camera.id
+        stale_stream_session_id = stream_session.id
+
+    assert not get_ingestion_runtime_manager().has_active_session(camera_id)
+
+    with TestClient(create_app()):
+        stale_session = wait_for_stream_session(
+            stale_stream_session_id,
+            lambda current: current.stopped_at is not None and current.status == "stopped",
+            timeout_seconds=2.0,
+        )
+        deadline = time.monotonic() + 2.0
+        recovered: StreamSession | None = None
+        while time.monotonic() < deadline:
+            with SessionLocal() as session:
+                recovered = session.scalar(
+                    select(StreamSession)
+                    .where(
+                        StreamSession.camera_id == camera_id,
+                        StreamSession.id != stale_stream_session_id,
+                        StreamSession.stopped_at.is_(None),
+                    )
+                    .order_by(StreamSession.id.desc())
+                )
+                if recovered is not None and recovered.last_heartbeat_at is not None:
+                    break
+            time.sleep(0.01)
+
+        assert recovered is not None
+        assert get_ingestion_runtime_manager().has_active_session(camera_id)
+        assert stale_session.id == stale_stream_session_id
+        assert recovered.id != stale_stream_session_id
+        assert recovered.status == "running"
+        assert recovered.health_state == "healthy"
 
 
 def test_runtime_updates_reconnect_state_when_a_started_source_runs_dry(

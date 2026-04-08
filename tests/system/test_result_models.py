@@ -52,7 +52,7 @@ def test_replay_manifest_loader_preserves_channel_mapping_without_forcing_fps(tm
     manifest_path.write_text(
         json.dumps(
             {
-                "dataset_slug": "city-demo-16",
+                "dataset_slug": "phase8-demo14-boxmot-baseline",
                 "dataset_start_at": "2026-03-30T08:00:00Z",
                 "channels": [
                     {
@@ -69,7 +69,7 @@ def test_replay_manifest_loader_preserves_channel_mapping_without_forcing_fps(tm
 
     manifest = load_replay_dataset_manifest(manifest_path)
 
-    assert manifest.dataset_slug == "city-demo-16"
+    assert manifest.dataset_slug == "phase8-demo14-boxmot-baseline"
     assert manifest.channels_by_camera_slug["demo-01"].result_path == dataset_dir / "results/demo-01.jsonl"
     assert manifest.channels_by_camera_slug["demo-01"].fps is None
 
@@ -81,7 +81,7 @@ def test_manifest_timestamp_helper_falls_back_to_frame_index_and_fps(tmp_path: P
     manifest_path.write_text(
         json.dumps(
             {
-                "dataset_slug": "city-demo-16",
+                "dataset_slug": "phase8-demo14-boxmot-baseline",
                 "dataset_start_at": "2026-03-30T08:00:00Z",
                 "channels": [
                     {
@@ -108,7 +108,7 @@ def test_replay_manifest_loader_rejects_missing_required_fields(tmp_path: Path) 
     manifest_path.write_text(
         json.dumps(
             {
-                "dataset_slug": "city-demo-16",
+                "dataset_slug": "phase8-demo14-boxmot-baseline",
                 "channels": [
                     {
                         "camera_slug": "demo-01",
@@ -133,7 +133,7 @@ def test_replay_manifest_loader_rejects_paths_that_escape_dataset_root(tmp_path:
     manifest_path.write_text(
         json.dumps(
             {
-                "dataset_slug": "city-demo-16",
+                "dataset_slug": "phase8-demo14-boxmot-baseline",
                 "dataset_start_at": "2026-03-30T08:00:00Z",
                 "channels": [
                     {

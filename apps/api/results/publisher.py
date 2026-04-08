@@ -1,11 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from threading import Lock
+from typing import TYPE_CHECKING
 
 import httpx
 from fastapi import FastAPI
 
 from apps.api.results.schemas import ResultIngestBatchCreate, ResultIngestBatchRead
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import sessionmaker
+
+LOGGER = logging.getLogger(__name__)
+
+# Serialize direct DB ingest writes when using SQLite (single-writer limitation).
+# PostgreSQL handles concurrent writes natively so the lock is a no-op.
+_direct_ingest_lock = Lock()
 
 
 class ResultPublishError(RuntimeError):
@@ -19,6 +31,31 @@ class ResultPublishError(RuntimeError):
 
 def _normalize_api_base_url(api_base_url: str) -> str:
     return api_base_url.rstrip("/") + "/"
+
+
+class DirectResultIngestPublisher:
+    """Bypass HTTP entirely — call ingest_result_batch() in-process via a DB session."""
+
+    def __init__(self, *, session_factory: sessionmaker, use_write_lock: bool = False) -> None:
+        self._session_factory = session_factory
+        self._use_write_lock = use_write_lock
+
+    def publish_batch(self, payload: ResultIngestBatchCreate) -> ResultIngestBatchRead:
+        from apps.api.results.service import ingest_result_batch
+
+        if self._use_write_lock:
+            _direct_ingest_lock.acquire()
+        try:
+            with self._session_factory() as db:
+                return ingest_result_batch(db, payload)
+        except Exception as error:
+            raise ResultPublishError(f"ingest request failed: {error}") from error
+        finally:
+            if self._use_write_lock:
+                _direct_ingest_lock.release()
+
+    def close(self) -> None:
+        pass
 
 
 class ResultIngestPublisher:
@@ -91,7 +128,10 @@ class ResultIngestPublisher:
             await self._client.aclose()
 
     def close(self) -> None:
-        asyncio.run(self._close_async())
+        try:
+            asyncio.run(self._close_async())
+        except Exception:
+            pass
 
 
 def build_result_ingest_publisher(
@@ -100,7 +140,15 @@ def build_result_ingest_publisher(
     edge_ingest_token: str,
     app: FastAPI | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
-) -> ResultIngestPublisher:
+    session_factory: sessionmaker | None = None,
+) -> DirectResultIngestPublisher | ResultIngestPublisher:
+    # Prefer direct in-process ingest when a session factory is available.
+    # This avoids HTTP overhead and SQLite contention from ASGI transport.
+    if session_factory is not None:
+        # Only use the write lock for SQLite (single-writer limitation).
+        bind = session_factory.kw.get("bind")
+        is_sqlite = bind is not None and getattr(bind, "dialect", None) is not None and bind.dialect.name == "sqlite"
+        return DirectResultIngestPublisher(session_factory=session_factory, use_write_lock=is_sqlite)
     return ResultIngestPublisher(
         api_base_url=api_base_url,
         edge_ingest_token=edge_ingest_token,
@@ -110,6 +158,7 @@ def build_result_ingest_publisher(
 
 
 __all__ = [
+    "DirectResultIngestPublisher",
     "ResultIngestPublisher",
     "ResultPublishError",
     "build_result_ingest_publisher",

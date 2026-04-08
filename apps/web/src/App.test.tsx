@@ -13,6 +13,7 @@ const DEFAULT_RUNTIME_CONFIG = {
   api_prefix: "/api/v1",
   api_base_url: "http://localhost:8000/api/v1",
 };
+const ACTIVE_DEMO_CHANNEL_COUNT = 14;
 
 const realtimeSocketMock = vi.hoisted(() => ({
   close: vi.fn(),
@@ -88,7 +89,7 @@ function jsonResponse(body: unknown, init: ResponseInit = {}) {
 }
 
 function createRealtimeDashboard(focusCameraId: number) {
-  const channels = Array.from({ length: 16 }, (_, index) => {
+  const channels = Array.from({ length: ACTIVE_DEMO_CHANNEL_COUNT }, (_, index) => {
     const cameraId = 44 + index;
 
     return {
@@ -149,6 +150,9 @@ function createRealtimeDashboard(focusCameraId: number) {
         status: "ready",
       },
     ],
+    dropped_message_count: 0,
+    projection_revision: 1,
+    publication_policy: "full_grid" as const,
     server_time: "2026-03-29T09:22:03Z",
     ws_ticket: "phase6-ticket",
   };
@@ -200,6 +204,7 @@ function createHistoryWorkspace() {
       primary_camera_name: "Camera 101",
       result_version_id: null,
       result_version_slug: null,
+      active_monitoring_result_origin: null,
       alignment_warning_count_total: 0,
       notes: [],
     },
@@ -410,7 +415,7 @@ describe("frontend auth shell", () => {
           camera_id: 44,
           result_version_id: 1,
           result_version_slug: "realtime",
-          dataset_slug: "city-demo-16",
+          dataset_slug: "phase8-demo14-boxmot-baseline",
           alignment_warning_count_total: 0,
           frames: [
             {
@@ -672,6 +677,15 @@ describe("frontend auth shell", () => {
         return jsonResponse([]);
       }
 
+      if (url.includes("/system/runtime/demo-dataset")) {
+        return jsonResponse({
+          channel_count: 0,
+          channels_by_camera_slug: {},
+          dataset_slug: "phase8-demo14-boxmot-baseline",
+          manifest_path: "/runtime/demo/results/manifest.json",
+        });
+      }
+
       throw new Error(`Unhandled request: ${url}`);
     });
 
@@ -704,22 +718,93 @@ describe("frontend auth shell", () => {
     expect(
       within(navigation).queryByText("System Management"),
     ).not.toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 
   test("falls back to the first allowed section when an authenticated user opens a blocked route", async () => {
     const session = createSession();
 
-    mockFetch(() => jsonResponse(session));
+    const fetchMock = mockFetch((input) => {
+      const url = input.toString();
+
+      if (url.includes("/auth/me")) {
+        return jsonResponse(session);
+      }
+
+      if (url.includes("/devices/edge-nodes")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/devices/cameras")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/devices/stream-sessions")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/system/runtime/demo-dataset")) {
+        return jsonResponse({
+          channel_count: 0,
+          channels_by_camera_slug: {},
+          dataset_slug: "phase8-demo14-boxmot-baseline",
+          manifest_path: "/runtime/demo/results/manifest.json",
+        });
+      }
+
+      throw new Error(`Unhandled request: ${url}`);
+    });
 
     renderApp(["/system"], { initialSession: session });
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Overview" }),
+      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
     ).toBeInTheDocument();
+    expect(screen.getByText("Phase 3 device operations")).toBeInTheDocument();
+    expect(countRequests(fetchMock, "/devices/cameras")).toBeGreaterThan(0);
+  });
+
+  test("routes authenticated users at root to the first functional section instead of placeholder overview", async () => {
+    const session = createSession();
+
+    const fetchMock = mockFetch((input) => {
+      const url = input.toString();
+
+      if (url.includes("/auth/me")) {
+        return jsonResponse(session);
+      }
+
+      if (url.includes("/devices/edge-nodes")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/devices/cameras")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/devices/stream-sessions")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/system/runtime/demo-dataset")) {
+        return jsonResponse({
+          channel_count: 0,
+          channels_by_camera_slug: {},
+          dataset_slug: "phase8-demo14-boxmot-baseline",
+          manifest_path: "/runtime/demo/results/manifest.json",
+        });
+      }
+
+      throw new Error(`Unhandled request: ${url}`);
+    });
+
+    renderApp(["/"], { initialSession: session });
+
     expect(
-      await screen.findByText("/", { selector: "code" }),
+      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
     ).toBeInTheDocument();
+    expect(screen.getByText("Phase 3 device operations")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 
   test("routes authenticated users without shell sections into the protected no-access state", async () => {
@@ -774,6 +859,15 @@ describe("frontend auth shell", () => {
         return jsonResponse([]);
       }
 
+      if (url.includes("/system/runtime/demo-dataset")) {
+        return jsonResponse({
+          channel_count: 0,
+          channels_by_camera_slug: {},
+          dataset_slug: "phase8-demo14-boxmot-baseline",
+          manifest_path: "/runtime/demo/results/manifest.json",
+        });
+      }
+
       throw new Error(`Unhandled request: ${url}`);
     });
 
@@ -790,7 +884,7 @@ describe("frontend auth shell", () => {
       screen.queryByRole("heading", { level: 1, name: /sign in/i }),
     ).not.toBeInTheDocument();
     await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledTimes(5);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
     });
     expect(JSON.parse(window.localStorage.getItem(SESSION_STORAGE_KEY) ?? "null")).toEqual(
       session,

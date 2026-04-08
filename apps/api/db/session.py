@@ -1,5 +1,6 @@
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
 
 from apps.api.settings import get_settings
 
@@ -21,6 +22,12 @@ def build_engine(database_url: str) -> Engine:
             "check_same_thread": False,
             "timeout": 30,
         }
+        engine_kwargs["poolclass"] = NullPool
+    else:
+        # PostgreSQL: use default QueuePool with generous limits for 14-camera workload.
+        engine_kwargs["pool_size"] = 10
+        engine_kwargs["max_overflow"] = 20
+        engine_kwargs["pool_pre_ping"] = True
     engine = create_engine(database_url, **engine_kwargs)
     if engine.dialect.name == "sqlite":
         event.listen(engine, "connect", _set_sqlite_foreign_keys)

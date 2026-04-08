@@ -7,7 +7,11 @@ from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
 
 from apps.api.db.models import RealtimeOperatorPreference, ResultIngestBatch, User
-from apps.api.realtime.event_hub import get_realtime_event_hub, reset_realtime_event_hub
+from apps.api.realtime.event_hub import (
+    REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE,
+    get_realtime_event_hub,
+    reset_realtime_event_hub,
+)
 from apps.api.routes import realtime as realtime_routes
 from apps.api.realtime import service as realtime_service
 from apps.api.results import service as results_service
@@ -259,14 +263,17 @@ def test_realtime_event_hub_bounds_subscription_backlog_and_drops_oldest_message
     async def run_scenario() -> None:
         hub = get_realtime_event_hub()
         subscription = hub.subscribe(user_id=99)
-        queue_size = 32
+        queue_size = REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE
         overflow = 5
+
+        assert queue_size == 128
 
         try:
             for sequence in range(queue_size + overflow):
                 hub.publish({"type": "event.created", "sequence": sequence}, user_id=99)
 
             assert len(subscription._buffer) == queue_size
+            assert subscription.dropped_message_count == overflow
             messages = [await subscription.get() for _ in range(queue_size)]
         finally:
             hub.unsubscribe(subscription)
@@ -280,14 +287,17 @@ def test_realtime_event_hub_is_immediately_bounded_even_when_subscriber_loop_is_
     hub = get_realtime_event_hub()
     loop = asyncio.new_event_loop()
     subscription = hub.subscribe(user_id=101, loop=loop)
-    queue_size = 32
+    queue_size = REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE
     overflow = 5
+
+    assert queue_size == 128
 
     try:
         for sequence in range(queue_size + overflow):
             hub.publish({"type": "event.created", "sequence": sequence}, user_id=101)
 
         assert len(subscription._buffer) == queue_size
+        assert subscription.dropped_message_count == overflow
         assert [message["sequence"] for message in subscription._buffer] == list(
             range(overflow, overflow + queue_size)
         )

@@ -14,6 +14,7 @@ from apps.api.db.session import build_engine
 from apps.api.devices.adapters import NormalizedSource, SourceAdapter, SourceProbe
 from apps.api.recordings.recorder import RecorderDescriptor, SegmentRecorder
 from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
+from apps.api.results.package import ReplayDatasetManifestError, load_replay_dataset_manifest
 from apps.api.results.publisher import ResultIngestPublisher, build_result_ingest_publisher
 from apps.api.results.runtime import (
     ResultRuntimeSnapshot,
@@ -44,6 +45,7 @@ class RuntimeSessionDescriptor:
     reconnect_backoff_seconds: int
     health_poll_interval_seconds: float
     recordings_root: str
+    recording_enabled: bool
     recording_segment_duration_seconds: int
     recording_retention_days: int
     result_manifest_path: str
@@ -91,16 +93,18 @@ class _SessionWorker:
                 segment_duration_seconds=descriptor.recording_segment_duration_seconds,
                 retention_days=descriptor.recording_retention_days,
                 database_url=descriptor.database_url,
+                enabled=descriptor.recording_enabled,
             )
         )
         self._result_publisher: ResultIngestPublisher | None = None
         self._result_replayer: StructuredResultReplayer | None = None
         self._result_snapshot: ResultRuntimeSnapshot | None = None
         self._last_running_heartbeat_at: datetime | None = None
-        if descriptor.normalized_source.source_type == "simulated_edge":
+        if self._should_enable_result_replay():
             self._result_publisher = build_result_ingest_publisher(
                 api_base_url=descriptor.edge_ingest_api_base_url,
                 edge_ingest_token=descriptor.edge_ingest_token,
+                session_factory=self._session_factory,
             )
             self._result_replayer = StructuredResultReplayer(
                 manifest_path=Path(descriptor.result_manifest_path),
@@ -119,6 +123,21 @@ class _SessionWorker:
                 daemon=True,
             )
 
+    def _should_enable_result_replay(self) -> bool:
+        source_type = self.descriptor.normalized_source.source_type
+        if source_type == "simulated_edge":
+            return True
+        if source_type != "file":
+            return False
+
+        try:
+            manifest = load_replay_dataset_manifest(Path(self.descriptor.result_manifest_path))
+        except ReplayDatasetManifestError:
+            return False
+
+        channel = manifest.channels_by_camera_slug.get(self.descriptor.camera_slug)
+        return channel is not None and channel.result_path.exists()
+
     def start(self) -> None:
         if self._result_replayer is not None:
             self._recorder.prepare_for_capture(
@@ -129,7 +148,7 @@ class _SessionWorker:
         if self._result_thread is not None:
             self._result_thread.start()
 
-    def await_initial_state(self, timeout_seconds: float = 5.0) -> None:
+    def await_initial_state(self, timeout_seconds: float = 30.0) -> None:
         if not self._initial_state_ready.wait(timeout=timeout_seconds):
             raise TimeoutError(
                 f"Timed out waiting for runtime session {self.descriptor.stream_session_id} to start"
@@ -286,8 +305,14 @@ class _SessionWorker:
                 "completed",
                 "degraded",
             }:
+                # "degraded" means permanently degraded (max retries exhausted).
+                # "retrying" is transient and should continue the loop.
                 return
-            if self._stop_event.wait(timeout=self.descriptor.result_replay_tick_seconds):
+            tick = self.descriptor.result_replay_tick_seconds
+            if self._result_snapshot is not None and self._result_snapshot.replay_state == "retrying":
+                # Use longer tick while retrying to avoid busy-waiting
+                tick = max(tick, 2.0)
+            if self._stop_event.wait(timeout=tick):
                 return
 
     def _retry_delay_seconds(self) -> float:

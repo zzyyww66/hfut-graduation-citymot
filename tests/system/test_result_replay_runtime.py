@@ -11,6 +11,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import select
 
+from apps.api.analysis.binding_service import resolve_stream_analysis_binding
 from apps.api.db.models import Camera, EdgeNode, FrameResult, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal, configure_session_local
 from apps.api.devices import adapters as device_adapters
@@ -68,7 +69,7 @@ def write_manifest(root: Path) -> Path:
     manifest_path.write_text(
         json.dumps(
             {
-                "dataset_slug": "city-demo-16",
+                "dataset_slug": "phase8-demo14-boxmot-baseline",
                 "dataset_start_at": "2026-03-30T08:00:00Z",
                 "channels": [
                     {
@@ -253,8 +254,8 @@ def test_simulated_edge_sessions_replay_through_authenticated_ingest_api_with_sh
     )
     assert first_rows[0].alignment_status == "aligned"
     assert second_rows[0].alignment_status == "aligned"
-    assert first_snapshot.dataset_slug == "city-demo-16"
-    assert second_snapshot.dataset_slug == "city-demo-16"
+    assert first_snapshot.dataset_slug == "phase8-demo14-boxmot-baseline"
+    assert second_snapshot.dataset_slug == "phase8-demo14-boxmot-baseline"
     assert first_snapshot.latest_batch_sequence == 1
     assert second_snapshot.latest_batch_sequence == 1
     assert first_snapshot.latest_frame_timestamp == datetime(2026, 3, 30, 8, 0, 0, 40000, tzinfo=UTC)
@@ -268,6 +269,74 @@ def test_simulated_edge_sessions_replay_through_authenticated_ingest_api_with_sh
         segment.start_timestamp <= second_rows[0].absolute_timestamp <= segment.end_timestamp
         for segment in second_segments
     )
+
+
+def test_manifest_mapped_file_sessions_replay_results_through_runtime(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    manifest_path = write_manifest(tmp_path / "result-dataset")
+    monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
+    monkeypatch.setenv("CITYMOT_RESULT_REPLAY_TICK_SECONDS", "0.01")
+    monkeypatch.setenv("CITYMOT_RESULT_REPLAY_BATCH_SIZE", "1")
+    get_settings.cache_clear()
+    install_local_publisher(monkeypatch)
+
+    class EndlessFrameLoader:
+        def __init__(self, source: str) -> None:
+            self.source = source
+
+        def __iter__(self):
+            while True:
+                yield make_frame()
+
+    monkeypatch.setattr(device_adapters, "LazyDataLoader", EndlessFrameLoader)
+    video_file = tmp_path / "demo-01-source.mp4"
+    video_file.write_bytes(b"fake-video")
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="result-node", name="Result Node", node_type="single_machine")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri=str(video_file),
+        )
+        session.add_all([edge_node, camera])
+        session.commit()
+        camera_id = camera.id
+
+        stream_session = start_stream_session(session, camera_id)
+        session.refresh(stream_session)
+
+        assert stream_session.analysis_state == "ready_with_overlay"
+        assert stream_session.analysis_origin == "replay_dataset"
+
+        rows = wait_for_frame_results(camera_id, expected_count=1)
+        snapshot = wait_for_result_snapshot(
+            camera_id,
+            lambda current: current is not None and (current.latest_batch_sequence or 0) >= 1,
+        )
+        session.expire_all()
+        refreshed_session = session.get(StreamSession, stream_session.id)
+        assert refreshed_session is not None
+        refreshed_binding = resolve_stream_analysis_binding(session, stream_session=refreshed_session)
+
+        stop_stream_session(session, camera_id)
+
+    assert rows[0].source_frame_index == 1
+    assert rows[0].absolute_timestamp.replace(tzinfo=UTC) == datetime(2026, 3, 30, 8, 0, 0, 40000, tzinfo=UTC)
+    assert rows[0].alignment_status == "aligned"
+    assert refreshed_session.analysis_origin == "replay_dataset"
+    assert refreshed_binding.analysis_origin == "replay_dataset"
+    assert refreshed_binding.analysis_state == "ready_with_overlay"
+    assert snapshot.dataset_slug == "phase8-demo14-boxmot-baseline"
+    assert snapshot.latest_batch_sequence == 1
+    assert snapshot.latest_frame_timestamp == datetime(2026, 3, 30, 8, 0, 0, 40000, tzinfo=UTC)
+    assert snapshot.alignment_warning_count == 0
 
 
 def test_malformed_result_file_degrades_only_affected_channel(
@@ -326,7 +395,7 @@ def test_malformed_result_file_degrades_only_affected_channel(
         stop_stream_session(session, camera_two.id)
 
     assert len(good_rows) == 1
-    assert bad_snapshot.dataset_slug == "city-demo-16"
+    assert bad_snapshot.dataset_slug == "phase8-demo14-boxmot-baseline"
     assert bad_snapshot.publisher_active is False
     assert bad_snapshot.last_publish_error is not None
     assert "json" in bad_snapshot.last_publish_error.lower()
@@ -534,11 +603,85 @@ def test_replayer_duplicate_resend_is_idempotent_after_restart_through_publisher
         rows = session.scalars(select(FrameResult).where(FrameResult.camera_id == camera_id)).all()
 
     assert len(rows) == 1
-    assert initial_snapshot.dataset_slug == "city-demo-16"
+    assert initial_snapshot.dataset_slug == "phase8-demo14-boxmot-baseline"
     assert initial_snapshot.latest_batch_sequence == 1
-    assert duplicate_snapshot.dataset_slug == "city-demo-16"
+    assert duplicate_snapshot.dataset_slug == "phase8-demo14-boxmot-baseline"
     assert duplicate_snapshot.latest_batch_sequence == 1
     assert duplicate_snapshot.latest_duplicate_delivery_count == 1
+
+
+def test_replayer_loops_after_completion_and_keeps_timestamps_moving_forward(
+    configured_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    del configured_db
+    manifest_path = write_manifest(tmp_path / "result-dataset")
+    monkeypatch.setenv("CITYMOT_RESULT_MANIFEST_PATH", str(manifest_path))
+    get_settings.cache_clear()
+    publisher = build_result_ingest_publisher(
+        app=create_app(),
+        api_base_url="http://testserver/api/v1",
+        edge_ingest_token="phase5-edge-token",
+    )
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="result-node", name="Result Node", node_type="simulated_edge")
+        camera = Camera(
+            slug="demo-01",
+            name="Demo Camera 01",
+            edge_node=edge_node,
+            source_type="simulated_edge",
+            source_uri="videos/demo-01.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={
+                "source_type": "simulated_edge",
+                "resolved_uri": "videos/demo-01.mp4",
+                "health_state": "healthy",
+                "last_error": None,
+            },
+        )
+        session.add_all([edge_node, camera, stream_session])
+        session.commit()
+        camera_id = camera.id
+        stream_session_id = stream_session.id
+
+    replayer = StructuredResultReplayer(
+        manifest_path=manifest_path,
+        camera_id=camera_id,
+        camera_slug="demo-01",
+        stream_session_id=stream_session_id,
+        batch_size=1,
+        replay_tick_seconds=0.01,
+        publisher=publisher,
+        coordinator=ReplayDatasetCoordinator(),
+    )
+    first_snapshot = replayer.publish_due(datetime.now(UTC) + timedelta(seconds=60))
+    second_snapshot = replayer.publish_due(datetime.now(UTC) + timedelta(seconds=60))
+    third_snapshot = replayer.publish_due(datetime.now(UTC) + timedelta(seconds=60))
+    replayer.close()
+    publisher.close()
+
+    with SessionLocal() as session:
+        rows = session.scalars(
+            select(FrameResult)
+            .where(FrameResult.camera_id == camera_id)
+            .order_by(FrameResult.absolute_timestamp.asc(), FrameResult.id.asc())
+        ).all()
+
+    assert len(rows) == 3
+    assert [row.source_frame_index for row in rows] == [1, 2, 1]
+    assert rows[2].absolute_timestamp.replace(tzinfo=UTC) > rows[1].absolute_timestamp.replace(tzinfo=UTC)
+    assert first_snapshot.latest_batch_sequence == 1
+    assert second_snapshot.latest_batch_sequence == 2
+    assert third_snapshot.latest_batch_sequence == 3
+    assert third_snapshot.replay_state == "running"
 
 
 def test_publisher_supports_multiple_publish_batch_calls_over_real_http(
@@ -559,7 +702,7 @@ def test_publisher_supports_multiple_publish_batch_calls_over_real_http(
                     "stream_session_id": 1,
                     "result_version_id": 1,
                     "result_version_slug": "realtime",
-                    "dataset_slug": "city-demo-16",
+                    "dataset_slug": "phase8-demo14-boxmot-baseline",
                     "batch_sequence": Handler.request_count,
                     "status": "accepted",
                     "duplicate_frame_count": 0,
@@ -593,7 +736,7 @@ def test_publisher_supports_multiple_publish_batch_calls_over_real_http(
                 camera_id=1,
                 camera_slug="demo-01",
                 stream_session_id=1,
-                dataset_slug="city-demo-16",
+                dataset_slug="phase8-demo14-boxmot-baseline",
                 dataset_started_at=datetime(2026, 3, 30, 8, 0, tzinfo=UTC),
                 result_source_type="realtime",
                 batch_sequence=1,
@@ -614,7 +757,7 @@ def test_publisher_supports_multiple_publish_batch_calls_over_real_http(
                 camera_id=1,
                 camera_slug="demo-01",
                 stream_session_id=1,
-                dataset_slug="city-demo-16",
+                dataset_slug="phase8-demo14-boxmot-baseline",
                 dataset_started_at=datetime(2026, 3, 30, 8, 0, tzinfo=UTC),
                 result_source_type="realtime",
                 batch_sequence=2,

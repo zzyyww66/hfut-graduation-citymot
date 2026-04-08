@@ -30,6 +30,11 @@ import type {
   RecordingGap,
   RecordingSegment,
 } from "../recordings/types";
+import {
+  findDemoDatasetChannel,
+  getDemoDatasetDiagnostics,
+} from "../system/demoDatasetApi";
+import type { DemoDatasetDiagnostics } from "../system/demoDatasetApi";
 
 type DevicesPageProps = {
   accessToken: string;
@@ -208,6 +213,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   const [recordingQueryError, setRecordingQueryError] = useState<string | null>(null);
   const [recordingQueryLatestError, setRecordingQueryLatestError] = useState<string | null>(null);
   const [isRecordingQueryLoading, setIsRecordingQueryLoading] = useState(false);
+  const [demoDatasetDiagnostics, setDemoDatasetDiagnostics] = useState<DemoDatasetDiagnostics | null>(null);
   const selectedRecordingCameraIdRef = useRef<number | null>(null);
   const autoLoadedRecordingKeyRef = useRef<string | null>(null);
   const recordingStatusRequestIdRef = useRef(0);
@@ -363,6 +369,32 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
   useEffect(() => {
     setIsLoading(true);
     void loadSnapshot();
+  }, [accessToken]);
+
+  useEffect(() => {
+    let isCurrent = true;
+    setDemoDatasetDiagnostics(null);
+
+    async function loadDemoDatasetDiagnostics() {
+      try {
+        const nextDiagnostics = await getDemoDatasetDiagnostics(accessToken);
+        if (!isCurrent) {
+          return;
+        }
+        setDemoDatasetDiagnostics(nextDiagnostics);
+      } catch {
+        if (!isCurrent) {
+          return;
+        }
+        setDemoDatasetDiagnostics(null);
+      }
+    }
+
+    void loadDemoDatasetDiagnostics();
+
+    return () => {
+      isCurrent = false;
+    };
   }, [accessToken]);
 
   useEffect(() => {
@@ -1058,6 +1090,14 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               const analysisFailureReason = formatOptionalStatusText(
                 currentSession?.analysis_failure_reason,
               );
+              const demoDatasetChannel = findDemoDatasetChannel(
+                demoDatasetDiagnostics,
+                camera.slug,
+              );
+              const replaySourceLabel =
+                demoDatasetChannel === null || demoDatasetDiagnostics === null
+                  ? null
+                  : `Replay dataset ${demoDatasetDiagnostics.dataset_slug}`;
               const edgeNodeName =
                 camera.edge_node_id === null
                   ? "Unassigned"
@@ -1094,6 +1134,22 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                       <dt>Runtime source</dt>
                       <dd>{runtimeSource}</dd>
                     </div>
+                    {replaySourceLabel === null ? null : (
+                      <div>
+                        <dt>Replay source</dt>
+                        <dd>{replaySourceLabel}</dd>
+                      </div>
+                    )}
+                    {demoDatasetChannel === null ? null : (
+                      <div>
+                        <dt>Replay result</dt>
+                        <dd>
+                          {demoDatasetChannel.result_jsonl_exists
+                            ? "JSONL available"
+                            : "JSONL missing"}
+                        </dd>
+                      </div>
+                    )}
                     <div>
                       <dt>Health</dt>
                       <dd>{healthState}</dd>

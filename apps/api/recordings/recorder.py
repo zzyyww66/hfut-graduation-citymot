@@ -31,12 +31,22 @@ class RecorderDescriptor:
     segment_duration_seconds: int
     retention_days: int
     database_url: str
+    enabled: bool = True
 
 
 class SegmentRecorder:
     def __init__(self, descriptor: RecorderDescriptor) -> None:
         self.descriptor = descriptor
         self._current_segment_id: int | None = None
+        self._segment_started_at: datetime | None = None
+        self._segment_dir: Path | None = None
+        self._frame_count = 0
+        self._latest_finalized_at: datetime | None = None
+
+        if not descriptor.enabled:
+            self._segment_index = 0
+            return
+
         reconcile_stale_recording_segments(
             descriptor.database_url,
             camera_id=descriptor.camera_id,
@@ -48,10 +58,6 @@ class SegmentRecorder:
             camera_id=descriptor.camera_id,
             stream_session_id=descriptor.stream_session_id,
         )
-        self._segment_started_at: datetime | None = None
-        self._segment_dir: Path | None = None
-        self._frame_count = 0
-        self._latest_finalized_at: datetime | None = None
 
     def has_frames(self) -> bool:
         return self._frame_count > 0
@@ -68,6 +74,8 @@ class SegmentRecorder:
         return self._latest_finalized_at
 
     def prepare_for_capture(self, captured_at: datetime) -> None:
+        if not self.descriptor.enabled:
+            return
         if self.descriptor.source_type == "rtsp":
             return
         if self._current_segment_id is None or self._segment_started_at is None:
@@ -92,6 +100,8 @@ class SegmentRecorder:
         self._segment_index += 1
 
     def append_frame(self, frame: np.ndarray, *, captured_at: datetime) -> None:
+        if not self.descriptor.enabled:
+            return
         self.prepare_for_capture(captured_at)
         if self.descriptor.source_type == "rtsp":
             return
@@ -123,6 +133,8 @@ class SegmentRecorder:
         finished_at: datetime | None = None,
         last_error: str | None = None,
     ) -> None:
+        if not self.descriptor.enabled:
+            return
         if self._current_segment_id is None or self._segment_started_at is None or self._segment_dir is None:
             return
 

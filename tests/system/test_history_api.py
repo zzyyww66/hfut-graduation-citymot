@@ -18,6 +18,7 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, inspect, select
 
+from apps.api.analysis.binding_service import sync_stream_session_analysis_binding
 from apps.api.db.models import AnalysisJob, AnalysisResultVersion, Camera, HistoryExportAsset, HistoryExportJob, RecordingSegment, StreamSession, User
 from apps.api.db.session import SessionLocal
 from apps.api.history import HISTORY_MEDIA_PROFILES
@@ -71,6 +72,29 @@ def restore_session_local_bind() -> None:
 
 def _format_api_datetime(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
+
+
+def _set_analysis_binding_state(
+    session,
+    *,
+    stream_session: StreamSession,
+    analysis_state: str,
+    analysis_origin: str | None,
+    active_result_version_id: int | None,
+    active_analysis_job_id: int | None,
+    analysis_failure_stage: str | None,
+    analysis_failure_reason: str | None,
+) -> None:
+    sync_stream_session_analysis_binding(
+        session,
+        stream_session=stream_session,
+        active_result_version_id=active_result_version_id,
+        active_analysis_job_id=active_analysis_job_id,
+        binding_source=analysis_origin,
+        binding_status=analysis_state,
+        failure_stage=analysis_failure_stage,
+        failure_reason=analysis_failure_reason,
+    )
 
 
 def _issue_history_media_ticket(
@@ -822,6 +846,60 @@ def test_history_workspace_defaults_to_active_monitoring_result_version_when_req
     active_option = next(version for version in body["available_result_versions"] if version["id"] == realtime_result_version_id)
     assert active_option["selected"] is True
     assert active_option["is_active_monitoring_version"] is True
+
+
+def test_history_workspace_prefers_binding_over_stale_legacy_active_result_version(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    realtime_result_version_id = seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        camera_slug = camera.slug
+
+    stale_result_version_id = _ingest_history_results(
+        client,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        camera_slug=camera_slug,
+        batch_sequence=12,
+        result_source_type="offline_reanalysis",
+        result_version_slug="history-stale-selection",
+        frame_timestamps_ms=(16000, 18000),
+    )
+
+    with SessionLocal() as session:
+        active_session = session.get(StreamSession, stream_session_id)
+        assert active_session is not None
+        _set_analysis_binding_state(
+            session,
+            stream_session=active_session,
+            analysis_state="ready_with_overlay",
+            analysis_origin="realtime",
+            active_result_version_id=realtime_result_version_id,
+            active_analysis_job_id=None,
+            analysis_failure_stage=None,
+            analysis_failure_reason=None,
+        )
+        active_session.active_result_version_id = stale_result_version_id
+        active_session.analysis_origin = "auto_startup"
+        session.commit()
+
+    response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params=[("camera_ids", str(camera_id))],
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["selection"]["result_version_id"] == realtime_result_version_id
+    assert body["selected_result_version"]["id"] == realtime_result_version_id
+    assert body["detail_summary"]["active_monitoring_result_version_id"] == realtime_result_version_id
+    assert body["detail_summary"]["active_monitoring_result_origin"] == "realtime"
 
 
 def test_history_workspace_explicit_result_version_preserves_manual_selection_and_reports_active_monitoring_result_version(

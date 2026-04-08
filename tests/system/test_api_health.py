@@ -52,7 +52,7 @@ def test_meta_endpoint_returns_current_phase_navigation():
         "demo_dataset": {
             "dataset": "user_provided_multi_camera",
             "mode": "simulated_edge",
-            "channel_count": 16,
+            "channel_count": 14,
             "camera_ids": [
                 "demo-01",
                 "demo-02",
@@ -68,8 +68,6 @@ def test_meta_endpoint_returns_current_phase_navigation():
                 "demo-12",
                 "demo-13",
                 "demo-14",
-                "demo-15",
-                "demo-16",
             ],
             "video_root_policy": "runtime-configured",
         },

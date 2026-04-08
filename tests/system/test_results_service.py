@@ -9,10 +9,15 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 
 from apps.api.analysis import demo_cache as analysis_demo_cache
+from apps.api.analysis.binding_service import (
+    resolve_stream_analysis_binding,
+    sync_stream_session_analysis_binding,
+    upsert_stream_analysis_binding,
+)
 from apps.api.db.models import (
     AnalysisJob,
     AnalysisJobRun,
@@ -105,12 +110,64 @@ def seed_runtime_objects() -> tuple[int, int]:
         return camera.id, stream_session.id
 
 
+def seed_runtime_objects_for_camera(
+    *,
+    slug: str,
+    name: str,
+) -> tuple[int, int]:
+    with SessionLocal() as session:
+        edge_node = session.scalar(select(EdgeNode).where(EdgeNode.slug == "demo-node"))
+        if edge_node is None:
+            edge_node = EdgeNode(slug="demo-node", name="Demo Node", node_type="simulated_edge")
+            session.add(edge_node)
+            session.flush()
+
+        camera = Camera(
+            slug=slug,
+            name=name,
+            edge_node=edge_node,
+            source_type="simulated_edge",
+            source_uri=f"{slug}.mp4",
+        )
+        stream_session = StreamSession(
+            camera=camera,
+            status="running",
+            health_state="healthy",
+            reconnect_backoff_seconds=5,
+            normalized_source={
+                "source_type": "simulated_edge",
+                "resolved_uri": f"videos/{slug}.mp4",
+                "health_state": "healthy",
+                "last_error": None,
+            },
+        )
+        recording_segment = RecordingSegment(
+            camera=camera,
+            stream_session=stream_session,
+            segment_index=0,
+            start_timestamp=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            end_timestamp=datetime(2026, 3, 30, 8, 31, tzinfo=UTC),
+            local_path=f"runtime/recordings/{slug}/segment-000000",
+            container="jpeg_sequence",
+            codec="jpeg",
+            fps=25.0,
+            frame_count=25,
+            duration_seconds=1.0,
+            status="finalized",
+            integrity_flag="ok",
+        )
+        session.add_all([camera, stream_session, recording_segment])
+        session.commit()
+        return camera.id, stream_session.id
+
+
 def build_payload(
     camera_id: int,
     stream_session_id: int,
     *,
     result_source_type: str = "realtime",
     result_version_slug: str = "realtime",
+    rebind_live_realtime_overlay: bool = True,
     batch_sequence: int = 1,
     dataset_started_at: datetime | None = None,
     frames: list[ResultFrameIngest] | None = None,
@@ -119,10 +176,11 @@ def build_payload(
         camera_id=camera_id,
         camera_slug="demo-01",
         stream_session_id=stream_session_id,
-        dataset_slug="city-demo-16",
+        dataset_slug="phase8-demo14-boxmot-baseline",
         dataset_started_at=dataset_started_at or datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
         result_source_type=result_source_type,
         result_version_slug=result_version_slug,
+        rebind_live_realtime_overlay=rebind_live_realtime_overlay,
         channel_offset_ms=0,
         batch_sequence=batch_sequence,
         frames=frames
@@ -207,7 +265,7 @@ def test_partially_retried_frames_are_safe_noops_at_record_level(configured_db: 
         camera_id=camera_id,
         camera_slug="demo-01",
         stream_session_id=stream_session_id,
-        dataset_slug="city-demo-16",
+        dataset_slug="phase8-demo14-boxmot-baseline",
         dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
         result_source_type="realtime",
         result_version_slug="realtime",
@@ -237,7 +295,7 @@ def test_out_of_order_frame_timestamps_are_rejected_as_conflict(configured_db: s
         camera_id=camera_id,
         camera_slug="demo-01",
         stream_session_id=stream_session_id,
-        dataset_slug="city-demo-16",
+        dataset_slug="phase8-demo14-boxmot-baseline",
         dataset_started_at=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
         result_source_type="realtime",
         result_version_slug="realtime",
@@ -252,6 +310,175 @@ def test_out_of_order_frame_timestamps_are_rejected_as_conflict(configured_db: s
     with SessionLocal() as session:
         with pytest.raises(results_service.ResultIngestConflictError, match="out of order"):
             results_service.ingest_result_batch(session, payload)
+
+
+def test_list_camera_latest_frame_summaries_batches_frame_and_track_queries(
+    configured_db: str,
+) -> None:
+    del configured_db
+    seeded_targets = [
+        ("demo-01", "Demo 01"),
+        ("demo-02", "Demo 02"),
+        ("demo-03", "Demo 03"),
+    ]
+    camera_targets = [
+        seed_runtime_objects_for_camera(slug=slug, name=name)
+        for slug, name in seeded_targets
+    ]
+
+    result_version_ids_by_camera: dict[int, int] = {}
+    for index, ((slug, _name), (camera_id, stream_session_id)) in enumerate(zip(seeded_targets, camera_targets, strict=True), start=1):
+        with SessionLocal() as session:
+            ack = results_service.ingest_result_batch(
+                session,
+                build_payload(
+                    camera_id,
+                    stream_session_id,
+                ).model_copy(
+                    update={
+                        "camera_slug": slug,
+                        "result_version_slug": f"realtime-{slug}",
+                        "batch_sequence": index,
+                    }
+                ),
+            )
+            assert ack.result_version_id is not None
+            result_version_ids_by_camera[camera_id] = int(ack.result_version_id)
+
+    observed_query_count = 0
+
+    def before_cursor_execute(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        nonlocal observed_query_count
+        normalized = " ".join(statement.lower().split())
+        if " from frame_results " in f" {normalized} " or " from track_observations " in f" {normalized} ":
+            observed_query_count += 1
+
+    camera_ids = [camera_id for camera_id, _stream_session_id in camera_targets]
+    with SessionLocal() as session:
+        bind = session.get_bind()
+        assert bind is not None
+        event.listen(bind, "before_cursor_execute", before_cursor_execute)
+        try:
+            summaries = results_service.list_camera_latest_frame_summaries(
+                session,
+                camera_ids,
+                result_version_ids_by_camera=result_version_ids_by_camera,
+            )
+        finally:
+            event.remove(bind, "before_cursor_execute", before_cursor_execute)
+
+    assert set(summaries) == set(camera_ids)
+    assert all(summary["latest_detection_count"] == 1 for summary in summaries.values())
+    assert all(summary["latest_track_count"] == 1 for summary in summaries.values())
+    assert observed_query_count <= 2
+
+
+def test_list_camera_result_statuses_batches_batch_frame_and_version_queries(
+    configured_db: str,
+) -> None:
+    del configured_db
+    seeded_targets = [
+        ("demo-01", "Demo 01"),
+        ("demo-02", "Demo 02"),
+        ("demo-03", "Demo 03"),
+    ]
+    camera_targets = [
+        seed_runtime_objects_for_camera(slug=slug, name=name)
+        for slug, name in seeded_targets
+    ]
+    camera_ids_by_slug = {
+        slug: camera_id
+        for (slug, _name), (camera_id, _stream_session_id) in zip(seeded_targets, camera_targets, strict=True)
+    }
+
+    result_version_ids_by_camera: dict[int, int] = {}
+    runtime_snapshots: dict[int, RuntimeSnapshot] = {}
+    for index, ((slug, _name), (camera_id, stream_session_id)) in enumerate(
+        zip(seeded_targets, camera_targets, strict=True),
+        start=1,
+    ):
+        payload = build_payload(
+            camera_id,
+            stream_session_id,
+        ).model_copy(
+            update={
+                "camera_slug": slug,
+                "dataset_slug": f"persisted-{slug}",
+                "result_version_slug": f"realtime-{slug}",
+                "batch_sequence": index,
+            }
+        )
+        with SessionLocal() as session:
+            ack = results_service.ingest_result_batch(session, payload)
+            assert ack.result_version_id is not None
+            result_version_ids_by_camera[camera_id] = int(ack.result_version_id)
+            if index == 1:
+                duplicate_ack = results_service.ingest_result_batch(session, payload)
+                assert duplicate_ack.status == "duplicate_ignored"
+        runtime_snapshots[camera_id] = RuntimeSnapshot(
+            dataset_slug=f"runtime-{slug}",
+            replay_state="running",
+            publisher_active=True,
+        )
+
+    observed_query_count = 0
+
+    def before_cursor_execute(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        nonlocal observed_query_count
+        normalized = " ".join(statement.lower().split())
+        tracked_tables = (
+            " result_ingest_batches ",
+            " frame_results ",
+            " analysis_result_versions ",
+        )
+        if any(table_name in f" {normalized} " for table_name in tracked_tables):
+            observed_query_count += 1
+
+    camera_ids = [camera_id for camera_id, _stream_session_id in camera_targets]
+    with SessionLocal() as session:
+        bind = session.get_bind()
+        assert bind is not None
+        event.listen(bind, "before_cursor_execute", before_cursor_execute)
+        try:
+            statuses = results_service.list_camera_result_statuses(
+                session,
+                camera_ids,
+                runtime_snapshots,
+                result_version_ids_by_camera=result_version_ids_by_camera,
+            )
+        finally:
+            event.remove(bind, "before_cursor_execute", before_cursor_execute)
+
+    statuses_by_camera = {status.camera_id: status for status in statuses}
+    assert set(statuses_by_camera) == set(camera_ids)
+    for slug, _name in seeded_targets:
+        camera_id = camera_ids_by_slug[slug]
+        status = statuses_by_camera[camera_id]
+        assert status.dataset_slug == f"runtime-{slug}"
+        assert status.result_version_id == result_version_ids_by_camera[camera_id]
+        assert status.result_version_slug == f"realtime-{slug}"
+        assert status.last_successful_ingest_at is not None
+        assert status.latest_frame_timestamp is not None
+        assert status.latest_alignment_warning_count == 0
+        assert status.alignment_warning_count_total == 0
+
+    assert statuses_by_camera[camera_ids[0]].duplicate_delivery_count_total == 1
+    assert all(statuses_by_camera[camera_id].duplicate_delivery_count_total == 0 for camera_id in camera_ids[1:])
+    assert observed_query_count <= 5
 
 
 def test_new_frames_earlier_than_persisted_timeline_are_rejected_as_conflict(configured_db: str) -> None:
@@ -602,6 +829,7 @@ def mark_processing_job_succeeded(seeded_job: SeededProcessingJob) -> None:
 def ingest_processing_job_result_coverage(
     seeded_job: SeededProcessingJob,
     *,
+    rebind_live_realtime_overlay: bool = True,
     dataset_started_at: datetime | None = None,
 ) -> None:
     with SessionLocal() as session:
@@ -615,6 +843,7 @@ def ingest_processing_job_result_coverage(
                 dataset_started_at=dataset_started_at or datetime(2026, 4, 4, 8, 0, tzinfo=UTC),
                 result_source_type="realtime",
                 result_version_slug=seeded_job.target_result_version_slug,
+                rebind_live_realtime_overlay=rebind_live_realtime_overlay,
                 channel_offset_ms=0,
                 batch_sequence=1,
                 frames=[
@@ -644,6 +873,61 @@ def ingest_processing_job_result_coverage(
         )
 
 
+def test_auto_startup_ingest_does_not_rebind_starting_analysis_when_live_rebind_disabled(
+    configured_db: str,
+) -> None:
+    del configured_db
+    seeded_job = seed_processing_job(camera_slug="worker-auto-startup-no-rebind-cam", session_suffix="41")
+
+    ingest_processing_job_result_coverage(
+        seeded_job,
+        rebind_live_realtime_overlay=False,
+    )
+
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, seeded_job.stream_session_id)
+        assert stream_session is not None
+        assert stream_session.analysis_state == "starting_analysis"
+        assert stream_session.analysis_origin == "auto_startup"
+        assert stream_session.active_analysis_job_id == seeded_job.job_id
+        assert stream_session.active_result_version_id == seeded_job.target_result_version_id
+        assert stream_session.analysis_failure_stage == "bootstrap"
+        assert stream_session.analysis_failure_reason == "stale bootstrap error"
+
+
+def test_auto_startup_failed_terminal_after_partial_ingest_stays_on_auto_startup_binding_when_live_rebind_disabled(
+    configured_db: str,
+) -> None:
+    del configured_db
+    seeded_job = seed_processing_job(camera_slug="worker-auto-startup-terminal-cam", session_suffix="42")
+
+    ingest_processing_job_result_coverage(
+        seeded_job,
+        rebind_live_realtime_overlay=False,
+    )
+
+    assert (
+        analysis_worker._mark_job_terminal(
+            lease=seeded_job.lease,
+            status="failed",
+            failure_reason="history media provider unavailable",
+            failure_stage="runner_preparation",
+            activate_target_version=False,
+        )
+        is True
+    )
+
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, seeded_job.stream_session_id)
+        assert stream_session is not None
+        assert stream_session.analysis_state == "video_only_degraded"
+        assert stream_session.analysis_origin == "auto_startup"
+        assert stream_session.active_analysis_job_id is None
+        assert stream_session.active_result_version_id == seeded_job.target_result_version_id
+        assert stream_session.analysis_failure_stage == "runner_preparation"
+        assert stream_session.analysis_failure_reason == "history media provider unavailable"
+
+
 def test_result_status_and_overlay_queries_include_version_last_ingest_and_duplicate_counters(
     configured_db: str,
 ) -> None:
@@ -658,7 +942,7 @@ def test_result_status_and_overlay_queries_include_version_last_ingest_and_dupli
             [camera_id],
             {
                 camera_id: RuntimeSnapshot(
-                    dataset_slug="city-demo-16",
+                    dataset_slug="phase8-demo14-boxmot-baseline",
                     replay_state="running",
                     publisher_active=True,
                     last_publish_error="latest runtime warning",
@@ -711,7 +995,7 @@ def test_result_status_does_not_double_count_runtime_alignment_warning_snapshot(
             [camera_id],
             {
                 camera_id: RuntimeSnapshot(
-                    dataset_slug="city-demo-16",
+                    dataset_slug="phase8-demo14-boxmot-baseline",
                     replay_state="running",
                     publisher_active=True,
                     alignment_warning_count=acknowledged.alignment_warning_count,
@@ -925,10 +1209,10 @@ def test_query_realtime_overlay_uses_active_stream_session_result_version(config
                 camera_id=camera.id,
                 camera_slug=camera.slug,
                 stream_session_id=stream_session.id,
-                dataset_slug="city-demo-16",
+                dataset_slug="phase8-demo14-boxmot-baseline",
                 dataset_started_at=frame_timestamp,
                 result_source_type="realtime",
-                result_version_slug=canonical_version.slug,
+                result_version_slug=active_version.slug,
                 channel_offset_ms=0,
                 batch_sequence=1,
                 frames=[
@@ -936,7 +1220,7 @@ def test_query_realtime_overlay_uses_active_stream_session_result_version(config
                         frame_index=1,
                         frame_timestamp_ms=0,
                         detections=[],
-                        tracks=[ResultTrackIngest(track_id=7, bbox=[10, 20, 30, 40], score=0.88, class_id=0)],
+                        tracks=[ResultTrackIngest(track_id=77, bbox=[11, 21, 31, 41], score=0.93, class_id=0)],
                         track_points=[],
                         events=[],
                     )
@@ -949,10 +1233,10 @@ def test_query_realtime_overlay_uses_active_stream_session_result_version(config
                 camera_id=camera.id,
                 camera_slug=camera.slug,
                 stream_session_id=stream_session.id,
-                dataset_slug="city-demo-16",
+                dataset_slug="phase8-demo14-boxmot-baseline",
                 dataset_started_at=frame_timestamp,
                 result_source_type="realtime",
-                result_version_slug=active_version.slug,
+                result_version_slug=canonical_version.slug,
                 channel_offset_ms=0,
                 batch_sequence=1,
                 frames=[
@@ -960,7 +1244,7 @@ def test_query_realtime_overlay_uses_active_stream_session_result_version(config
                         frame_index=1,
                         frame_timestamp_ms=0,
                         detections=[],
-                        tracks=[ResultTrackIngest(track_id=77, bbox=[11, 21, 31, 41], score=0.93, class_id=0)],
+                        tracks=[ResultTrackIngest(track_id=7, bbox=[10, 20, 30, 40], score=0.88, class_id=0)],
                         track_points=[],
                         events=[],
                     )
@@ -981,7 +1265,89 @@ def test_query_realtime_overlay_uses_active_stream_session_result_version(config
     assert overlay.frames[0].tracks[0].track_id == 77
 
 
-def test_realtime_ingest_recovers_failed_auto_startup_binding_to_live_overlay_version(
+def test_query_camera_result_overlay_defaults_to_canonical_realtime_even_when_binding_points_elsewhere(
+    configured_db: str,
+) -> None:
+    del configured_db
+    camera_id, stream_session_id = seed_runtime_objects()
+
+    with SessionLocal() as session:
+        stream_session = session.get(StreamSession, stream_session_id)
+        canonical_version = session.scalar(
+            select(AnalysisResultVersion).where(AnalysisResultVersion.slug == "realtime")
+        )
+        alternate_version = AnalysisResultVersion(
+            slug="realtime-overlay-alt",
+            source_type="realtime",
+            display_name="Realtime Overlay Alt",
+            is_active=True,
+        )
+        assert stream_session is not None
+        assert canonical_version is not None
+        session.add(alternate_version)
+        session.flush()
+
+        results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=40,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=7, bbox=[10, 20, 30, 40], score=0.88, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        results_service.ingest_result_batch(
+            session,
+            build_payload(
+                camera_id,
+                stream_session_id,
+                result_version_slug=alternate_version.slug,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=40,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=77, bbox=[11, 21, 31, 41], score=0.93, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        upsert_stream_analysis_binding(
+            session,
+            stream_session_id=stream_session_id,
+            active_result_version_id=alternate_version.id,
+            active_analysis_job_id=None,
+            binding_source="auto_startup",
+            binding_status="ready_with_overlay",
+            failure_stage=None,
+            failure_reason=None,
+        )
+        session.flush()
+
+        overlay = results_service.query_camera_result_overlay(
+            session,
+            camera_id,
+            start=datetime(2026, 3, 30, 8, 30, tzinfo=UTC),
+            end=datetime(2026, 3, 30, 8, 31, tzinfo=UTC),
+        )
+
+    assert overlay.result_version_id == canonical_version.id
+    assert overlay.result_version_slug == canonical_version.slug
+    assert len(overlay.frames) == 1
+    assert overlay.frames[0].tracks[0].track_id == 7
+
+
+def test_realtime_ingest_keeps_failed_auto_startup_binding_when_live_results_arrive(
     configured_db: str,
 ) -> None:
     del configured_db
@@ -1061,15 +1427,342 @@ def test_realtime_ingest_recovers_failed_auto_startup_binding_to_live_overlay_ve
             end=frame_timestamp + timedelta(seconds=1),
         )
 
-    assert refreshed_session.analysis_state == "ready_with_overlay"
-    assert refreshed_session.analysis_origin == "realtime"
-    assert refreshed_session.active_result_version_id == canonical_version.id
-    assert refreshed_session.analysis_failure_stage is None
-    assert refreshed_session.analysis_failure_reason is None
-    assert overlay.result_version_id == canonical_version.id
-    assert overlay.result_version_slug == canonical_version.slug
+    assert refreshed_session.analysis_state == "video_only_degraded"
+    assert refreshed_session.analysis_origin == "auto_startup"
+    assert refreshed_session.active_result_version_id == failed_auto_startup_version.id
+    assert refreshed_session.analysis_failure_stage == "runner_preparation"
+    assert (
+        refreshed_session.analysis_failure_reason
+        == "History media provider did not resolve a stream session"
+    )
+    assert overlay.result_version_id == failed_auto_startup_version.id
+    assert overlay.result_version_slug == failed_auto_startup_version.slug
+    assert len(overlay.frames) == 0
+
+
+def test_realtime_ingest_keeps_existing_binding_owner_and_failure_state_even_when_live_rebind_is_requested(
+    configured_db: str,
+) -> None:
+    del configured_db
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="binding-owner-node", name="Binding Owner Node", node_type="single_machine")
+        camera = Camera(
+            slug="binding-owner-cam-01",
+            name="Binding Owner Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="video.mp4",
+        )
+        canonical_version = session.scalar(
+            select(AnalysisResultVersion).where(AnalysisResultVersion.slug == "realtime")
+        )
+        assert canonical_version is not None
+        canonical_version_id = canonical_version.id
+        session.add_all([edge_node, camera])
+        session.flush()
+
+        stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=1,
+            normalized_source={"resolved_uri": "video.mp4"},
+        )
+        session.add(stream_session)
+        session.flush()
+
+        sync_stream_session_analysis_binding(
+            session,
+            stream_session=stream_session,
+            active_result_version_id=canonical_version.id,
+            active_analysis_job_id=None,
+            binding_source="auto_startup",
+            binding_status="video_only_degraded",
+            failure_stage="runner_preparation",
+            failure_reason="history media provider unavailable",
+        )
+        session.flush()
+
+        frame_timestamp = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
+        results_service.ingest_result_batch(
+            session,
+            ResultIngestBatchCreate(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                stream_session_id=stream_session.id,
+                dataset_slug="city-demo-binding-owner",
+                dataset_started_at=frame_timestamp,
+                result_source_type="realtime",
+                result_version_slug=canonical_version.slug,
+                rebind_live_realtime_overlay=True,
+                channel_offset_ms=0,
+                batch_sequence=1,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=0,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=101, bbox=[11, 21, 31, 41], score=0.93, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        session.expire_all()
+        refreshed_session = session.get(StreamSession, stream_session.id)
+        assert refreshed_session is not None
+        refreshed_binding = resolve_stream_analysis_binding(session, stream_session=refreshed_session)
+
+    assert refreshed_session.analysis_state == "video_only_degraded"
+    assert refreshed_session.analysis_origin == "auto_startup"
+    assert refreshed_session.active_result_version_id == canonical_version_id
+    assert refreshed_session.analysis_failure_stage == "runner_preparation"
+    assert refreshed_session.analysis_failure_reason == "history media provider unavailable"
+    assert refreshed_binding.sourced_from_binding is True
+    assert refreshed_binding.analysis_state == "video_only_degraded"
+    assert refreshed_binding.analysis_origin == "auto_startup"
+    assert refreshed_binding.active_result_version_id == canonical_version_id
+    assert refreshed_binding.analysis_failure_stage == "runner_preparation"
+    assert refreshed_binding.analysis_failure_reason == "history media provider unavailable"
+
+
+def test_realtime_ingest_keeps_failed_auto_startup_binding_with_partial_coverage_when_live_results_arrive(
+    configured_db: str,
+) -> None:
+    del configured_db
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="recover-partial-node", name="Recover Partial Node", node_type="single_machine")
+        camera = Camera(
+            slug="recover-partial-cam-01",
+            name="Recover Partial Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="video.mp4",
+        )
+        canonical_version = session.scalar(
+            select(AnalysisResultVersion).where(AnalysisResultVersion.slug == "realtime")
+        )
+        assert canonical_version is not None
+        failed_auto_startup_version = AnalysisResultVersion(
+            slug="realtime-recover-partial-cam-01-session-1",
+            source_type="realtime",
+            display_name="Realtime Recover Partial Camera 01 Session 1",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, failed_auto_startup_version])
+        session.flush()
+
+        stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=1,
+            normalized_source={"resolved_uri": "video.mp4"},
+        )
+        session.add(stream_session)
+        session.flush()
+
+        sync_stream_session_analysis_binding(
+            session,
+            stream_session=stream_session,
+            active_result_version_id=failed_auto_startup_version.id,
+            active_analysis_job_id=None,
+            binding_source="auto_startup",
+            binding_status="video_only_degraded",
+            failure_stage="runner_preparation",
+            failure_reason="history media provider unavailable",
+        )
+        session.flush()
+
+        frame_timestamp = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
+        results_service.ingest_result_batch(
+            session,
+            ResultIngestBatchCreate(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                stream_session_id=stream_session.id,
+                dataset_slug="city-demo-recover-partial-auto-startup",
+                dataset_started_at=frame_timestamp,
+                result_source_type="realtime",
+                result_version_slug=failed_auto_startup_version.slug,
+                rebind_live_realtime_overlay=False,
+                channel_offset_ms=0,
+                batch_sequence=1,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=0,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=44, bbox=[9, 19, 29, 39], score=0.91, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        session.expire_all()
+        preserved_session = session.get(StreamSession, stream_session.id)
+        assert preserved_session is not None
+        preserved_binding = resolve_stream_analysis_binding(session, stream_session=preserved_session)
+        assert preserved_binding.analysis_origin == "auto_startup"
+        assert preserved_binding.analysis_state == "video_only_degraded"
+        assert preserved_binding.active_result_version_id == failed_auto_startup_version.id
+
+        results_service.ingest_result_batch(
+            session,
+            ResultIngestBatchCreate(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                stream_session_id=stream_session.id,
+                dataset_slug="city-demo-recover-partial-live",
+                dataset_started_at=frame_timestamp,
+                result_source_type="realtime",
+                result_version_slug=canonical_version.slug,
+                channel_offset_ms=0,
+                batch_sequence=2,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=0,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=99, bbox=[11, 21, 31, 41], score=0.93, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        session.expire_all()
+        refreshed_session = session.get(StreamSession, stream_session.id)
+        assert refreshed_session is not None
+        refreshed_binding = resolve_stream_analysis_binding(session, stream_session=refreshed_session)
+
+        overlay = query_realtime_overlay(
+            session,
+            camera_id=camera.id,
+            start=frame_timestamp - timedelta(seconds=1),
+            end=frame_timestamp + timedelta(seconds=1),
+        )
+
+    assert refreshed_session.analysis_state == "video_only_degraded"
+    assert refreshed_session.analysis_origin == "auto_startup"
+    assert refreshed_session.active_result_version_id == failed_auto_startup_version.id
+    assert refreshed_binding.sourced_from_binding is True
+    assert refreshed_binding.analysis_state == "video_only_degraded"
+    assert refreshed_binding.analysis_origin == "auto_startup"
+    assert refreshed_binding.active_result_version_id == failed_auto_startup_version.id
+    assert refreshed_binding.analysis_failure_stage == "runner_preparation"
+    assert refreshed_binding.analysis_failure_reason == "history media provider unavailable"
+    assert overlay.result_version_id == failed_auto_startup_version.id
+    assert overlay.result_version_slug == failed_auto_startup_version.slug
     assert len(overlay.frames) == 1
-    assert overlay.frames[0].tracks[0].track_id == 88
+    assert overlay.frames[0].tracks[0].track_id == 44
+
+
+def test_realtime_ingest_keeps_ready_but_empty_auto_startup_binding_when_live_results_arrive(
+    configured_db: str,
+) -> None:
+    del configured_db
+
+    with SessionLocal() as session:
+        edge_node = EdgeNode(slug="recover-empty-node", name="Recover Empty Node", node_type="single_machine")
+        camera = Camera(
+            slug="recover-empty-cam-01",
+            name="Recover Empty Camera 01",
+            edge_node=edge_node,
+            source_type="file",
+            source_uri="video.mp4",
+        )
+        canonical_version = session.scalar(
+            select(AnalysisResultVersion).where(AnalysisResultVersion.slug == "realtime")
+        )
+        empty_auto_startup_version = AnalysisResultVersion(
+            slug="realtime-recover-empty-cam-01-session-1",
+            source_type="realtime",
+            display_name="Realtime Recover Empty Camera 01 Session 1",
+            is_active=True,
+        )
+        session.add_all([edge_node, camera, empty_auto_startup_version])
+        session.flush()
+
+        stream_session = StreamSession(
+            camera_id=camera.id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=1,
+            normalized_source={"resolved_uri": "video.mp4"},
+        )
+        session.add(stream_session)
+        session.flush()
+        assert canonical_version is not None
+
+        sync_stream_session_analysis_binding(
+            session,
+            stream_session=stream_session,
+            active_result_version_id=empty_auto_startup_version.id,
+            active_analysis_job_id=None,
+            binding_source="auto_startup",
+            binding_status="ready_with_overlay",
+            failure_stage=None,
+            failure_reason=None,
+        )
+        session.flush()
+
+        frame_timestamp = datetime(2026, 3, 30, 8, 30, tzinfo=UTC)
+        results_service.ingest_result_batch(
+            session,
+            ResultIngestBatchCreate(
+                camera_id=camera.id,
+                camera_slug=camera.slug,
+                stream_session_id=stream_session.id,
+                dataset_slug="city-demo-recover-empty",
+                dataset_started_at=frame_timestamp,
+                result_source_type="realtime",
+                result_version_slug=canonical_version.slug,
+                channel_offset_ms=0,
+                batch_sequence=1,
+                frames=[
+                    ResultFrameIngest(
+                        frame_index=1,
+                        frame_timestamp_ms=0,
+                        detections=[],
+                        tracks=[ResultTrackIngest(track_id=99, bbox=[11, 21, 31, 41], score=0.93, class_id=0)],
+                        track_points=[],
+                        events=[],
+                    )
+                ],
+            ),
+        )
+        session.expire_all()
+        refreshed_session = session.get(StreamSession, stream_session.id)
+        assert refreshed_session is not None
+        refreshed_binding = resolve_stream_analysis_binding(session, stream_session=refreshed_session)
+
+        overlay = query_realtime_overlay(
+            session,
+            camera_id=camera.id,
+            start=frame_timestamp - timedelta(seconds=1),
+            end=frame_timestamp + timedelta(seconds=1),
+        )
+
+    assert refreshed_session.analysis_state == "ready_with_overlay"
+    assert refreshed_session.analysis_origin == "auto_startup"
+    assert refreshed_session.active_result_version_id == empty_auto_startup_version.id
+    assert refreshed_binding.sourced_from_binding is True
+    assert refreshed_binding.analysis_state == "ready_with_overlay"
+    assert refreshed_binding.analysis_origin == "auto_startup"
+    assert refreshed_binding.active_result_version_id == empty_auto_startup_version.id
+    assert refreshed_binding.analysis_failure_stage is None
+    assert refreshed_binding.analysis_failure_reason is None
+    assert overlay.result_version_id == empty_auto_startup_version.id
+    assert overlay.result_version_slug == empty_auto_startup_version.slug
+    assert len(overlay.frames) == 0
 
 
 def test_query_realtime_overlay_translates_wall_clock_window_for_live_replay(
@@ -1222,6 +1915,19 @@ def test_auto_startup_failure_does_not_clobber_live_realtime_overlay_binding(
         )
         assert realtime_version is not None
 
+        stream_session = session.get(StreamSession, seeded_job.stream_session_id)
+        assert stream_session is not None
+        sync_stream_session_analysis_binding(
+            session,
+            stream_session=stream_session,
+            active_result_version_id=realtime_version.id,
+            active_analysis_job_id=None,
+            binding_source="realtime",
+            binding_status="ready_with_overlay",
+            failure_stage=None,
+            failure_reason=None,
+        )
+        session.flush()
         results_service.ingest_result_batch(
             session,
             ResultIngestBatchCreate(
@@ -1246,6 +1952,7 @@ def test_auto_startup_failure_does_not_clobber_live_realtime_overlay_binding(
                 ],
             ),
         )
+        session.commit()
         session.expire_all()
         rebound_session = session.get(StreamSession, seeded_job.stream_session_id)
         assert rebound_session is not None

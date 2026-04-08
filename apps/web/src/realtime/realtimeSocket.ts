@@ -71,6 +71,7 @@ export async function connectRealtimeSocket({
   let socket = new webSocketFactory(url);
   let isStale = false;
   let isManuallyClosed = false;
+  let reconnectAttempt = 0;
 
   const updateStaleState = (nextIsStale: boolean) => {
     if (isStale === nextIsStale) {
@@ -86,10 +87,16 @@ export async function connectRealtimeSocket({
       return;
     }
 
+    const delay = Math.min(
+      reconnectDelayMs * Math.pow(2, reconnectAttempt),
+      30_000,
+    );
+    reconnectAttempt++;
+
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       socket = openSocket();
-    }, reconnectDelayMs);
+    }, delay);
   };
 
   const handleMessage = (event: Event) => {
@@ -100,6 +107,10 @@ export async function connectRealtimeSocket({
     try {
       parsedMessage = JSON.parse(rawData) as RealtimeSocketMessage;
     } catch (error) {
+      console.warn(
+        "[RealtimeSocket] malformed message:",
+        rawData.slice(0, 200),
+      );
       onMalformedMessage?.({
         error: asError(error),
         rawData,
@@ -119,6 +130,7 @@ export async function connectRealtimeSocket({
 
   const attachSocketListeners = (nextSocket: WebSocketLike) => {
     nextSocket.addEventListener("open", (event: Event) => {
+      reconnectAttempt = 0;
       updateStaleState(false);
       onOpen?.(event);
 

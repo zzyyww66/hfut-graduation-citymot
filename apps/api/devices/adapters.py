@@ -171,9 +171,16 @@ class SimulatedEdgeSourceAdapter(SourceAdapter):
         return SourceProbe(
             health_state="healthy",
             last_error=None,
-            stream=iter(LazyDataLoader(normalized_source.resolved_uri)),
+            stream=self._looping_stream(normalized_source.resolved_uri),
             frame_interval_seconds=self._resolve_frame_interval_seconds(normalized_source),
         )
+
+    @staticmethod
+    def _looping_stream(source_uri: str):
+        """Yield frames from the video file, looping back to the start at EOF."""
+        while True:
+            for frame in LazyDataLoader(source_uri):
+                yield frame
 
     def _unavailable_probe(self, normalized_source: NormalizedSource) -> SourceProbe:
         return SourceProbe(

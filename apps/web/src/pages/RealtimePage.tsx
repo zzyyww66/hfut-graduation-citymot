@@ -1,41 +1,27 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { HlsVideo } from "../realtime/HlsVideo";
 import type { HlsPlaybackState } from "../realtime/HlsVideo";
 import { RealtimeOverlayLayer } from "../realtime/RealtimeOverlayLayer";
-import {
-  getRealtimeDashboard,
-  patchRealtimeFocus,
-  refreshRealtimeOverlay,
-} from "../realtime/realtimeApi";
-import { connectRealtimeSocket } from "../realtime/realtimeSocket";
+import { useRealtimeDashboard } from "../realtime/useRealtimeDashboard";
+import { useRealtimeOverlayStore } from "../realtime/useRealtimeOverlayStore";
 import type {
   RealtimeAnalysisState,
   RealtimeChannelSummary,
-  RealtimeDashboardSnapshot,
   RealtimeEvent,
   RealtimeFocusState,
-  RealtimeFocusUpdate,
   RealtimeMediaDescriptor,
   RealtimeOverlay,
   RealtimeOverlayStatus,
-  RealtimeOverlayWindow,
-  RealtimeSocketMessage,
+  RealtimePublicationPolicy,
 } from "../realtime/types";
+import { findDemoDatasetChannel } from "../system/demoDatasetApi";
 
 type RealtimePageProps = {
   accessToken: string;
 };
 
-const OVERLAY_WINDOW_MS = 15_000;
-const MAX_EVENTS = 18;
 const DETAIL_DRAWER_BREAKPOINT_PX = 900;
-const DASHBOARD_REFRESH_INTERVAL_MS = 30_000;
-const DASHBOARD_REFRESH_BEFORE_EXPIRY_MS = 5_000;
-
-function formatErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Request failed.";
-}
 
 function formatStatusValue(value: string | null | undefined) {
   if (value === null || value === undefined || value === "") {
@@ -90,43 +76,52 @@ function parseTimestampMs(timestamp: string | null | undefined) {
   return Number.isNaN(parsed) ? null : parsed;
 }
 
-function buildOverlayWindow(windowEndMs: number | null): RealtimeOverlayWindow {
-  const endDate = windowEndMs === null ? new Date() : new Date(windowEndMs);
-  const startDate = new Date(endDate.getTime() - OVERLAY_WINDOW_MS);
-
-  return {
-    start: startDate.toISOString(),
-    end: endDate.toISOString(),
-  };
-}
-
-function isCompactDetailViewport() {
+function getViewportWidth() {
   if (typeof window === "undefined") {
-    return false;
+    return DETAIL_DRAWER_BREAKPOINT_PX + 1;
   }
 
-  return window.innerWidth <= DETAIL_DRAWER_BREAKPOINT_PX;
+  return window.innerWidth;
 }
 
-function getFreshClockMs(...candidateValues: Array<number | null | undefined>) {
-  const candidates = candidateValues.filter(
-    (value): value is number => value !== null && value !== undefined && !Number.isNaN(value),
-  );
-
-  return candidates.length === 0 ? Date.now() : Math.max(...candidates);
-}
-
-function advanceOverlayWindowEndMs(
-  currentWindowEndMs: number | null,
-  ...candidateValues: Array<number | null | undefined>
+function formatPublicationPolicyLabel(
+  publicationPolicy: RealtimePublicationPolicy | null | undefined,
 ) {
-  const freshClockMs = getFreshClockMs(...candidateValues);
+  switch (publicationPolicy) {
+    case "full_grid":
+      return "Full grid";
+    case "bounded_grid":
+      return "Bounded grid";
+    case "focus_only":
+      return "Focus only";
+    default:
+      return "Synchronizing";
+  }
+}
 
-  if (currentWindowEndMs === null) {
-    return freshClockMs;
+function isPublishedMediaDescriptor(
+  media: RealtimeMediaDescriptor | null | undefined,
+) {
+  return media?.status === "ready";
+}
+
+function getPublishedLiveCameraIds(media: RealtimeMediaDescriptor[]) {
+  return [...new Set(
+    media
+      .filter((descriptor) => isPublishedMediaDescriptor(descriptor))
+      .map((descriptor) => descriptor.camera_id),
+  )];
+}
+
+function getSecondaryMediaStatusText(
+  media: RealtimeMediaDescriptor | null | undefined,
+  publicationPolicy: RealtimePublicationPolicy | null | undefined,
+) {
+  if (publicationPolicy === "bounded_grid" && media?.status === "standby") {
+    return "Standby preview";
   }
 
-  return Math.max(freshClockMs, currentWindowEndMs + 1);
+  return null;
 }
 
 function isManualLockActive(focus: RealtimeFocusState | null | undefined) {
@@ -144,33 +139,6 @@ function getFocusModeLabel(focus: RealtimeFocusState | null | undefined) {
     default:
       return "Focus synchronizing";
   }
-}
-
-function getEffectiveFocusCameraId(focus: RealtimeFocusState) {
-  switch (focus.mode) {
-    case "manual_locked":
-      return focus.camera_id ?? focus.locked_camera_id;
-    case "manual_with_auto_follow":
-    case "auto_follow":
-    default:
-      return focus.camera_id;
-  }
-}
-
-function resolveFocusCameraId(
-  focus: RealtimeFocusState,
-  channels: RealtimeChannelSummary[],
-) {
-  const explicitCameraId = getEffectiveFocusCameraId(focus);
-
-  if (
-    explicitCameraId !== null &&
-    channels.some((channel) => channel.camera_id === explicitCameraId)
-  ) {
-    return explicitCameraId;
-  }
-
-  return channels.find((channel) => channel.focused)?.camera_id ?? channels[0]?.camera_id ?? null;
 }
 
 function findChannel(
@@ -212,122 +180,6 @@ function getMediaFailureKey(
   return `${cameraId}:${profile}`;
 }
 
-function upsertChannel(
-  channels: RealtimeChannelSummary[],
-  nextChannel: RealtimeChannelSummary,
-) {
-  const nextChannels = [...channels];
-  const index = nextChannels.findIndex(
-    (channel) => channel.camera_id === nextChannel.camera_id,
-  );
-
-  if (index === -1) {
-    nextChannels.push(nextChannel);
-    return nextChannels;
-  }
-
-  nextChannels[index] = nextChannel;
-  return nextChannels;
-}
-
-function upsertMedia(
-  media: RealtimeMediaDescriptor[],
-  nextMedia: RealtimeMediaDescriptor,
-) {
-  const nextDescriptors = [...media];
-  const index = nextDescriptors.findIndex(
-    (descriptor) =>
-      descriptor.camera_id === nextMedia.camera_id &&
-      descriptor.profile === nextMedia.profile,
-  );
-
-  if (index === -1) {
-    nextDescriptors.push(nextMedia);
-    return nextDescriptors;
-  }
-
-  nextDescriptors[index] = nextMedia;
-  return nextDescriptors;
-}
-
-function applyFocusState(
-  snapshot: RealtimeDashboardSnapshot,
-  focus: RealtimeFocusState,
-) {
-  const focusedCameraId = resolveFocusCameraId(focus, snapshot.channels);
-
-  return {
-    ...snapshot,
-    channels: snapshot.channels.map((channel) => ({
-      ...channel,
-      focused: channel.camera_id === focusedCameraId,
-    })),
-    focus,
-  };
-}
-
-function applyRefreshSnapshot(
-  currentSnapshot: RealtimeDashboardSnapshot | null,
-  nextSnapshot: RealtimeDashboardSnapshot,
-  options: {
-    preserveCurrentSocketTicket?: boolean;
-  } = {},
-) {
-  const currentFocus = currentSnapshot?.focus ?? null;
-  const shouldPreserveCurrentFocus =
-    currentFocus !== null &&
-    shouldIgnoreIncomingFocus(currentFocus, nextSnapshot.focus);
-  const effectiveFocus =
-    shouldPreserveCurrentFocus && currentFocus !== null
-      ? currentFocus
-      : nextSnapshot.focus;
-  const effectiveFocusCameraId = resolveFocusCameraId(
-    effectiveFocus,
-    nextSnapshot.channels,
-  );
-  const hasEffectivePrimaryMedia =
-    findMedia(nextSnapshot.media, effectiveFocusCameraId, "primary") !== null;
-  const currentPrimaryMedia =
-    currentSnapshot === null
-      ? null
-      : findMedia(currentSnapshot.media, effectiveFocusCameraId, "primary");
-  const snapshotWithFocus = shouldPreserveCurrentFocus
-    ? applyFocusState(nextSnapshot, effectiveFocus)
-    : nextSnapshot;
-  const snapshotWithFocusedMedia =
-    !hasEffectivePrimaryMedia && currentPrimaryMedia !== null
-      ? {
-          ...snapshotWithFocus,
-          media: upsertMedia(snapshotWithFocus.media, currentPrimaryMedia),
-        }
-      : snapshotWithFocus;
-
-  if (options.preserveCurrentSocketTicket && currentSnapshot !== null) {
-    return {
-      ...snapshotWithFocusedMedia,
-      ws_ticket: currentSnapshot.ws_ticket,
-    };
-  }
-
-  return snapshotWithFocusedMedia;
-}
-
-function shouldIgnoreIncomingFocus(
-  currentFocus: RealtimeFocusState | null,
-  incomingFocus: RealtimeFocusState,
-) {
-  if (!isManualLockActive(currentFocus)) {
-    return false;
-  }
-
-  const currentLockedCameraId = currentFocus?.locked_camera_id ?? null;
-  if (incomingFocus.mode === "manual_locked") {
-    return incomingFocus.locked_camera_id !== currentLockedCameraId;
-  }
-
-  return true;
-}
-
 function getLatestOverlayFrame(overlay: RealtimeOverlay | null) {
   if (overlay === null || overlay.frames.length === 0) {
     return null;
@@ -336,45 +188,10 @@ function getLatestOverlayFrame(overlay: RealtimeOverlay | null) {
   return overlay.frames[overlay.frames.length - 1] ?? null;
 }
 
-function getLatestOverlayFrameTimestampMs(overlay: RealtimeOverlay | null) {
-  return parseTimestampMs(getLatestOverlayFrame(overlay)?.absolute_timestamp);
-}
-
-function getOverlayFrameForPlayback(
-  overlay: RealtimeOverlay | null,
-  playbackState: HlsPlaybackState | null | undefined,
+function getClosestOverlayFrame(
+  overlay: RealtimeOverlay,
+  targetTimestampMs: number,
 ) {
-  if (overlay === null || overlay.frames.length === 0) {
-    return null;
-  }
-
-  const durationSeconds = playbackState?.durationSeconds ?? null;
-  const currentTimeSeconds = playbackState?.currentTimeSeconds ?? null;
-  const firstFrameTimestampMs = parseTimestampMs(overlay.frames[0]?.absolute_timestamp);
-  const lastFrameTimestampMs = parseTimestampMs(
-    overlay.frames[overlay.frames.length - 1]?.absolute_timestamp,
-  );
-
-  if (
-    firstFrameTimestampMs === null ||
-    lastFrameTimestampMs === null ||
-    durationSeconds === null ||
-    !Number.isFinite(durationSeconds) ||
-    durationSeconds <= 0 ||
-    currentTimeSeconds === null ||
-    !Number.isFinite(currentTimeSeconds)
-  ) {
-    return getLatestOverlayFrame(overlay);
-  }
-
-  const normalizedCurrentTimeSeconds = Math.min(
-    Math.max(currentTimeSeconds, 0),
-    durationSeconds,
-  );
-  const playbackRatio = normalizedCurrentTimeSeconds / durationSeconds;
-  const targetTimestampMs =
-    firstFrameTimestampMs + (lastFrameTimestampMs - firstFrameTimestampMs) * playbackRatio;
-
   let selectedFrame = overlay.frames[overlay.frames.length - 1] ?? null;
   let smallestDistance = Number.POSITIVE_INFINITY;
 
@@ -395,12 +212,104 @@ function getOverlayFrameForPlayback(
   return selectedFrame;
 }
 
+function getLivePlaybackTimestampMs(
+  media: RealtimeMediaDescriptor | null | undefined,
+  playbackState: HlsPlaybackState | null | undefined,
+) {
+  const latestSegmentEndMs = parseTimestampMs(media?.latest_segment_end);
+  const durationSeconds = playbackState?.durationSeconds ?? null;
+  const currentTimeSeconds = playbackState?.currentTimeSeconds ?? null;
+
+  if (
+    latestSegmentEndMs === null ||
+    durationSeconds === null ||
+    !Number.isFinite(durationSeconds) ||
+    durationSeconds <= 0 ||
+    currentTimeSeconds === null ||
+    !Number.isFinite(currentTimeSeconds)
+  ) {
+    return null;
+  }
+
+  const normalizedCurrentTimeSeconds = Math.min(
+    Math.max(currentTimeSeconds, 0),
+    durationSeconds,
+  );
+  const remainingWindowSeconds = Math.max(
+    durationSeconds - normalizedCurrentTimeSeconds,
+    0,
+  );
+
+  return latestSegmentEndMs - remainingWindowSeconds * 1_000;
+}
+
+function getClosestFrameBySourceTimestamp(
+  overlay: RealtimeOverlay,
+  targetSourceMs: number,
+) {
+  let selectedFrame = overlay.frames[0] ?? null;
+  let smallestDistance = Number.POSITIVE_INFINITY;
+
+  for (const frame of overlay.frames) {
+    const sourceMs = frame.source_timestamp_ms;
+    if (sourceMs === null || sourceMs === undefined) {
+      continue;
+    }
+    const distance = Math.abs(sourceMs - targetSourceMs);
+    if (distance < smallestDistance) {
+      smallestDistance = distance;
+      selectedFrame = frame;
+    }
+  }
+
+  return selectedFrame;
+}
+
+function hasSourceTimestamps(overlay: RealtimeOverlay): boolean {
+  return overlay.frames.length > 0 &&
+    overlay.frames[0]?.source_timestamp_ms !== null &&
+    overlay.frames[0]?.source_timestamp_ms !== undefined;
+}
+
+function getOverlayFrameForPlayback(
+  overlay: RealtimeOverlay | null,
+  playbackState: HlsPlaybackState | null | undefined,
+  media: RealtimeMediaDescriptor | null | undefined,
+) {
+  if (overlay === null || overlay.frames.length === 0) {
+    return null;
+  }
+
+  const currentTimeSeconds = playbackState?.currentTimeSeconds ?? null;
+
+  // Primary strategy: match video.currentTime (seconds in source video)
+  // against overlay frame source_timestamp_ms (ms in source video).
+  // This works because HLS segments are numbered from 0 matching the source.
+  if (
+    currentTimeSeconds !== null &&
+    Number.isFinite(currentTimeSeconds) &&
+    hasSourceTimestamps(overlay)
+  ) {
+    const targetSourceMs = currentTimeSeconds * 1_000;
+    return getClosestFrameBySourceTimestamp(overlay, targetSourceMs);
+  }
+
+  // Fallback: try absolute timestamp matching.
+  const livePlaybackTimestampMs = getLivePlaybackTimestampMs(media, playbackState);
+  if (livePlaybackTimestampMs !== null) {
+    return getClosestOverlayFrame(overlay, livePlaybackTimestampMs);
+  }
+
+  return getLatestOverlayFrame(overlay);
+}
+
 function getOverlayFrameTimestampMsForPlayback(
   overlay: RealtimeOverlay | null,
   playbackState: HlsPlaybackState | null | undefined,
+  media: RealtimeMediaDescriptor | null | undefined,
 ) {
   return parseTimestampMs(
-    getOverlayFrameForPlayback(overlay, playbackState)?.absolute_timestamp,
+    getOverlayFrameForPlayback(overlay, playbackState, media)?.absolute_timestamp,
   );
 }
 
@@ -430,110 +339,52 @@ function formatSummaryCount(
   return `${count} ${count === 1 ? singularLabel : pluralLabel}`;
 }
 
-function applySocketMessage(
-  snapshot: RealtimeDashboardSnapshot,
-  message: RealtimeSocketMessage,
-) {
-  switch (message.type) {
-    case "channel.updated":
-      return {
-        ...snapshot,
-        channels: upsertChannel(snapshot.channels, message.channel),
-      };
-    case "event.created":
-      return {
-        ...snapshot,
-        events: [message.event, ...snapshot.events].slice(0, MAX_EVENTS),
-      };
-    case "media.status.changed":
-      return {
-        ...snapshot,
-        media: upsertMedia(snapshot.media, message.media),
-      };
-    default:
-      return snapshot;
-  }
-}
-
-function getNextDashboardRefreshDelayMs(snapshot: RealtimeDashboardSnapshot) {
-  const refreshClockMs = parseTimestampMs(snapshot.server_time) ?? Date.now();
-  const expiringMediaRefreshDelays = snapshot.media
-    .map((descriptor) => parseTimestampMs(descriptor.expires_at))
-    .filter((expiresAtMs): expiresAtMs is number => expiresAtMs !== null)
-    .map((expiresAtMs) =>
-      expiresAtMs - refreshClockMs - DASHBOARD_REFRESH_BEFORE_EXPIRY_MS,
-    );
-
-  const nextExpiryRefreshDelayMs =
-    expiringMediaRefreshDelays.length === 0
-      ? DASHBOARD_REFRESH_INTERVAL_MS
-      : Math.min(...expiringMediaRefreshDelays, DASHBOARD_REFRESH_INTERVAL_MS);
-
-  return Math.max(0, nextExpiryRefreshDelayMs);
-}
-
 export function RealtimePage({ accessToken }: RealtimePageProps) {
-  const [dashboard, setDashboard] = useState<RealtimeDashboardSnapshot | null>(null);
-  const [activeCameraId, setActiveCameraId] = useState<number | null>(null);
-  const [overlaysByCameraId, setOverlaysByCameraId] = useState<
-    Record<number, RealtimeOverlay | null>
-  >({});
-  const [isDashboardLoading, setIsDashboardLoading] = useState(true);
-  const [overlayLoadingByCameraId, setOverlayLoadingByCameraId] = useState<
-    Record<number, boolean>
-  >({});
-  const [isFocusUpdating, setIsFocusUpdating] = useState(false);
-  const [isSocketStale, setIsSocketStale] = useState(false);
-  const [isStaleSurfaceVisible, setIsStaleSurfaceVisible] = useState(false);
-  const [isCompactViewport, setIsCompactViewport] = useState(
-    isCompactDetailViewport(),
-  );
+  const [viewportWidth, setViewportWidth] = useState(getViewportWidth());
   const [isEventDrawerOpen, setIsEventDrawerOpen] = useState(false);
-  const [dashboardError, setDashboardError] = useState<string | null>(null);
-  const [overlayErrorsByCameraId, setOverlayErrorsByCameraId] = useState<
-    Record<number, string | null>
-  >({});
-  const [focusError, setFocusError] = useState<string | null>(null);
-  const [focusNotice, setFocusNotice] = useState<string | null>(null);
-  const [socketError, setSocketError] = useState<string | null>(null);
   const [mediaFailures, setMediaFailures] = useState<Record<string, true>>({});
-  const [dashboardRefreshKey, setDashboardRefreshKey] = useState(0);
-  const [dashboardRefreshDueAtMs, setDashboardRefreshDueAtMs] = useState<number | null>(
-    null,
-  );
   const [playbackStateByCameraId, setPlaybackStateByCameraId] = useState<
     Record<number, HlsPlaybackState | null>
   >({});
-  const activeCameraIdRef = useRef<number | null>(null);
-  const dashboardRef = useRef<RealtimeDashboardSnapshot | null>(null);
-  const focusRef = useRef<RealtimeFocusState | null>(null);
-  const isSocketStaleRef = useRef(false);
-  const focusUpdateInFlightRef = useRef(false);
-  const overlaysByCameraIdRef = useRef<Record<number, RealtimeOverlay | null>>({});
-  const overlayWindowEndMsByCameraRef = useRef<Record<number, number | null>>({});
-  const overlayRequestEpochsRef = useRef<Record<number, number>>({});
-  const overlayAbortControllersRef = useRef<Record<number, AbortController>>({});
-  const reconnectSnapshotEpochRef = useRef<number | null>(null);
-  const socketStaleEpochRef = useRef(0);
-  const dashboardCameraIds = dashboard?.channels.map((channel) => channel.camera_id) ?? [];
-  const dashboardCameraIdsKey = dashboardCameraIds.join(",");
-
-  useEffect(() => {
-    activeCameraIdRef.current = activeCameraId;
-  }, [activeCameraId]);
-
-  useEffect(() => {
-    dashboardRef.current = dashboard;
-    focusRef.current = dashboard?.focus ?? null;
-  }, [dashboard]);
-
-  useEffect(() => {
-    overlaysByCameraIdRef.current = overlaysByCameraId;
-  }, [overlaysByCameraId]);
+  const {
+    activeCameraId,
+    dashboard,
+    dashboardError,
+    demoDatasetDiagnostics,
+    focusError,
+    focusNotice,
+    isDashboardLoading,
+    isFocusUpdating,
+    isSocketStale,
+    isStaleSurfaceVisible,
+    overlayUpdateSignal,
+    setFocusNotice,
+    socketError,
+    submitFocusUpdate,
+  } = useRealtimeDashboard(accessToken);
+  const isCompactViewport = viewportWidth <= DETAIL_DRAWER_BREAKPOINT_PX;
+  const channels = dashboard?.channels ?? [];
+  const publicationPolicy = dashboard?.publication_policy ?? null;
+  const secondaryChannels = channels.filter(
+    (channel) => channel.camera_id !== activeCameraId,
+  );
+  const liveCameraIds = getPublishedLiveCameraIds(dashboard?.media ?? []);
+  const liveCameraIdSet = new Set(liveCameraIds);
+  const {
+    overlayErrorsByCameraId,
+    overlayLoadingByCameraId,
+    overlayWindowEndMsByCameraRef,
+    overlaysByCameraId,
+  } = useRealtimeOverlayStore({
+    accessToken,
+    dashboard,
+    liveCameraIds,
+    overlayUpdateSignal,
+  });
 
   useEffect(() => {
     const handleResize = () => {
-      setIsCompactViewport(isCompactDetailViewport());
+      setViewportWidth(getViewportWidth());
     };
 
     handleResize();
@@ -549,420 +400,6 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       setIsEventDrawerOpen(false);
     }
   }, [isCompactViewport]);
-
-  useEffect(() => {
-    if (dashboardRefreshDueAtMs === null) {
-      return;
-    }
-
-    const refreshTimer = window.setTimeout(() => {
-      setDashboardRefreshKey((currentKey) => currentKey + 1);
-      setDashboardRefreshDueAtMs(Date.now() + DASHBOARD_REFRESH_INTERVAL_MS);
-    }, Math.max(0, dashboardRefreshDueAtMs - Date.now()));
-
-    return () => {
-      window.clearTimeout(refreshTimer);
-    };
-  }, [dashboardRefreshDueAtMs]);
-
-  useEffect(() => {
-    let isCurrent = true;
-    const abortController = new AbortController();
-
-    async function loadDashboard() {
-      setIsDashboardLoading(true);
-      setDashboardError(null);
-
-      try {
-        const fetchedDashboard = await getRealtimeDashboard(accessToken, {
-          signal: abortController.signal,
-        });
-
-        if (!isCurrent) {
-          return;
-        }
-
-        const currentSnapshot = dashboardRef.current;
-        const nextDashboard = applyRefreshSnapshot(currentSnapshot, fetchedDashboard);
-
-        dashboardRef.current = nextDashboard;
-        focusRef.current = nextDashboard.focus;
-        nextDashboard.channels.forEach((channel) => {
-          overlayWindowEndMsByCameraRef.current[channel.camera_id] = getFreshClockMs(
-            parseTimestampMs(nextDashboard.server_time),
-            overlayWindowEndMsByCameraRef.current[channel.camera_id],
-          );
-        });
-        setDashboardRefreshDueAtMs(
-          Date.now() + getNextDashboardRefreshDelayMs(nextDashboard),
-        );
-        setDashboard(nextDashboard);
-        setActiveCameraId(resolveFocusCameraId(nextDashboard.focus, nextDashboard.channels));
-
-        if (
-          reconnectSnapshotEpochRef.current !== null &&
-          reconnectSnapshotEpochRef.current === socketStaleEpochRef.current &&
-          !isSocketStaleRef.current
-        ) {
-          reconnectSnapshotEpochRef.current = null;
-          setIsStaleSurfaceVisible(false);
-        }
-      } catch (error) {
-        if (!isCurrent) {
-          return;
-        }
-
-        setDashboardError(formatErrorMessage(error));
-
-        if (dashboardRef.current === null) {
-          setDashboard(null);
-          setActiveCameraId(null);
-          setDashboardRefreshDueAtMs(null);
-          overlayWindowEndMsByCameraRef.current = {};
-          overlaysByCameraIdRef.current = {};
-          Object.values(overlayAbortControllersRef.current).forEach((controller) => {
-            controller.abort();
-          });
-          overlayAbortControllersRef.current = {};
-          overlayRequestEpochsRef.current = {};
-          setOverlaysByCameraId({});
-          setOverlayErrorsByCameraId({});
-          setOverlayLoadingByCameraId({});
-        }
-      } finally {
-        if (isCurrent) {
-          setIsDashboardLoading(false);
-        }
-      }
-    }
-
-    void loadDashboard();
-
-    return () => {
-      isCurrent = false;
-      abortController.abort();
-    };
-  }, [accessToken, dashboardRefreshKey]);
-
-  function refreshOverlayForCamera(cameraId: number) {
-    const requestEpoch = (overlayRequestEpochsRef.current[cameraId] ?? 0) + 1;
-    overlayRequestEpochsRef.current[cameraId] = requestEpoch;
-
-    overlayAbortControllersRef.current[cameraId]?.abort();
-    const abortController = new AbortController();
-    overlayAbortControllersRef.current[cameraId] = abortController;
-
-    setOverlayLoadingByCameraId((currentState) => ({
-      ...currentState,
-      [cameraId]: true,
-    }));
-    setOverlayErrorsByCameraId((currentState) => ({
-      ...currentState,
-      [cameraId]: null,
-    }));
-
-    const overlayWindow = buildOverlayWindow(
-      overlayWindowEndMsByCameraRef.current[cameraId] ?? null,
-    );
-
-    void refreshRealtimeOverlay(cameraId, accessToken, overlayWindow, {
-      signal: abortController.signal,
-    })
-      .then((nextOverlay) => {
-        if (
-          abortController.signal.aborted ||
-          overlayRequestEpochsRef.current[cameraId] !== requestEpoch
-        ) {
-          return;
-        }
-
-        setOverlaysByCameraId((currentState) => ({
-          ...currentState,
-          [cameraId]: nextOverlay,
-        }));
-        overlayWindowEndMsByCameraRef.current[cameraId] = advanceOverlayWindowEndMs(
-          overlayWindowEndMsByCameraRef.current[cameraId] ?? null,
-          getLatestOverlayFrameTimestampMs(nextOverlay),
-          Date.now(),
-        );
-      })
-      .catch((error: unknown) => {
-        if (
-          abortController.signal.aborted ||
-          overlayRequestEpochsRef.current[cameraId] !== requestEpoch
-        ) {
-          return;
-        }
-
-        setOverlaysByCameraId((currentState) => ({
-          ...currentState,
-          [cameraId]: null,
-        }));
-        setOverlayErrorsByCameraId((currentState) => ({
-          ...currentState,
-          [cameraId]: formatErrorMessage(error),
-        }));
-      })
-      .finally(() => {
-        if (overlayRequestEpochsRef.current[cameraId] !== requestEpoch) {
-          return;
-        }
-
-        setOverlayLoadingByCameraId((currentState) => ({
-          ...currentState,
-          [cameraId]: false,
-        }));
-        delete overlayAbortControllersRef.current[cameraId];
-      });
-  }
-
-  useEffect(() => {
-    return () => {
-      Object.values(overlayAbortControllersRef.current).forEach((controller) => {
-        controller.abort();
-      });
-    };
-  }, []);
-
-  useEffect(() => {
-    if (dashboard === null) {
-      Object.values(overlayAbortControllersRef.current).forEach((controller) => {
-        controller.abort();
-      });
-      overlayAbortControllersRef.current = {};
-      overlayRequestEpochsRef.current = {};
-      overlayWindowEndMsByCameraRef.current = {};
-      overlaysByCameraIdRef.current = {};
-      setOverlaysByCameraId({});
-      setOverlayErrorsByCameraId({});
-      setOverlayLoadingByCameraId({});
-      return;
-    }
-
-    const activeCameraIds = new Set(dashboardCameraIds);
-    dashboard.channels.forEach((channel) => {
-      overlayWindowEndMsByCameraRef.current[channel.camera_id] = getFreshClockMs(
-        parseTimestampMs(dashboard.server_time),
-        overlayWindowEndMsByCameraRef.current[channel.camera_id],
-      );
-      refreshOverlayForCamera(channel.camera_id);
-    });
-
-    setOverlaysByCameraId((currentState) =>
-      Object.fromEntries(
-        Object.entries(currentState).filter(([cameraId]) =>
-          activeCameraIds.has(Number(cameraId)),
-        ),
-      ),
-    );
-    setOverlayErrorsByCameraId((currentState) =>
-      Object.fromEntries(
-        Object.entries(currentState).filter(([cameraId]) =>
-          activeCameraIds.has(Number(cameraId)),
-        ),
-      ),
-    );
-    setOverlayLoadingByCameraId((currentState) =>
-      Object.fromEntries(
-        Object.entries(currentState).filter(([cameraId]) =>
-          activeCameraIds.has(Number(cameraId)),
-        ),
-      ),
-    );
-
-    Object.entries(overlayAbortControllersRef.current).forEach(([cameraId, controller]) => {
-      if (!activeCameraIds.has(Number(cameraId))) {
-        controller.abort();
-        delete overlayAbortControllersRef.current[Number(cameraId)];
-        delete overlayRequestEpochsRef.current[Number(cameraId)];
-        delete overlayWindowEndMsByCameraRef.current[Number(cameraId)];
-      }
-    });
-  }, [accessToken, dashboard?.server_time, dashboardCameraIdsKey]);
-
-  useEffect(() => {
-    if (dashboard?.ws_ticket === undefined) {
-      return;
-    }
-
-    let isCurrent = true;
-    let closeConnection = () => {};
-    setSocketError(null);
-
-    void connectRealtimeSocket({
-      onMalformedMessage: () => {
-        // Task 7 owns malformed-frame UX. Keep the stream resilient here.
-      },
-      onMessage: (message) => {
-        if (!isCurrent) {
-          return;
-        }
-
-        if (message.type === "focus.updated") {
-          const currentFocus = focusRef.current;
-
-          if (shouldIgnoreIncomingFocus(currentFocus, message.focus)) {
-            return;
-          }
-
-          const currentSnapshot = dashboardRef.current;
-
-          if (currentSnapshot === null) {
-            return;
-          }
-
-          const nextSnapshot = applyFocusState(currentSnapshot, message.focus);
-
-          dashboardRef.current = nextSnapshot;
-          focusRef.current = nextSnapshot.focus;
-          setFocusNotice(null);
-          setDashboard(nextSnapshot);
-          setActiveCameraId(resolveFocusCameraId(nextSnapshot.focus, nextSnapshot.channels));
-          return;
-        }
-
-        if (message.type === "overlay.updated") {
-          overlayWindowEndMsByCameraRef.current[message.camera_id] = advanceOverlayWindowEndMs(
-            overlayWindowEndMsByCameraRef.current[message.camera_id] ?? null,
-            getLatestOverlayFrameTimestampMs(
-              overlaysByCameraIdRef.current[message.camera_id] ?? null,
-            ),
-            Date.now(),
-          );
-          refreshOverlayForCamera(message.camera_id);
-          return;
-        }
-
-        const currentSnapshot = dashboardRef.current;
-
-        if (currentSnapshot === null) {
-          return;
-        }
-
-        const nextSnapshot = applySocketMessage(currentSnapshot, message);
-
-        if (nextSnapshot !== currentSnapshot) {
-          dashboardRef.current = nextSnapshot;
-          setDashboard(nextSnapshot);
-        }
-      },
-      onSnapshotRefreshRequired: ({ message, reason }) => {
-        if (reason === "reconnected") {
-          reconnectSnapshotEpochRef.current = socketStaleEpochRef.current;
-          setIsStaleSurfaceVisible(true);
-        }
-
-        if (message?.snapshot !== undefined) {
-          const currentSnapshot = dashboardRef.current;
-          const nextSnapshot = applyRefreshSnapshot(currentSnapshot, message.snapshot, {
-            preserveCurrentSocketTicket: reason === "server-requested",
-          });
-
-          dashboardRef.current = nextSnapshot;
-          focusRef.current = nextSnapshot.focus;
-          nextSnapshot.channels.forEach((channel) => {
-            overlayWindowEndMsByCameraRef.current[channel.camera_id] = getFreshClockMs(
-              parseTimestampMs(nextSnapshot.server_time),
-              overlayWindowEndMsByCameraRef.current[channel.camera_id],
-            );
-          });
-          setDashboardRefreshDueAtMs(
-            Date.now() + getNextDashboardRefreshDelayMs(nextSnapshot),
-          );
-          setDashboard(nextSnapshot);
-          setActiveCameraId(
-            resolveFocusCameraId(nextSnapshot.focus, nextSnapshot.channels),
-          );
-
-          if (
-            reconnectSnapshotEpochRef.current !== null &&
-            reconnectSnapshotEpochRef.current === socketStaleEpochRef.current &&
-            !isSocketStaleRef.current
-          ) {
-            reconnectSnapshotEpochRef.current = null;
-            setIsStaleSurfaceVisible(false);
-          }
-          return;
-        }
-
-        setDashboardRefreshKey((currentKey) => currentKey + 1);
-      },
-      onStaleStateChange: (nextIsStale) => {
-        isSocketStaleRef.current = nextIsStale;
-        setIsSocketStale(nextIsStale);
-        if (nextIsStale) {
-          socketStaleEpochRef.current += 1;
-          setIsStaleSurfaceVisible(true);
-        }
-      },
-      ticket: dashboard.ws_ticket,
-    }).then((connection) => {
-      if (!isCurrent) {
-        connection.close(1000, "page unmounted");
-        return;
-      }
-
-      closeConnection = () => {
-        connection.close(1000, "page unmounted");
-      };
-    }).catch((error: unknown) => {
-      if (!isCurrent) {
-        return;
-      }
-
-      setSocketError(formatErrorMessage(error));
-      isSocketStaleRef.current = true;
-      setIsSocketStale(true);
-      socketStaleEpochRef.current += 1;
-      setIsStaleSurfaceVisible(true);
-    });
-
-    return () => {
-      isCurrent = false;
-      closeConnection();
-    };
-  }, [dashboard?.ws_ticket]);
-
-  async function submitFocusUpdate(
-    payload: RealtimeFocusUpdate,
-    optimisticCameraId: number | null,
-  ) {
-    if (focusUpdateInFlightRef.current) {
-      return;
-    }
-
-    focusUpdateInFlightRef.current = true;
-    const previousCameraId = activeCameraIdRef.current;
-
-    setIsFocusUpdating(true);
-    setFocusError(null);
-    setFocusNotice(null);
-
-    if (optimisticCameraId !== null) {
-      setActiveCameraId(optimisticCameraId);
-    }
-
-    try {
-      const nextFocus = await patchRealtimeFocus(accessToken, payload);
-      const currentSnapshot = dashboardRef.current;
-
-      if (currentSnapshot !== null) {
-        const nextSnapshot = applyFocusState(currentSnapshot, nextFocus);
-
-        dashboardRef.current = nextSnapshot;
-        focusRef.current = nextSnapshot.focus;
-        setDashboard(nextSnapshot);
-      }
-
-      setDashboardRefreshKey((currentKey) => currentKey + 1);
-    } catch (error) {
-      setFocusError(formatErrorMessage(error));
-      setActiveCameraId(previousCameraId);
-    } finally {
-      focusUpdateInFlightRef.current = false;
-      setIsFocusUpdating(false);
-    }
-  }
 
   function markMediaFailure(cameraId: number | null, profile: "primary" | "tile") {
     const key = getMediaFailureKey(cameraId, profile);
@@ -1002,43 +439,34 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   }
 
   function handlePromoteCamera(cameraId: number) {
-    void submitFocusUpdate(
-      {
-        auto_follow_enabled: true,
-        camera_id: cameraId,
-        mode: "manual_with_auto_follow",
-      },
-      cameraId,
-    );
+    void submitFocusUpdate({
+      auto_follow_enabled: true,
+      camera_id: cameraId,
+      mode: "manual_with_auto_follow",
+    });
   }
 
   function handleLockMainChannel() {
-    if (activeCameraIdRef.current === null) {
+    if (activeCameraId === null) {
       return;
     }
 
-    void submitFocusUpdate(
-      {
-        auto_follow_enabled: false,
-        camera_id: activeCameraIdRef.current,
-        mode: "manual_locked",
-      },
-      activeCameraIdRef.current,
-    );
+    void submitFocusUpdate({
+      auto_follow_enabled: false,
+      camera_id: activeCameraId,
+      mode: "manual_locked",
+    });
   }
 
   function handleResumeAutoFollow() {
-    if (activeCameraIdRef.current === null) {
+    if (activeCameraId === null) {
       return;
     }
 
-    void submitFocusUpdate(
-      {
-        auto_follow_enabled: true,
-        mode: "auto_follow",
-      },
-      activeCameraIdRef.current,
-    );
+    void submitFocusUpdate({
+      auto_follow_enabled: true,
+      mode: "auto_follow",
+    });
   }
 
   function handleEventFocus(event: RealtimeEvent) {
@@ -1046,11 +474,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       return;
     }
 
-    if (focusUpdateInFlightRef.current) {
+    if (isFocusUpdating) {
       return;
     }
 
-    if (isManualLockActive(focusRef.current)) {
+    if (isManualLockActive(dashboard?.focus)) {
       setFocusNotice(
         "Manual lock is active. Resume auto-follow before focusing from the event stream.",
       );
@@ -1061,41 +489,29 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       setIsEventDrawerOpen(false);
     }
 
-    void submitFocusUpdate(
-      {
-        auto_follow_enabled: true,
-        camera_id: event.camera_id,
-        mode: "manual_with_auto_follow",
-      },
-      event.camera_id,
-    );
+    void submitFocusUpdate({
+      auto_follow_enabled: true,
+      camera_id: event.camera_id,
+      mode: "manual_with_auto_follow",
+    });
   }
 
   function handleReturnToManualCamera() {
-    const returnCameraId = dashboardRef.current?.focus.return_camera_id ?? null;
+    const returnCameraId = dashboard?.focus.return_camera_id ?? null;
 
     if (returnCameraId === null) {
       return;
     }
 
-    void submitFocusUpdate(
-      {
-        auto_follow_enabled: true,
-        camera_id: returnCameraId,
-        mode: "manual_with_auto_follow",
-      },
-      returnCameraId,
-    );
+    void submitFocusUpdate({
+      auto_follow_enabled: true,
+      camera_id: returnCameraId,
+      mode: "manual_with_auto_follow",
+    });
   }
 
-  const channels = dashboard?.channels ?? [];
   const activeChannel = findChannel(channels, activeCameraId);
-  const primaryMedia =
-    findMedia(dashboard?.media ?? [], activeCameraId, "primary") ??
-    findMedia(dashboard?.media ?? [], activeCameraId, "tile");
-  const secondaryChannels = channels.filter(
-    (channel) => channel.camera_id !== activeCameraId,
-  );
+  const primaryMedia = findMedia(dashboard?.media ?? [], activeCameraId, "primary");
   const activeOverlay =
     activeCameraId === null ? null : overlaysByCameraId[activeCameraId] ?? null;
   const activePlaybackState =
@@ -1116,6 +532,14 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     dashboard?.focus.return_camera_id ?? null,
   );
   const activeHistoryHandoffUrl = activeChannel?.history_handoff_url ?? null;
+  const activeDemoDatasetChannel = findDemoDatasetChannel(
+    demoDatasetDiagnostics,
+    activeChannel?.camera_slug,
+  );
+  const activeReplaySourceLabel =
+    activeDemoDatasetChannel === null || demoDatasetDiagnostics === null
+      ? null
+      : `Replay dataset ${demoDatasetDiagnostics.dataset_slug}`;
   const activeMediaFailureKey = getMediaFailureKey(
     primaryMedia?.camera_id ?? activeCameraId,
     primaryMedia?.profile ?? "tile",
@@ -1140,6 +564,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const effectiveLatestOverlayFrame = getOverlayFrameForPlayback(
     effectiveActiveOverlay,
     activePlaybackState,
+    primaryMedia,
   );
   const effectiveLatestTrackCount = effectiveLatestOverlayFrame?.tracks.length ?? 0;
   const effectiveLatestDetectionCount = effectiveLatestOverlayFrame?.detections.length ?? 0;
@@ -1276,6 +701,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 <dt>Freshness</dt>
                 <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
               </div>
+              {activeReplaySourceLabel === null ? null : (
+                <div>
+                  <dt>Result source</dt>
+                  <dd>{activeReplaySourceLabel}</dd>
+                </div>
+              )}
               <div>
                 <dt>Analysis</dt>
                 <dd>{formatAnalysisStateLabel(activeChannel?.analysis_state)}</dd>
@@ -1321,6 +752,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
           <h2 className="page__title">Control Tower Dashboard</h2>
         </div>
         <div className="realtime-page__lead-actions">
+          <span className="realtime-badge">
+            {`Publication policy: ${formatPublicationPolicyLabel(publicationPolicy)}`}
+          </span>
           {isCompactViewport ? (
             <button
               aria-controls="realtime-detail-drawer"
@@ -1339,8 +773,8 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       </div>
 
       <p className="page__description">
-        One dominant analysis channel, fifteen live secondaries, operator focus
-        controls, and a single realtime event stack for active incidents.
+        One dominant analysis channel, operator focus controls, and a single
+        realtime event stack for active incidents.
       </p>
 
       {dashboardError === null ? null : (
@@ -1565,6 +999,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     frameTimestampMs={getOverlayFrameTimestampMsForPlayback(
                       effectiveActiveOverlay,
                       activePlaybackState,
+                      primaryMedia,
                     )}
                     overlay={effectiveActiveOverlay}
                   />
@@ -1576,7 +1011,13 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     <p className="primary-stage__hud-value">
                       {dashboard === null
                         ? "Synchronizing"
-                        : formatTimestamp(buildOverlayWindow(activeOverlayWindowEndMs).end)}
+                        : formatTimestamp(
+                            new Date(
+                              activeOverlayWindowEndMs === null
+                                ? Date.now()
+                                : activeOverlayWindowEndMs,
+                            ).toISOString(),
+                          )}
                     </p>
                   </div>
                   <div>
@@ -1625,15 +1066,26 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
             <div className="secondary-strip">
               {secondaryChannels.map((channel) => {
+                const secondaryMedia = findMedia(
+                  dashboard?.media ?? [],
+                  channel.camera_id,
+                  "tile",
+                );
+                const isSecondaryTileLive = isPublishedMediaDescriptor(secondaryMedia);
+                const secondaryMediaStatusText = getSecondaryMediaStatusText(
+                  secondaryMedia,
+                  publicationPolicy,
+                );
                 const tileMediaFailureKey = getMediaFailureKey(channel.camera_id, "tile");
                 const isTileMediaDegraded =
+                  isSecondaryTileLive &&
                   tileMediaFailureKey !== null &&
                   mediaFailures[tileMediaFailureKey] === true;
                 const isSecondaryOverlayReady = channel.overlay_status === "ready";
                 const secondaryOverlay =
                   overlaysByCameraId[channel.camera_id] ?? null;
                 const effectiveSecondaryOverlay =
-                  isSecondaryOverlayReady ? secondaryOverlay : null;
+                  isSecondaryOverlayReady && isSecondaryTileLive ? secondaryOverlay : null;
                 const latestTrackSummary = formatSummaryCount(
                   isSecondaryOverlayReady ? channel.latest_track_count : 0,
                   "track",
@@ -1664,7 +1116,8 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                         aria-label={`Secondary channel video ${channel.display_name}`}
                         autoPlay
                         className="secondary-tile__video"
-                        media={findMedia(dashboard?.media ?? [], channel.camera_id, "tile")}
+                        enabled={isSecondaryTileLive}
+                        media={secondaryMedia}
                         muted
                         onPlaybackStateChange={(playbackState) => {
                           handlePlaybackStateChange(channel.camera_id, playbackState);
@@ -1684,6 +1137,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                           frameTimestampMs={getOverlayFrameTimestampMsForPlayback(
                             effectiveSecondaryOverlay,
                             playbackStateByCameraId[channel.camera_id] ?? null,
+                            secondaryMedia,
                           )}
                           overlay={effectiveSecondaryOverlay}
                         />
@@ -1714,6 +1168,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                           Playback degraded
                         </span>
                       ) : null}
+                      {secondaryMediaStatusText === null ? null : (
+                        <span className="secondary-tile__status">
+                          {secondaryMediaStatusText}
+                        </span>
+                      )}
                       {channel.overlay_status !== "ready" ? (
                         <span className="secondary-tile__status">
                           {channel.overlay_status_reason}

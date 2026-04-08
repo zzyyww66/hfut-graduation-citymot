@@ -12,6 +12,11 @@ from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from apps.api.analysis.binding_service import (
+    ResolvedStreamAnalysisBinding,
+    resolve_active_result_version_id_for_session,
+    resolve_stream_analysis_bindings,
+)
 from apps.api.db.models import (
     Camera,
     FrameResult,
@@ -21,8 +26,8 @@ from apps.api.db.models import (
     StreamSession,
 )
 from apps.api.devices.runtime import get_ingestion_runtime_manager
-from apps.api.devices.service import list_cameras, list_stream_sessions
-from apps.api.recordings.service import get_camera_recording_status
+from apps.api.devices.service import list_active_stream_sessions, list_cameras
+from apps.api.recordings.service import get_camera_recording_status, list_camera_recording_statuses
 from apps.api.results.schemas import CameraResultStatusRead, ResultOverlayRead
 from apps.api.results.service import (
     list_camera_latest_frame_summaries,
@@ -30,9 +35,18 @@ from apps.api.results.service import (
     query_camera_result_overlay,
 )
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
-from apps.api.realtime.event_hub import publish_dashboard_snapshot_refreshed, publish_focus_updated
+from apps.api.realtime.event_hub import (
+    get_realtime_event_hub,
+    publish_dashboard_snapshot_refreshed,
+    publish_focus_updated,
+)
 from apps.api.realtime.focus import FocusCandidate, FocusPolicy, resolve_focus_transition
 from apps.api.realtime.media import RealtimeHlsProfileState
+from apps.api.realtime.publication_policy import PublicationPolicy, resolve_published_camera_ids
+from apps.api.realtime.projection_revision import (
+    advance_realtime_projection_revision,
+    read_realtime_projection_revision,
+)
 from apps.api.realtime.provider import get_realtime_media_provider
 from apps.api.realtime.schemas import (
     RealtimeChannelSummaryRead,
@@ -94,8 +108,9 @@ def _has_active_overlay_coverage(
     *,
     camera_id: int,
     active_session: StreamSession,
+    analysis_binding: ResolvedStreamAnalysisBinding,
 ) -> bool:
-    if active_session.active_result_version_id is None:
+    if analysis_binding.active_result_version_id is None:
         return False
 
     return (
@@ -104,7 +119,7 @@ def _has_active_overlay_coverage(
             .where(
                 FrameResult.camera_id == camera_id,
                 FrameResult.stream_session_id == active_session.id,
-                FrameResult.analysis_result_version_id == active_session.active_result_version_id,
+                FrameResult.analysis_result_version_id == analysis_binding.active_result_version_id,
             )
             .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
             .limit(1)
@@ -118,32 +133,44 @@ def _resolve_overlay_status(
     *,
     camera_id: int,
     active_session: StreamSession | None,
+    analysis_binding: ResolvedStreamAnalysisBinding | None,
     now: datetime,
 ) -> tuple[str, str]:
+    del now
     if active_session is None:
         return "no_active_result_version", "No active stream session is available for realtime overlay."
 
-    if active_session.active_result_version_id is None:
+    if analysis_binding is None or analysis_binding.active_result_version_id is None:
         return "no_active_result_version", "The current stream session has no active monitoring result version."
 
     failure_reason = _coalesce_error(
-        active_session.analysis_failure_reason,
+        analysis_binding.analysis_failure_reason,
         active_session.last_error,
     )
-    if failure_reason is not None or active_session.analysis_failure_stage is not None:
+    if failure_reason is not None or analysis_binding.analysis_failure_stage is not None:
         return "analysis_failed", failure_reason or "Analysis failed to produce realtime overlay."
 
-    if active_session.analysis_state == "video_only_degraded":
+    if analysis_binding.analysis_state == "video_only_degraded":
         return "analysis_failed", "Analysis failed to produce realtime overlay."
 
-    if active_session.analysis_state == "starting_analysis" or active_session.active_analysis_job_id is not None:
+    if analysis_binding.analysis_state == "starting_analysis" or analysis_binding.active_analysis_job_id is not None:
         return "analysis_running", "Analysis is running and overlay will appear when results are ready."
 
     if not _has_active_overlay_coverage(
         db,
         camera_id=camera_id,
         active_session=active_session,
+        analysis_binding=analysis_binding,
     ):
+        runtime_manager = get_ingestion_runtime_manager()
+        result_snap = runtime_manager.get_result_snapshot(camera_id)
+        if result_snap is not None and result_snap.last_publish_error is not None:
+            return (
+                "no_result_coverage",
+                f"Result ingest pending (retrying): {result_snap.last_publish_error}",
+            )
+        if result_snap is not None and result_snap.replay_state in ("idle", "retrying"):
+            return "no_result_coverage", "Result data is being ingested; overlay will appear shortly."
         return "no_result_coverage", "The active monitoring result version has no overlay coverage yet."
 
     return "ready", "Overlay is ready for the current monitoring session."
@@ -358,12 +385,38 @@ def _mark_focused_channels(
     ]
 
 
+def _refresh_channel_projection_state(
+    channels: list[RealtimeChannelSummaryRead],
+    *,
+    focus_camera_id: int | None,
+    recent_events: list[RealtimeEventRead],
+    active_alert_counts: dict[int, int],
+) -> list[RealtimeChannelSummaryRead]:
+    focus_recommended_cameras = {
+        event.camera_id
+        for event in recent_events
+        if event.camera_id is not None and event.focus_recommended
+    }
+    return [
+        channel.model_copy(
+            update={
+                "alert_count": active_alert_counts.get(channel.camera_id, 0),
+                "focus_recommended": channel.camera_id in focus_recommended_cameras,
+                "focused": channel.camera_id == focus_camera_id,
+            }
+        )
+        for channel in channels
+    ]
+
+
 def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnapshotRead:
     now = datetime.now(UTC)
+    settings = get_settings()
     (
         cameras,
         result_statuses,
         active_sessions_by_camera,
+        analysis_bindings_by_session_id,
         recording_statuses,
         result_events,
         platform_events,
@@ -375,6 +428,7 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
         result_statuses=result_statuses,
         recording_statuses=recording_statuses,
         active_sessions_by_camera=active_sessions_by_camera,
+        analysis_bindings_by_session_id=analysis_bindings_by_session_id,
         focus_camera_id=None,
         recent_events=recent_events,
         active_alert_counts={},
@@ -389,11 +443,15 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
         now=now,
     )
     channels = _mark_focused_channels(channels, focus_camera_id=focus.camera_id)
+    publication_policy = settings.realtime_publication_policy
     media = build_media_descriptors(
         db=db,
         user_id=user_id,
         channels=channels,
         focus_camera_id=focus.camera_id,
+        publication_policy=publication_policy,
+        eager_secondary_limit=settings.realtime_dashboard_eager_secondary_limit,
+        ttl_seconds=settings.realtime_media_ticket_ttl_seconds,
         now=now,
     )
     active_platform_events = build_platform_runtime_events(
@@ -409,25 +467,25 @@ def build_dashboard_snapshot(db: Session, user_id: int) -> RealtimeDashboardSnap
     refreshed_platform_events = _refresh_platform_history_events(platform_events, active_platform_events)
     events = merge_realtime_events(result_events, refreshed_platform_events, active_platform_events)
     active_alert_counts = _count_active_alerts_by_camera(active_platform_events)
-    channels = _mark_focused_channels(
-        build_channel_summaries(
-            db,
-            cameras=cameras,
-            result_statuses=result_statuses,
-            recording_statuses=recording_statuses,
-            active_sessions_by_camera=active_sessions_by_camera,
-            focus_camera_id=focus.camera_id,
-            recent_events=events,
-            active_alert_counts=active_alert_counts,
-            now=now,
-        ),
+    channels = _refresh_channel_projection_state(
+        channels,
         focus_camera_id=focus.camera_id,
+        recent_events=events,
+        active_alert_counts=active_alert_counts,
+    )
+    projection = read_realtime_projection_revision(
+        dropped_message_count=get_realtime_event_hub().dropped_message_count(
+            user_id=user_id,
+        ),
     )
     return RealtimeDashboardSnapshotRead(
         channels=channels,
         focus=focus,
         events=events,
         media=media,
+        publication_policy=publication_policy,
+        projection_revision=projection.revision,
+        dropped_message_count=projection.dropped_message_count,
         server_time=now,
         ws_ticket=issue_ws_ticket(user_id=user_id),
     )
@@ -439,12 +497,29 @@ def _load_dashboard_context(
     list[Camera],
     dict[int, CameraResultStatusRead],
     dict[int, StreamSession],
+    dict[int, ResolvedStreamAnalysisBinding],
     dict[int, dict[str, object]],
     list[RealtimeEventRead],
     list[RealtimeEventRead],
 ]:
     cameras = list_cameras(db)
     camera_ids = [camera.id for camera in cameras]
+    active_sessions_by_camera: dict[int, StreamSession] = {}
+    for stream_session in list_active_stream_sessions(db, camera_ids=camera_ids):
+        if stream_session.camera_id not in active_sessions_by_camera:
+            active_sessions_by_camera[stream_session.camera_id] = stream_session
+    analysis_bindings_by_session_id = resolve_stream_analysis_bindings(
+        db,
+        stream_sessions=active_sessions_by_camera.values(),
+    )
+    result_version_ids_by_camera = {
+        camera_id: (
+            None
+            if active_session.id not in analysis_bindings_by_session_id
+            else analysis_bindings_by_session_id[int(active_session.id)].active_result_version_id
+        )
+        for camera_id, active_session in active_sessions_by_camera.items()
+    }
     runtime_manager = get_ingestion_runtime_manager()
     result_snapshots = {
         camera_id: runtime_manager.get_result_snapshot(camera_id)
@@ -452,21 +527,37 @@ def _load_dashboard_context(
     }
     result_statuses = {
         item.camera_id: item
-        for item in list_camera_result_statuses(db, camera_ids, result_snapshots)
+        for item in list_camera_result_statuses(
+            db,
+            camera_ids,
+            result_snapshots,
+            result_version_ids_by_camera=result_version_ids_by_camera,
+        )
     }
-    active_sessions_by_camera = {
-        stream_session.camera_id: stream_session
-        for stream_session in list_stream_sessions(db)
-        if stream_session.stopped_at is None
-    }
-    recording_statuses = {
-        camera_id: get_camera_recording_status(db, camera_id)
-        for camera_id in camera_ids
-    }
+    recording_statuses = _load_recording_statuses(
+        db,
+        camera_ids=camera_ids,
+    )
     event_limit = get_settings().realtime_event_limit
     result_events = _list_recent_result_events(db, camera_ids=camera_ids, limit=event_limit)
     platform_events = _list_recent_platform_events(db, camera_ids=camera_ids, limit=event_limit)
-    return cameras, result_statuses, active_sessions_by_camera, recording_statuses, result_events, platform_events
+    return (
+        cameras,
+        result_statuses,
+        active_sessions_by_camera,
+        analysis_bindings_by_session_id,
+        recording_statuses,
+        result_events,
+        platform_events,
+    )
+
+
+def _load_recording_statuses(
+    db: Session,
+    *,
+    camera_ids: list[int],
+) -> dict[int, dict[str, object]]:
+    return list_camera_recording_statuses(db, camera_ids)
 
 
 def resolve_focus_state(
@@ -552,14 +643,24 @@ def build_channel_summaries(
     result_statuses: dict[int, CameraResultStatusRead],
     recording_statuses: dict[int, dict[str, object]],
     active_sessions_by_camera: dict[int, StreamSession],
+    analysis_bindings_by_session_id: dict[int, ResolvedStreamAnalysisBinding],
     focus_camera_id: int | None,
     recent_events: list[RealtimeEventRead],
     active_alert_counts: dict[int, int] | None = None,
     now: datetime,
 ) -> list[RealtimeChannelSummaryRead]:
+    result_version_ids_by_camera = {
+        camera_id: (
+            None
+            if int(active_session.id) not in analysis_bindings_by_session_id
+            else analysis_bindings_by_session_id[int(active_session.id)].active_result_version_id
+        )
+        for camera_id, active_session in active_sessions_by_camera.items()
+    }
     latest_frame_summaries = list_camera_latest_frame_summaries(
         db,
         [camera.id for camera in cameras],
+        result_version_ids_by_camera=result_version_ids_by_camera,
     )
     focus_recommended_cameras = {
         event.camera_id
@@ -569,6 +670,11 @@ def build_channel_summaries(
     summaries: list[RealtimeChannelSummaryRead] = []
     for camera in cameras:
         active_session = active_sessions_by_camera.get(camera.id)
+        analysis_binding = (
+            None
+            if active_session is None
+            else analysis_bindings_by_session_id.get(int(active_session.id))
+        )
         result_status = result_statuses.get(camera.id)
         recording_status = recording_statuses[camera.id]
         latest_frame_summary = latest_frame_summaries.get(
@@ -588,11 +694,12 @@ def build_channel_summaries(
             result_status.latest_error if result_status is not None else None,
             recording_status.get("latest_error"),
         )
-        analysis_state = "stopped" if active_session is None else active_session.analysis_state
+        analysis_state = "stopped" if analysis_binding is None else analysis_binding.analysis_state
         overlay_status, overlay_status_reason = _resolve_overlay_status(
             db,
             camera_id=camera.id,
             active_session=active_session,
+            analysis_binding=analysis_binding,
             now=now,
         )
         summaries.append(
@@ -612,11 +719,19 @@ def build_channel_summaries(
                 analysis_state=analysis_state,
                 overlay_status=overlay_status,
                 overlay_status_reason=overlay_status_reason,
-                analysis_origin=None if active_session is None else active_session.analysis_origin,
-                active_result_version_id=None if active_session is None else active_session.active_result_version_id,
-                active_analysis_job_id=None if active_session is None else active_session.active_analysis_job_id,
-                analysis_failure_stage=None if active_session is None else active_session.analysis_failure_stage,
-                analysis_failure_reason=None if active_session is None else active_session.analysis_failure_reason,
+                analysis_origin=None if analysis_binding is None else analysis_binding.analysis_origin,
+                active_result_version_id=None
+                if analysis_binding is None
+                else analysis_binding.active_result_version_id,
+                active_analysis_job_id=None
+                if analysis_binding is None
+                else analysis_binding.active_analysis_job_id,
+                analysis_failure_stage=None
+                if analysis_binding is None
+                else analysis_binding.analysis_failure_stage,
+                analysis_failure_reason=None
+                if analysis_binding is None
+                else analysis_binding.analysis_failure_reason,
                 history_handoff_url=build_history_handoff(camera.id, anchor_at=anchor_at),
                 focused=camera.id == focus_camera_id,
             )
@@ -630,32 +745,48 @@ def build_media_descriptors(
     user_id: int,
     channels: list[RealtimeChannelSummaryRead],
     focus_camera_id: int | None,
+    publication_policy: PublicationPolicy,
+    eager_secondary_limit: int,
+    ttl_seconds: int,
     now: datetime,
 ) -> list[RealtimeMediaDescriptorRead]:
-    ttl_seconds = get_settings().realtime_media_ticket_ttl_seconds
     media_provider = get_realtime_media_provider()
+    published_camera_ids = resolve_published_camera_ids(
+        ordered_camera_ids=[channel.camera_id for channel in channels],
+        focus_camera_id=focus_camera_id,
+        publication_policy=publication_policy,
+        eager_secondary_limit=eager_secondary_limit,
+    )
     descriptors: list[RealtimeMediaDescriptorRead] = []
     for channel in channels:
         profile = "primary" if channel.camera_id == focus_camera_id else "tile"
         status = "unavailable"
+        latest_segment_end = None
         if channel.active_stream_session_id is not None:
-            try:
-                media_state = media_provider.materialize(
-                    db,
-                    camera_id=channel.camera_id,
-                    camera_slug=channel.camera_slug,
-                    stream_session_id=channel.active_stream_session_id,
-                    profile=profile,
-                )
-            except Exception:
-                LOGGER.exception(
-                    "Failed to refresh realtime media for camera %s stream session %s",
-                    channel.camera_id,
-                    channel.active_stream_session_id,
-                )
-                status = "degraded"
+            should_materialize = channel.camera_id in published_camera_ids
+            if not should_materialize:
+                status = "standby"
             else:
-                status = media_state.profiles[profile].status
+                try:
+                    media_state = _describe_realtime_media_state(
+                        media_provider,
+                        db,
+                        camera_id=channel.camera_id,
+                        camera_slug=channel.camera_slug,
+                        stream_session_id=channel.active_stream_session_id,
+                        profile=profile,
+                    )
+                except Exception as exc:
+                    LOGGER.exception(
+                        "Failed to refresh realtime media for camera %s stream session %s: %s",
+                        channel.camera_id,
+                        channel.active_stream_session_id,
+                        exc,
+                    )
+                    status = "degraded"
+                else:
+                    status = media_state.profiles[profile].status
+                    latest_segment_end = media_state.latest_segment_end
         descriptors.append(
             RealtimeMediaDescriptorRead(
                 camera_id=channel.camera_id,
@@ -667,9 +798,37 @@ def build_media_descriptors(
                 expires_at=now + timedelta(seconds=ttl_seconds),
                 latency_class="live-window",
                 status=status,
+                latest_segment_end=latest_segment_end,
             )
         )
     return descriptors
+
+
+def _describe_realtime_media_state(
+    media_provider: object,
+    db: Session,
+    *,
+    camera_id: int,
+    camera_slug: str,
+    stream_session_id: int | None,
+    profile: str,
+):
+    describe = getattr(media_provider, "describe", None)
+    if callable(describe):
+        return describe(
+            db,
+            camera_id=camera_id,
+            camera_slug=camera_slug,
+            stream_session_id=stream_session_id,
+            profile=profile,
+        )
+    return media_provider.materialize(
+        db,
+        camera_id=camera_id,
+        camera_slug=camera_slug,
+        stream_session_id=stream_session_id,
+        profile=profile,
+    )
 
 
 def _platform_event_signature(
@@ -1367,6 +1526,7 @@ def update_focus_preference(
     db.add(preference)
     db.commit()
 
+    advance_realtime_projection_revision()
     snapshot = build_dashboard_snapshot(db, user_id)
     focus_state = snapshot.focus
     try:
@@ -1402,13 +1562,20 @@ def query_realtime_overlay(
         )
         .order_by(desc(StreamSession.started_at), desc(StreamSession.id))
     )
-    if active_stream_session is not None and active_stream_session.active_result_version_id is not None:
+    if active_stream_session is not None:
+        active_result_version_id = resolve_active_result_version_id_for_session(
+            db,
+            stream_session=active_stream_session,
+        )
+    else:
+        active_result_version_id = None
+    if active_stream_session is not None and active_result_version_id is not None:
         latest_available_timestamp = db.scalar(
             select(FrameResult.absolute_timestamp)
             .where(
                 FrameResult.camera_id == camera_id,
                 FrameResult.stream_session_id == active_stream_session.id,
-                FrameResult.analysis_result_version_id == active_stream_session.active_result_version_id,
+                FrameResult.analysis_result_version_id == active_result_version_id,
             )
             .order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id))
             .limit(1)
@@ -1421,7 +1588,13 @@ def query_realtime_overlay(
                 window_span = resolved_end - resolved_start
                 resolved_end = latest_available_timestamp
                 resolved_start = resolved_end - window_span
-    return query_camera_result_overlay(db, camera_id, start=resolved_start, end=resolved_end)
+    return query_camera_result_overlay(
+        db,
+        camera_id,
+        start=resolved_start,
+        end=resolved_end,
+        result_version_id=active_result_version_id,
+    )
 
 
 def build_history_handoff(camera_id: int, *, anchor_at: datetime | None) -> str:

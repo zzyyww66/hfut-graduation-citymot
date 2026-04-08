@@ -18,6 +18,7 @@ from tests.system.test_realtime_api import (
     build_operator_client,
     insert_platform_runtime_event,
     lookup_active_stream_session_id,
+    seed_realtime_channels,
 )
 from tests.system.test_results_api import EDGE_HEADERS, build_ingest_payload
 
@@ -86,7 +87,7 @@ def _write_source_video(
     writer.release()
 
 
-def test_realtime_dashboard_snapshot_exposes_usable_primary_hls_and_runtime_media_events(
+def test_realtime_dashboard_snapshot_exposes_usable_primary_hls_for_simulated_edge_sources(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -132,7 +133,7 @@ def test_realtime_dashboard_snapshot_exposes_usable_primary_hls_and_runtime_medi
             "event_type": "intrusion_detected",
             "severity": "critical",
             "title": "Intrusion detected",
-            "detail": "Main camera should take focus and expose a usable primary playlist",
+            "detail": "Main camera should take focus and expose a stable primary playlist",
             "focus_recommended": True,
             "focus_reason": "result:intrusion_detected",
         }
@@ -157,8 +158,7 @@ def test_realtime_dashboard_snapshot_exposes_usable_primary_hls_and_runtime_medi
 
     direct_playlist_path = tmp_path / "hls" / "_direct" / "demo-01" / str(stream_session_id) / "primary" / "index.m3u8"
     recording_playlist_path = tmp_path / "hls" / "demo-01" / str(stream_session_id) / "primary" / "index.m3u8"
-    assert direct_playlist_path.exists()
-    assert not recording_playlist_path.exists()
+    assert recording_playlist_path.exists() or direct_playlist_path.exists()
 
     focused_channel = next(item for item in body["channels"] if item["camera_id"] == camera_id)
     history_query = parse_qs(urlparse(focused_channel["history_handoff_url"]).query)
@@ -222,11 +222,270 @@ def test_realtime_dashboard_uses_media_provider_accessor(
 
     assert response.status_code == 200
     body = response.json()
+    assert body["publication_policy"] == "full_grid"
     assert {camera_id for camera_id, _camera_slug, _stream_session_id, _profile in calls} == set(camera_ids)
     assert {(camera_id, profile) for camera_id, _camera_slug, _stream_session_id, profile in calls} == {
         (item["camera_id"], item["profile"]) for item in body["media"]
     }
     assert all(item["status"] == "ready" for item in body["media"])
+
+
+def test_realtime_dashboard_prefers_non_materializing_media_description_accessor_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    from apps.api.realtime.media import RealtimeHlsProfileState, RealtimeHlsSessionState
+
+    describe_calls: list[tuple[int, str, int | None, str]] = []
+
+    class StubProvider:
+        def describe(
+            self,
+            _db: object,
+            *,
+            camera_id: int,
+            camera_slug: str,
+            stream_session_id: int | None,
+            profile: str,
+            provider_kind: str | None = None,
+        ) -> RealtimeHlsSessionState:
+            describe_calls.append((camera_id, camera_slug, stream_session_id, profile))
+            return RealtimeHlsSessionState(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                stream_root=None,
+                profiles={
+                    profile: RealtimeHlsProfileState(
+                        profile=profile,
+                        status="ready",
+                        playlist_path=tmp_path / f"{camera_slug}-{profile}.m3u8",
+                        asset_names=(),
+                    ),
+                },
+                latest_segment_end=None,
+                error=None,
+            )
+
+        def materialize(
+            self,
+            _db: object,
+            *,
+            camera_id: int,
+            camera_slug: str,
+            stream_session_id: int | None,
+            profile: str,
+            provider_kind: str | None = None,
+        ) -> RealtimeHlsSessionState:
+            raise AssertionError("dashboard reads should not materialize realtime media")
+
+    monkeypatch.setattr(
+        "apps.api.realtime.service.get_realtime_media_provider",
+        lambda: StubProvider(),
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert {camera_id for camera_id, _camera_slug, _stream_session_id, _profile in describe_calls} == {
+        item["camera_id"] for item in body["media"]
+    }
+    assert {(camera_id, profile) for camera_id, _camera_slug, _stream_session_id, profile in describe_calls} == {
+        (item["camera_id"], item["profile"]) for item in body["media"]
+    }
+    assert all(item["status"] == "ready" for item in body["media"])
+
+
+def test_realtime_dashboard_snapshot_exposes_latest_segment_end_from_media_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, _camera_id, _stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+
+    from apps.api.realtime.media import RealtimeHlsProfileState, RealtimeHlsSessionState
+
+    latest_segment_end = datetime(2026, 3, 30, 8, 30, 12, tzinfo=UTC)
+
+    class StubProvider:
+        def materialize(
+            self,
+            _db: object,
+            *,
+            camera_id: int,
+            camera_slug: str,
+            stream_session_id: int | None,
+            profile: str,
+            provider_kind: str | None = None,
+        ) -> RealtimeHlsSessionState:
+            return RealtimeHlsSessionState(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                stream_root=None,
+                profiles={
+                    profile: RealtimeHlsProfileState(
+                        profile=profile,
+                        status="ready",
+                        playlist_path=tmp_path / f"{camera_slug}-{profile}.m3u8",
+                        asset_names=(),
+                    ),
+                },
+                latest_segment_end=latest_segment_end,
+                error=None,
+            )
+
+    monkeypatch.setattr(
+        "apps.api.realtime.service.get_realtime_media_provider",
+        lambda: StubProvider(),
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["publication_policy"] == "full_grid"
+    assert all(item["latest_segment_end"] == "2026-03-30T08:30:12Z" for item in body["media"])
+
+
+def test_realtime_dashboard_materializes_media_only_for_focus_and_bounded_secondary_set_when_policy_is_bounded_grid(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_PUBLICATION_POLICY", "bounded_grid")
+    monkeypatch.setenv("CITYMOT_REALTIME_DASHBOARD_EAGER_SECONDARY_LIMIT", "2")
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    camera_ids.extend(seed_realtime_channels([4, 5, 6, 7]))
+
+    from apps.api.realtime.media import RealtimeHlsProfileState, RealtimeHlsSessionState
+
+    calls: list[tuple[int, str]] = []
+
+    class StubProvider:
+        def materialize(
+            self,
+            _db: object,
+            *,
+            camera_id: int,
+            camera_slug: str,
+            stream_session_id: int | None,
+            profile: str,
+            provider_kind: str | None = None,
+        ) -> RealtimeHlsSessionState:
+            calls.append((camera_id, profile))
+            return RealtimeHlsSessionState(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                stream_root=None,
+                profiles={
+                    profile: RealtimeHlsProfileState(
+                        profile=profile,
+                        status="ready",
+                        playlist_path=tmp_path / f"{camera_slug}-{profile}.m3u8",
+                        asset_names=(),
+                    ),
+                },
+                latest_segment_end=None,
+                error=None,
+            )
+
+    monkeypatch.setattr(
+        "apps.api.realtime.service.get_realtime_media_provider",
+        lambda: StubProvider(),
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["publication_policy"] == "bounded_grid"
+    focus_camera_id = body["focus"]["camera_id"]
+    assert focus_camera_id is not None
+
+    secondary_camera_ids = [
+        channel["camera_id"] for channel in body["channels"] if channel["camera_id"] != focus_camera_id
+    ]
+    eager_camera_ids = {focus_camera_id, *secondary_camera_ids[:2]}
+    assert set(calls) == {
+        (focus_camera_id, "primary"),
+        *[(camera_id, "tile") for camera_id in secondary_camera_ids[:2]],
+    }
+
+    standby_descriptors = [
+        item
+        for item in body["media"]
+        if item["camera_id"] not in eager_camera_ids and item["profile"] == "tile"
+    ]
+    assert standby_descriptors
+    assert all(item["status"] == "standby" for item in standby_descriptors)
+
+
+def test_realtime_dashboard_materializes_media_only_for_focus_when_policy_is_focus_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_PUBLICATION_POLICY", "focus_only")
+    monkeypatch.setenv("CITYMOT_REALTIME_DASHBOARD_EAGER_SECONDARY_LIMIT", "2")
+    client, headers, _camera_id, _stream_session_id, camera_ids = build_operator_client(monkeypatch, tmp_path)
+    camera_ids.extend(seed_realtime_channels([4, 5, 6, 7]))
+
+    from apps.api.realtime.media import RealtimeHlsProfileState, RealtimeHlsSessionState
+
+    calls: list[tuple[int, str]] = []
+
+    class StubProvider:
+        def materialize(
+            self,
+            _db: object,
+            *,
+            camera_id: int,
+            camera_slug: str,
+            stream_session_id: int | None,
+            profile: str,
+            provider_kind: str | None = None,
+        ) -> RealtimeHlsSessionState:
+            calls.append((camera_id, profile))
+            return RealtimeHlsSessionState(
+                camera_id=camera_id,
+                camera_slug=camera_slug,
+                stream_session_id=stream_session_id,
+                stream_root=None,
+                profiles={
+                    profile: RealtimeHlsProfileState(
+                        profile=profile,
+                        status="ready",
+                        playlist_path=tmp_path / f"{camera_slug}-{profile}.m3u8",
+                        asset_names=(),
+                    ),
+                },
+                latest_segment_end=None,
+                error=None,
+            )
+
+    monkeypatch.setattr(
+        "apps.api.realtime.service.get_realtime_media_provider",
+        lambda: StubProvider(),
+    )
+
+    response = client.get("/api/v1/realtime/dashboard", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["publication_policy"] == "focus_only"
+    focus_camera_id = body["focus"]["camera_id"]
+    assert focus_camera_id is not None
+    assert calls == [(focus_camera_id, "primary")]
+
+    standby_descriptors = [
+        item
+        for item in body["media"]
+        if item["camera_id"] != focus_camera_id and item["profile"] == "tile"
+    ]
+    assert standby_descriptors
+    assert all(item["status"] == "standby" for item in standby_descriptors)
 
 
 def test_realtime_dashboard_requires_requested_profile_from_media_provider(

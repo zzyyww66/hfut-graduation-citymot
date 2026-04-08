@@ -26,8 +26,14 @@ _NEW_ANALYSIS_JOB_TYPE = sa.Enum(
 )
 
 
+def _is_sqlite(op_module) -> bool:
+    bind = op_module.get_context().bind
+    return bind is not None and bind.dialect.name == "sqlite"
+
+
 def upgrade() -> None:
-    with op.batch_alter_table("analysis_jobs", recreate="always") as batch_op:
+    recreate = "always" if _is_sqlite(op) else "auto"
+    with op.batch_alter_table("analysis_jobs", recreate=recreate) as batch_op:
         batch_op.drop_constraint("fk_analysis_jobs_requested_by_user_id_users", type_="foreignkey")
         batch_op.alter_column(
             "requested_by_user_id",

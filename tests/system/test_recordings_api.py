@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from apps.api.db.models import Camera, RecordingSegment, StreamSession
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
+from apps.api.recordings import service as recordings_service
 from tests.system.test_auth_api import (
     bearer_headers,
     build_client_with_seeded_canonical_roles,
@@ -105,6 +106,80 @@ def add_segment(
     session.add(segment)
     session.flush()
     return segment
+
+
+def test_list_camera_recording_statuses_only_materializes_latest_rows_per_camera(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    build_admin_client(monkeypatch, tmp_path)
+    base = datetime(2026, 3, 29, 12, 0, tzinfo=UTC)
+
+    with SessionLocal() as session:
+        camera_ids: list[int] = []
+        for index in range(1, 4):
+            camera = create_camera(
+                session,
+                slug=f"recording-status-cam-{index:02d}",
+                source_uri=str(tmp_path / f"recording-status-{index:02d}.mp4"),
+            )
+            stream_session = create_stream_session(
+                session,
+                camera_id=camera.id,
+                source_uri=str(tmp_path / f"recording-status-{index:02d}.mp4"),
+            )
+            for segment_index in range(4):
+                add_segment(
+                    session,
+                    camera_id=camera.id,
+                    stream_session_id=stream_session.id,
+                    segment_index=segment_index,
+                    start_timestamp=base + timedelta(minutes=index, seconds=segment_index * 10),
+                    end_timestamp=base + timedelta(minutes=index, seconds=(segment_index + 1) * 10),
+                    status="finalized",
+                    integrity_flag="ok",
+                    local_path=tmp_path / f"recording-status-{index:02d}-{segment_index}",
+                    retention_expires_at=base + timedelta(days=7, minutes=index, seconds=segment_index),
+                )
+            camera_ids.append(camera.id)
+        session.commit()
+
+    class LimitedScalarResult:
+        def __init__(self, result, *, limit: int, label: str) -> None:
+            self._result = result
+            self._limit = limit
+            self._label = label
+
+        def __iter__(self):
+            yielded = 0
+            for item in self._result:
+                yielded += 1
+                if yielded > self._limit:
+                    raise AssertionError(
+                        f"{self._label} should not materialize more than {self._limit} recording rows"
+                    )
+                yield item
+
+    with SessionLocal() as session:
+        original_scalars = session.scalars
+
+        def limiting_scalars(statement, *args, **kwargs):
+            result = original_scalars(statement, *args, **kwargs)
+            normalized = " ".join(str(statement).lower().split())
+            if "from recording_segments" not in normalized:
+                return result
+            label = (
+                "next-expiry query"
+                if "retention_expires_at is not null" in normalized
+                else "latest-segment query"
+            )
+            return LimitedScalarResult(result, limit=len(camera_ids), label=label)
+
+        monkeypatch.setattr(session, "scalars", limiting_scalars)
+        statuses = recordings_service.list_camera_recording_statuses(session, camera_ids)
+
+    assert set(statuses) == set(camera_ids)
+    assert all(status["latest_segment_status"] == "finalized" for status in statuses.values())
 
 
 def test_recordings_segments_query_returns_overlapping_segments_gaps_and_status_summary(
