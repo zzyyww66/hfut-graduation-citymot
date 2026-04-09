@@ -733,6 +733,7 @@ def build_channel_summaries(
                 if analysis_binding is None
                 else analysis_binding.analysis_failure_reason,
                 history_handoff_url=build_history_handoff(camera.id, anchor_at=anchor_at),
+                video_url=f"/api/v1/demo/videos/{camera.slug}.mp4",
                 focused=camera.id == focus_camera_id,
             )
         )

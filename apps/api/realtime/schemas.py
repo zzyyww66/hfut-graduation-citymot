@@ -44,6 +44,7 @@ class RealtimeChannelSummaryRead(BaseModel):
     analysis_failure_stage: str | None = None
     analysis_failure_reason: str | None = None
     history_handoff_url: str
+    video_url: str | None = None
     focused: bool
 
 
