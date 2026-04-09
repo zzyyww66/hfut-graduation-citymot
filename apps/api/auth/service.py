@@ -7,7 +7,6 @@ SECTION_PERMISSION_MAP = {
     "overview": "overview:view",
     "realtime": "realtime:view",
     "history": "history:view",
-    "algorithm-lab": "algorithm_lab:view",
     "devices": "devices:view",
     "system": "system:view",
 }

@@ -71,8 +71,8 @@ export function HistorySelectionBar({
     <section className="history-selection" data-testid="history-selection-region">
       <div className="history-selection__lead">
         <div>
-          <p className="page__eyebrow">Selection and timeline</p>
-          <h3 className="history-selection__title">Shared replay anchor</h3>
+          <p className="page__eyebrow">选择与时间轴</p>
+          <h3 className="history-selection__title">共享回放锚点</h3>
         </div>
         <p
           className="history-selection__anchor"
@@ -84,7 +84,7 @@ export function HistorySelectionBar({
 
       <div className="history-selection__control-grid">
         <fieldset className="history-selection__fieldset">
-          <legend className="history-selection__legend">Replay mode</legend>
+          <legend className="history-selection__legend">回放模式</legend>
           <label className="history-selection__choice">
             <input
               checked={replayMode === "single"}
@@ -95,7 +95,7 @@ export function HistorySelectionBar({
               }}
               type="radio"
             />
-            <span>Single camera replay</span>
+            <span>单摄像头回放</span>
           </label>
           <label className="history-selection__choice">
             <input
@@ -107,12 +107,12 @@ export function HistorySelectionBar({
               }}
               type="radio"
             />
-            <span>Synchronized replay</span>
+            <span>同步回放</span>
           </label>
         </fieldset>
 
         <fieldset className="history-selection__fieldset">
-          <legend className="history-selection__legend">Primary replay camera</legend>
+          <legend className="history-selection__legend">主回放摄像头</legend>
           {availableCameras.map((camera) => (
             <label key={`primary-${camera.camera_id}`} className="history-selection__choice">
               <input
@@ -124,13 +124,13 @@ export function HistorySelectionBar({
                 }}
                 type="radio"
               />
-              <span>{`Replay camera ${camera.display_name}`}</span>
+              <span>{`回放摄像头 ${camera.display_name}`}</span>
             </label>
           ))}
         </fieldset>
 
         <fieldset className="history-selection__fieldset">
-          <legend className="history-selection__legend">Synchronized channels</legend>
+          <legend className="history-selection__legend">同步通道</legend>
           {availableCameras.map((camera) => {
             const isPrimary = camera.camera_id === primaryCameraId;
             const isIncluded = selectedCameraIds.includes(camera.camera_id);
@@ -145,7 +145,7 @@ export function HistorySelectionBar({
                   }}
                   type="checkbox"
                 />
-                <span>{`Include camera ${camera.display_name}`}</span>
+                <span>{`包含摄像头 ${camera.display_name}`}</span>
               </label>
             );
           })}
@@ -154,10 +154,10 @@ export function HistorySelectionBar({
 
       <div className="history-selection__controls">
         <label className="history-selection__slider-label" htmlFor="history-anchor-slider">
-          Shared replay anchor
+          共享回放锚点
         </label>
         <input
-          aria-label="Shared replay anchor"
+          aria-label="共享回放锚点"
           className="history-selection__slider"
           disabled={controlsDisabled}
           id="history-anchor-slider"
@@ -179,7 +179,7 @@ export function HistorySelectionBar({
       </div>
 
       {isRefreshing ? (
-        <p className="history-selection__status">Refreshing replay workspace...</p>
+        <p className="history-selection__status">正在刷新回放工作区...</p>
       ) : null}
 
       <div className="history-selection__timelines">
@@ -189,7 +189,7 @@ export function HistorySelectionBar({
             anchorAt={anchorAt}
             cameraLabel={
               availableCameras.find((camera) => camera.camera_id === timeline.camera_id)
-                ?.display_name ?? `Camera ${timeline.camera_id}`
+                ?.display_name ?? `摄像头 ${timeline.camera_id}`
             }
             timeline={timeline}
             windowEnd={windowEnd}

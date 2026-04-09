@@ -633,7 +633,7 @@ describe("DevicesPage", () => {
     renderAppAtDevices(session);
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
+      await screen.findByRole("heading", { level: 2, name: "Device Management" }),
     ).toBeInTheDocument();
     expect(screen.getByLabelText("Edge node slug")).toBeDisabled();
     expect(screen.getByLabelText("Camera slug")).toBeDisabled();
@@ -707,7 +707,7 @@ describe("DevicesPage", () => {
     renderAppAtDevices(createSession());
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
+      await screen.findByRole("heading", { level: 2, name: "Device Management" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Phase 3 device operations")).toBeInTheDocument();
     expect(
@@ -776,7 +776,7 @@ describe("DevicesPage", () => {
     renderAppAtDevices(createSession());
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
+      await screen.findByRole("heading", { level: 2, name: "Device Management" }),
     ).toBeInTheDocument();
 
     const stopSessionButton = await screen.findByRole("button", {
@@ -1766,7 +1766,7 @@ describe("DevicesPage", () => {
       }),
     );
 
-    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+    await screen.findByRole("heading", { level: 2, name: "Device Management" });
     await screen.findByRole("button", { name: "Start session for Read Only Camera" });
 
     expect(screen.getByText("Read-only access")).toBeInTheDocument();
@@ -1782,7 +1782,7 @@ describe("DevicesPage", () => {
 
     renderAppAtDevices(createSession());
 
-    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+    await screen.findByRole("heading", { level: 2, name: "Device Management" });
     await waitFor(() => {
       expect(screen.getByLabelText("Edge node slug")).toBeEnabled();
     });
@@ -1891,7 +1891,7 @@ describe("DevicesPage", () => {
 
     renderAppAtDevices(createSession());
 
-    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+    await screen.findByRole("heading", { level: 2, name: "Device Management" });
     await waitFor(() => {
       expect(screen.getByLabelText("Camera slug")).toBeEnabled();
     });
@@ -2015,7 +2015,7 @@ describe("DevicesPage", () => {
 
       renderAppAtDevices(createSession());
 
-      await screen.findByRole("heading", { level: 1, name: "Device Management" });
+      await screen.findByRole("heading", { level: 2, name: "Device Management" });
 
       const northGateCard = screen
         .getByRole("button", { name: "Stop session for North Gate" })
@@ -2077,7 +2077,7 @@ describe("DevicesPage", () => {
 
     renderAppAtDevices(createSession());
 
-    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+    await screen.findByRole("heading", { level: 2, name: "Device Management" });
     await waitFor(() => {
       expect(screen.getByLabelText("Edge node slug")).toBeEnabled();
     });
@@ -2176,7 +2176,7 @@ describe("DevicesPage", () => {
 
     renderAppAtDevices(createSession());
 
-    await screen.findByRole("heading", { level: 1, name: "Device Management" });
+    await screen.findByRole("heading", { level: 2, name: "Device Management" });
 
     expect(screen.getByRole("button", { name: "Edit camera North Gate" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Delete camera North Gate" })).toBeDisabled();

@@ -18,85 +18,47 @@ export const SHELL_SECTIONS: ShellSection[] = [
   {
     key: "overview",
     path: "/",
-    label: "Overview",
-    navPhase: "Foundation",
-    description:
-      "Phase 1 establishes the platform shell, API boundary, and navigation structure.",
-    phaseTag: "Phase 1",
-    placeholderOnly: true,
-    futurePhases: [
-      "Online device count",
-      "Active streams",
-      "Storage and service health summaries",
-    ],
+    label: "总览",
+    navPhase: "",
+    description: "系统总览，包含健康状态、设备摘要与快捷导航。",
+    phaseTag: "总览",
+    futurePhases: [],
   },
   {
     key: "realtime",
     path: "/realtime",
-    label: "Realtime Control Tower",
-    navPhase: "Phase 6",
-    description:
-      "Phase 6 control tower with one dominant analysis channel, live secondaries, and operator-led focus controls.",
-    phaseTag: "Phase 6 dashboard",
-    futurePhases: [
-      "Reconnect and stale-state operator UX",
-      "Event-to-focus handoff and history transfer workflows",
-      "Responsive drawer treatment for dense incident review",
-    ],
+    label: "实时监控",
+    navPhase: "",
+    description: "多摄像头实时监控，支持检测框叠加与操作员聚焦控制。",
+    phaseTag: "实时监控",
+    futurePhases: [],
   },
   {
     key: "history",
     path: "/history",
-    label: "Historical Analysis",
-    navPhase: "Phase 8",
-    description:
-      "Phase 8 history analysis workspace with offline re-analysis, result-version switching, track search, and replay handoff.",
-    phaseTag: "Phase 8 history analysis workspace",
-    futurePhases: ["Event-query handoff in Phase 9"],
-  },
-  {
-    key: "algorithm-lab",
-    path: "/algorithm-lab",
-    label: "Algorithm Lab",
-    navPhase: "Phase 10",
-    description:
-      "Reserved for frame-accurate tracker explanation and baseline-vs-improved comparison.",
-    phaseTag: "Reserved for Phase 10",
-    placeholderOnly: true,
-    futurePhases: [
-      "Evolution mode",
-      "Decision explanations",
-      "Baseline-vs-improved comparison",
-    ],
+    label: "历史分析",
+    navPhase: "",
+    description: "历史分析工作区，支持离线重分析、结果版本管理、轨迹搜索与回放。",
+    phaseTag: "历史分析",
+    futurePhases: [],
   },
   {
     key: "devices",
     path: "/devices",
-    label: "Device Management",
-    navPhase: "Phase 3",
-    description:
-      "Phase 3 device operations with camera registry, source setup, and stream-session controls.",
-    phaseTag: "Phase 3",
-    futurePhases: [
-      "Recording indicators from Phase 4",
-      "Edge result ingest from Phase 5",
-      "Rule lifecycle management in Phase 9",
-    ],
+    label: "设备管理",
+    navPhase: "",
+    description: "摄像头注册、边缘节点管理、流会话与录制健康状态。",
+    phaseTag: "设备管理",
+    futurePhases: [],
   },
   {
     key: "system",
     path: "/system",
-    label: "System Management",
-    navPhase: "Phase 2+",
-    description:
-      "Reserved for users, permissions, audit logs, analysis jobs, and platform settings.",
-    phaseTag: "Reserved for Phase 2 and later",
-    placeholderOnly: true,
-    futurePhases: [
-      "Users, roles, and permissions",
-      "Audit logs",
-      "Analysis jobs and system settings",
-    ],
+    label: "系统管理",
+    navPhase: "",
+    description: "用户、角色、权限与审计日志。",
+    phaseTag: "系统管理",
+    futurePhases: [],
   },
 ];
 
@@ -131,15 +93,14 @@ export function AppShell() {
         <main className="workspace">
           <section className="page">
             <div>
-              <p className="page__eyebrow">Access required</p>
-              <h1 className="page__title">No shell sections assigned</h1>
+              <p className="page__eyebrow">需要权限</p>
+              <h1 className="page__title">未分配任何功能模块</h1>
             </div>
             <p className="page__description">
-              This account authenticated successfully, but it does not currently
-              map to any frontend section.
+              账户验证成功，但当前未分配任何前端功能模块。
             </p>
             <button className="session-button" onClick={logout} type="button">
-              Log out
+              退出登录
             </button>
           </section>
         </main>
@@ -159,12 +120,7 @@ export function AppShell() {
       <aside className="sidebar" aria-label="Primary navigation">
         <div className="sidebar__inner">
           <div className="brand-block">
-            <p className="brand-block__eyebrow">City operations console</p>
-            <div className="brand">City MOT Platform</div>
-            <p className="brand-block__copy">
-              The Phase 1 shell stays intact while Phase 2 starts enforcing
-              backend-driven section access.
-            </p>
+            <div className="brand">城市MOT</div>
           </div>
 
           <nav className="nav">
@@ -178,48 +134,21 @@ export function AppShell() {
                 }
               >
                 <span className="nav-link__label">{item.label}</span>
-                <span className="nav-link__phase">{item.navPhase}</span>
               </NavLink>
             ))}
           </nav>
 
           <div className="sidebar__session">
-            <p className="sidebar__session-eyebrow">Signed in as</p>
             <div className="sidebar__session-name">{session.user.display_name}</div>
             <p className="sidebar__session-copy">{session.user.email}</p>
-            <p className="sidebar__session-copy">
-              Roles: {session.user.roles.join(", ")}
-            </p>
             <button className="session-button" onClick={logout} type="button">
-              Log out
+              退出登录
             </button>
           </div>
         </div>
       </aside>
 
       <main className="workspace">
-        <header className="workspace__header">
-          <div>
-            <p className="workspace__eyebrow">Current workspace</p>
-            <h1 className="workspace__title">{activeItem.label}</h1>
-          </div>
-
-          <div className="workspace__header-actions">
-            <div className="workspace__identity">
-              <span className="workspace__identity-name">
-                {session.user.display_name}
-              </span>
-              <span className="workspace__identity-meta">
-                {session.user.roles.join(" · ")}
-              </span>
-            </div>
-            <div className="workspace__status">
-              <span className="status-dot" aria-hidden="true" />
-              Role-aware shell
-            </div>
-          </div>
-        </header>
-
         <div className="workspace__body">
           <Outlet />
         </div>

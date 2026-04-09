@@ -58,25 +58,25 @@ function getChannelStatuses(
   const latestFrame = getLatestOverlayFrame(overlay);
 
   if (channel.recording_state === "gap") {
-    statuses.push("Recording gap at the shared anchor.");
+    statuses.push("共享锚点处存在录制间隙。");
   }
   if (channel.recording_state === "degraded") {
-    statuses.push("Recording degraded at the shared anchor.");
+    statuses.push("共享锚点处录制已降级。");
   }
   if (channel.overlay_state === "no_overlay") {
-    statuses.push("Overlay unavailable at the shared anchor.");
+    statuses.push("共享锚点处叠加层不可用。");
   }
   if (channel.overlay_state === "ready" && latestFrame === null) {
-    statuses.push("Overlay unavailable at the shared anchor.");
+    statuses.push("共享锚点处叠加层不可用。");
   }
   if (
     channel.overlay_state === "unaligned" ||
     latestFrame?.alignment_status === "unaligned"
   ) {
-    statuses.push("Overlay exists but is unaligned at the shared anchor.");
+    statuses.push("叠加层存在但在共享锚点处未对齐。");
   }
   if (channel.overlay_state === "degraded") {
-    statuses.push("Overlay degraded at the shared anchor.");
+    statuses.push("共享锚点处叠加层已降级。");
   }
 
   return statuses;
@@ -188,8 +188,8 @@ export function HistoryPlaybackCard({
           <RealtimeOverlayLayer
             ariaLabel={
               onPromote === undefined
-                ? "Primary history overlay layer"
-                : `History overlay layer ${channel.display_name}`
+                ? "主历史叠加层"
+                : `历史叠加层 ${channel.display_name}`
             }
             className="history-playback__overlay"
             frameTimestampMs={frameTimestampMs}
@@ -204,7 +204,7 @@ export function HistoryPlaybackCard({
         <p className="history-playback__anchor-label">{channel.anchor_label}</p>
         {statuses.length === 0 ? (
           <p className="history-playback__status history-playback__status--ready">
-            Overlay and recording aligned to the shared anchor.
+            叠加层和录制已与共享锚点对齐。
           </p>
         ) : (
           statuses.map((status) => (
@@ -227,15 +227,15 @@ export function HistoryPlaybackPanel({
     <section className="history-playback" data-testid="history-main-region">
       <div className="history-playback__lead">
         <div>
-          <p className="page__eyebrow">Playback workspace</p>
-          <h2 className="history-playback__title">Primary replay</h2>
+          <p className="page__eyebrow">回放工作区</p>
+          <h2 className="history-playback__title">主回放</h2>
         </div>
       </div>
 
       <HistoryPlaybackCard
         anchorAt={anchorAt}
         channel={primaryChannel}
-        mediaLabel="Primary history video"
+        mediaLabel="主历史视频"
         overlay={overlay}
         playbackTestId="history-primary-playback"
         videoClassName="history-playback__video history-playback__video--primary"

@@ -443,12 +443,6 @@ describe("frontend auth shell", () => {
 
     expect(
       await screen.findByRole("heading", {
-        level: 1,
-        name: "Realtime Control Tower",
-      }),
-    ).toBeInTheDocument();
-    expect(
-      await screen.findByRole("heading", {
         level: 2,
         name: /control tower dashboard/i,
       }),
@@ -463,61 +457,17 @@ describe("frontend auth shell", () => {
     const navigation = screen.getByRole("navigation");
 
     expect(within(navigation).getByText("Overview")).toBeInTheDocument();
-    expect(within(navigation).getByText("Realtime Control Tower")).toBeInTheDocument();
+    expect(within(navigation).getByText("Realtime Monitoring")).toBeInTheDocument();
     expect(within(navigation).getByText("Historical Analysis")).toBeInTheDocument();
-    expect(within(navigation).queryByText("Algorithm Lab")).not.toBeInTheDocument();
     expect(
-      within(navigation).queryByText("Device & Rule Management"),
+      within(navigation).queryByText("Devices"),
     ).not.toBeInTheDocument();
-    expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
-    expect(screen.getByText("monitoring_operator")).toBeInTheDocument();
+    expect(within(navigation).queryByText("System")).not.toBeInTheDocument();
     await waitFor(() => {
       expect(countRequests(fetchMock, "/auth/me")).toBe(1);
       expect(countRequests(fetchMock, "/realtime/dashboard")).toBe(1);
       expect(countRequests(fetchMock, "/realtime/cameras/44/overlay")).toBeGreaterThan(0);
     });
-  });
-
-  test("shows only analyst sections in the shell navigation", async () => {
-    const session = createSession({
-      permissions: [
-        "overview:view",
-        "history:view",
-        "algorithm_lab:view",
-        "analysis_jobs:manage",
-      ],
-      sections: ["overview", "history", "algorithm-lab"],
-      user: {
-        id: 3,
-        email: "analyst@citymot.io",
-        display_name: "Research Analyst",
-        roles: ["analyst"],
-      },
-    });
-
-    const fetchMock = mockFetch(() => jsonResponse(session));
-
-    renderApp(["/algorithm-lab"], { initialSession: session });
-
-    expect(
-      await screen.findByRole("heading", {
-        level: 1,
-        name: "Algorithm Lab",
-      }),
-    ).toBeInTheDocument();
-
-    const navigation = screen.getByRole("navigation");
-
-    expect(within(navigation).getByText("Overview")).toBeInTheDocument();
-    expect(within(navigation).getByText("Historical Analysis")).toBeInTheDocument();
-    expect(within(navigation).getByText("Algorithm Lab")).toBeInTheDocument();
-    expect(within(navigation).queryByText("Realtime Control Tower")).not.toBeInTheDocument();
-    expect(
-      within(navigation).queryByText("Device & Rule Management"),
-    ).not.toBeInTheDocument();
-    expect(within(navigation).queryByText("System Management")).not.toBeInTheDocument();
-    expect(screen.getByText("analyst")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   test("renders the history workspace route for authorized users", async () => {
@@ -547,12 +497,6 @@ describe("frontend auth shell", () => {
       { initialSession: session },
     );
 
-    expect(
-      await screen.findByRole("heading", {
-        level: 1,
-        name: "Historical Analysis",
-      }),
-    ).toBeInTheDocument();
     expect(await screen.findByTestId("history-anchor")).toHaveTextContent(
       "2026-03-30T08:00:12Z",
     );
@@ -564,22 +508,22 @@ describe("frontend auth shell", () => {
     );
   });
 
-  test("defines Phase 8 shell copy for the history workspace", () => {
+  test("defines shell copy for the history workspace", () => {
     expect(SHELL_SECTIONS).toContainEqual(
       expect.objectContaining({
         key: "history",
-        navPhase: "Phase 8",
-        phaseTag: "Phase 8 history analysis workspace",
+        navPhase: "",
+        phaseTag: "History",
         description: expect.stringContaining("offline re-analysis"),
       }),
     );
 
     const historySection = SHELL_SECTIONS.find((section) => section.key === "history");
 
-    expect(historySection?.description).toContain("result-version switching");
+    expect(historySection?.description).toContain("result versioning");
     expect(historySection?.description).toContain("track search");
-    expect(historySection?.description).toContain("replay handoff");
-    expect(historySection?.futurePhases).toEqual(["Event-query handoff in Phase 9"]);
+    expect(historySection?.description).toContain("replay");
+    expect(historySection?.futurePhases).toEqual([]);
   });
 
   test("resolves the protected history job detail route for authorized users", async () => {
@@ -604,12 +548,6 @@ describe("frontend auth shell", () => {
 
     renderApp(["/history/jobs/41"], { initialSession: session });
 
-    expect(
-      await screen.findByRole("heading", {
-        level: 1,
-        name: "Historical Analysis",
-      }),
-    ).toBeInTheDocument();
     expect(
       await screen.findByRole("heading", { name: /Analysis job 41/i }),
     ).toBeInTheDocument();
@@ -640,12 +578,6 @@ describe("frontend auth shell", () => {
 
     renderApp(["/history/tracks/2:101:1:17"], { initialSession: session });
 
-    expect(
-      await screen.findByRole("heading", {
-        level: 1,
-        name: "Historical Analysis",
-      }),
-    ).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Track 17" })).toBeInTheDocument();
     await waitFor(() => {
       expect(countRequests(fetchMock, "/history/tracks/2%3A101%3A1%3A17")).toBe(1);
@@ -693,7 +625,7 @@ describe("frontend auth shell", () => {
 
     expect(
       await screen.findByRole("heading", {
-        level: 1,
+        level: 2,
         name: "Device Management",
       }),
     ).toBeInTheDocument();
@@ -705,18 +637,15 @@ describe("frontend auth shell", () => {
     const navigation = screen.getByRole("navigation");
 
     expect(within(navigation).getByText("Overview")).toBeInTheDocument();
-    expect(within(navigation).getByText("Device Management")).toBeInTheDocument();
+    expect(within(navigation).getByText("Devices")).toBeInTheDocument();
     expect(
-      within(navigation).queryByText("Realtime Control Tower"),
+      within(navigation).queryByText("Realtime Monitoring"),
     ).not.toBeInTheDocument();
     expect(
       within(navigation).queryByText("Historical Analysis"),
     ).not.toBeInTheDocument();
     expect(
-      within(navigation).queryByText("Algorithm Lab"),
-    ).not.toBeInTheDocument();
-    expect(
-      within(navigation).queryByText("System Management"),
+      within(navigation).queryByText("System"),
     ).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(6);
   });
@@ -729,6 +658,10 @@ describe("frontend auth shell", () => {
 
       if (url.includes("/auth/me")) {
         return jsonResponse(session);
+      }
+
+      if (url.includes("/healthz")) {
+        return jsonResponse({ status: "ok", app_name: "City MOT Platform" });
       }
 
       if (url.includes("/devices/edge-nodes")) {
@@ -758,13 +691,12 @@ describe("frontend auth shell", () => {
     renderApp(["/system"], { initialSession: session });
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
+      await screen.findByRole("heading", { level: 2, name: "System Overview" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Phase 3 device operations")).toBeInTheDocument();
-    expect(countRequests(fetchMock, "/devices/cameras")).toBeGreaterThan(0);
+    expect(countRequests(fetchMock, "/healthz")).toBeGreaterThan(0);
   });
 
-  test("routes authenticated users at root to the first functional section instead of placeholder overview", async () => {
+  test("routes authenticated users at root to the overview page", async () => {
     const session = createSession();
 
     const fetchMock = mockFetch((input) => {
@@ -772,6 +704,10 @@ describe("frontend auth shell", () => {
 
       if (url.includes("/auth/me")) {
         return jsonResponse(session);
+      }
+
+      if (url.includes("/healthz")) {
+        return jsonResponse({ status: "ok", app_name: "City MOT Platform" });
       }
 
       if (url.includes("/devices/edge-nodes")) {
@@ -786,25 +722,16 @@ describe("frontend auth shell", () => {
         return jsonResponse([]);
       }
 
-      if (url.includes("/system/runtime/demo-dataset")) {
-        return jsonResponse({
-          channel_count: 0,
-          channels_by_camera_slug: {},
-          dataset_slug: "phase8-demo14-boxmot-baseline",
-          manifest_path: "/runtime/demo/results/manifest.json",
-        });
-      }
-
       throw new Error(`Unhandled request: ${url}`);
     });
 
     renderApp(["/"], { initialSession: session });
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Device Management" }),
+      await screen.findByRole("heading", { level: 2, name: "System Overview" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Phase 3 device operations")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(await screen.findByText("System healthy")).toBeInTheDocument();
+    expect(countRequests(fetchMock, "/healthz")).toBeGreaterThan(0);
   });
 
   test("routes authenticated users without shell sections into the protected no-access state", async () => {
@@ -875,7 +802,7 @@ describe("frontend auth shell", () => {
 
     expect(
       await screen.findByRole("heading", {
-        level: 1,
+        level: 2,
         name: "Device Management",
       }),
     ).toBeInTheDocument();
@@ -919,10 +846,33 @@ describe("frontend auth shell", () => {
       },
     });
 
+    let loginCalled = false;
     const fetchMock = mockFetch((input, init) => {
-      expect(input.toString()).toContain("/auth/login");
-      expect(init?.method).toBe("POST");
-      return jsonResponse(session);
+      const url = input.toString();
+
+      if (url.includes("/auth/login")) {
+        expect(init?.method).toBe("POST");
+        loginCalled = true;
+        return jsonResponse(session);
+      }
+
+      if (url.includes("/system/users")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/system/roles")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/system/permissions")) {
+        return jsonResponse([]);
+      }
+
+      if (url.includes("/system/audit-logs")) {
+        return jsonResponse([]);
+      }
+
+      throw new Error(`Unhandled request: ${url}`);
     });
 
     renderApp(["/login"]);
@@ -936,9 +886,9 @@ describe("frontend auth shell", () => {
     fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
 
     expect(
-      await screen.findByRole("heading", { level: 1, name: "System Management" }),
+      await screen.findByRole("heading", { level: 2, name: "System Management" }),
     ).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(loginCalled).toBe(true);
 
     await waitFor(() => {
       expect(window.localStorage.getItem(SESSION_STORAGE_KEY)).toContain(
@@ -946,7 +896,7 @@ describe("frontend auth shell", () => {
       );
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /log out/i }));
+    fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
 
     expect(
       await screen.findByRole("heading", { level: 1, name: /sign in/i }),

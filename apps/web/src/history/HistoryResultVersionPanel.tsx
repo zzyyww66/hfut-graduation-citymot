@@ -8,7 +8,7 @@ type HistoryResultVersionPanelProps = {
 };
 
 function formatOptionRoleLabel(option: HistoryResultVersionOption) {
-  return option.is_active_monitoring_version ? "Active monitoring" : "Manual alternate";
+  return option.is_active_monitoring_version ? "活跃监控" : "手动替代";
 }
 
 function formatOptionLabel(option: HistoryResultVersionOption) {
@@ -25,23 +25,23 @@ export function HistoryResultVersionPanel({
     <section className="history-detail history-phase8-panel" data-testid="history-result-version-panel">
       <div className="history-detail__lead">
         <div>
-          <p className="page__eyebrow">Result version</p>
-          <h3 className="history-detail__title">Version-aware replay</h3>
+          <p className="page__eyebrow">结果版本</p>
+          <h3 className="history-detail__title">版本感知回放</h3>
         </div>
       </div>
 
       {options.length === 0 ? (
         <div className="history-detail__notes">
           <p className="history-detail__note">
-            No result versions are available for this history workspace yet.
+            当前历史工作区暂无可用的结果版本。
           </p>
         </div>
       ) : (
         <>
           <label className="history-phase8-panel__field">
-            <span className="history-detail__notes-label">Result version</span>
+            <span className="history-detail__notes-label">结果版本</span>
             <select
-              aria-label="Result version"
+              aria-label="结果版本"
               className="history-phase8-panel__select"
               disabled={disabled}
               onChange={(event) => {

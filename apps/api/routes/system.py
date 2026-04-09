@@ -2,12 +2,13 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy import asc, select
-from sqlalchemy.orm import Session as DbSession
+from sqlalchemy import asc, desc, func, select
+from sqlalchemy.orm import Session as DbSession, selectinload
 
-from apps.api.auth.dependencies import get_current_user, get_db
+from apps.api.auth.dependencies import get_current_user, get_db, require_permission
 from apps.api.auth.service import collect_permissions
 from apps.api.db.models import Camera, User
+from apps.api.db.models.auth import AuditLog, Permission, Role
 from apps.api.db.models.results import AnalysisResultVersion, FrameResult, TrackObservation
 from apps.api.platform_contract import build_phase_one_contract
 from apps.api.results.dataset_health import build_demo_dataset_health
@@ -207,6 +208,79 @@ def get_demo_video(
         media_type="video/mp4",
         headers={"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=3600"},
     )
+
+
+@system_router.get("/system/users")
+def list_users(
+    _: User = Depends(require_permission("users:manage")),
+    db: DbSession = Depends(get_db),
+) -> list[dict]:
+    users = db.scalars(
+        select(User).options(selectinload(User.roles)).order_by(asc(User.id))
+    ).all()
+    return [
+        {
+            "id": u.id,
+            "email": u.email,
+            "display_name": u.display_name,
+            "is_active": u.is_active,
+            "roles": [r.slug for r in u.roles],
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+        }
+        for u in users
+    ]
+
+
+@system_router.get("/system/roles")
+def list_roles(
+    _: User = Depends(require_permission("system:view")),
+    db: DbSession = Depends(get_db),
+) -> list[dict]:
+    roles = db.scalars(
+        select(Role).options(selectinload(Role.permissions)).order_by(asc(Role.id))
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "slug": r.slug,
+            "name": r.name,
+            "description": r.description,
+            "permissions": sorted(p.slug for p in r.permissions),
+        }
+        for r in roles
+    ]
+
+
+@system_router.get("/system/permissions")
+def list_permissions(
+    _: User = Depends(require_permission("system:view")),
+    db: DbSession = Depends(get_db),
+) -> list[dict]:
+    perms = db.scalars(select(Permission).order_by(asc(Permission.slug))).all()
+    return [{"id": p.id, "slug": p.slug, "description": p.description} for p in perms]
+
+
+@system_router.get("/system/audit-logs")
+def list_audit_logs(
+    limit: int = Query(default=50, le=200),
+    _: User = Depends(require_permission("system:view")),
+    db: DbSession = Depends(get_db),
+) -> list[dict]:
+    logs = db.scalars(
+        select(AuditLog).order_by(desc(AuditLog.created_at)).limit(limit)
+    ).all()
+    return [
+        {
+            "id": log.id,
+            "actor_user_id": log.actor_user_id,
+            "action": log.action,
+            "resource_type": log.resource_type,
+            "resource_id": log.resource_id,
+            "details": log.details,
+            "created_at": log.created_at.isoformat() if log.created_at else None,
+        }
+        for log in logs
+    ]
 
 
 @system_router.get("/system/runtime/demo-dataset")

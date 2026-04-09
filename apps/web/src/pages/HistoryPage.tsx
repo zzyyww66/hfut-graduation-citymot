@@ -56,7 +56,7 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
   if (error !== null) {
     return (
       <section className="page">
-        <h2 className="page__title">Historical Analysis</h2>
+        <h2 className="page__title">历史分析</h2>
         <p>{error}</p>
       </section>
     );
@@ -65,8 +65,8 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
   if (workspace === null) {
     return (
       <section className="page">
-        <h2 className="page__title">Historical Analysis</h2>
-        <p>Loading Phase 8 history analysis workspace...</p>
+        <h2 className="page__title">历史分析</h2>
+        <p>正在加载历史分析工作区...</p>
       </section>
     );
   }
@@ -75,8 +75,8 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
     <section className="page history-page">
       <div className="history-page__lead">
         <div>
-          <p className="page__eyebrow">Phase 8 history analysis workspace</p>
-          <h2 className="page__title">Historical Analysis</h2>
+          <p className="page__eyebrow">历史分析工作区</p>
+          <h2 className="page__title">历史分析</h2>
         </div>
         <p className="history-page__anchor" data-testid="history-anchor">
           {workspace.selection.anchor_at}
@@ -115,8 +115,8 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
             <section className="history-secondary-detail__channels">
               <div className="history-secondary-detail__lead">
                 <div>
-                  <p className="page__eyebrow">Synchronized channels</p>
-                  <h2 className="history-secondary-detail__title">Secondary replays</h2>
+                  <p className="page__eyebrow">同步通道</p>
+                  <h2 className="history-secondary-detail__title">辅助回放</h2>
                 </div>
               </div>
 
@@ -126,14 +126,14 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
                     key={channel.camera_id}
                     anchorAt={workspace.selection.anchor_at}
                     channel={channel}
-                    mediaLabel={`History video ${channel.display_name}`}
+                    mediaLabel={`历史视频 ${channel.display_name}`}
                     onPromote={() => {
                       handlePromote(channel.camera_id);
                     }}
                     overlay={getOverlayByCameraId(workspace, channel.camera_id)}
                     playbackTestId={`history-secondary-playback-${channel.camera_id}`}
                     promoteDisabled={isRefreshing}
-                    promoteLabel={`Promote ${channel.display_name} to primary replay`}
+                    promoteLabel={`切换为主回放`}
                     videoClassName="history-playback__video history-playback__video--secondary"
                   />
                 ))}

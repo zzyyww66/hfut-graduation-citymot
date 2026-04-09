@@ -19,8 +19,8 @@ export function HistoryAnalysisJobsPanel({
     <section className="history-detail history-phase8-panel" data-testid="history-analysis-jobs-panel">
       <div className="history-detail__lead">
         <div>
-          <p className="page__eyebrow">Offline re-analysis</p>
-          <h3 className="history-detail__title">Platform-managed jobs</h3>
+          <p className="page__eyebrow">离线重分析</p>
+          <h3 className="history-detail__title">平台管理任务</h3>
         </div>
       </div>
 
@@ -31,16 +31,16 @@ export function HistoryAnalysisJobsPanel({
           onClick={onRun}
           type="button"
         >
-          Run offline re-analysis
+          运行离线重分析
         </button>
         <p aria-live="polite" className="history-detail__note">
-          {message ?? "Queue a baseline offline re-analysis from the active selection."}
+          {message ?? "基于当前选择排队执行基线离线重分析。"}
         </p>
       </div>
 
       {jobs.length === 0 ? (
         <div className="history-detail__notes">
-          <p className="history-detail__note">No recent offline re-analysis jobs yet.</p>
+          <p className="history-detail__note">暂无最近的离线重分析任务。</p>
         </div>
       ) : (
         <ul className="history-phase8-panel__list">
@@ -49,7 +49,7 @@ export function HistoryAnalysisJobsPanel({
               <div className="history-phase8-panel__list-copy">
                 <strong>{job.target_result_version_slug}</strong>
                 <span className="history-detail__note">
-                  Camera {job.primary_camera_id}
+                  摄像头 {job.primary_camera_id}
                 </span>
                 {job.failure_reason !== undefined && job.failure_reason !== null ? (
                   <span className="history-detail__note">{job.failure_reason}</span>
@@ -68,7 +68,7 @@ export function HistoryAnalysisJobsPanel({
                   {job.progress_percent}%
                 </span>
                 <Link className="history-phase8-panel__link" to={`/history/jobs/${job.id}`}>
-                  Inspect job {job.id}
+                  查看任务 {job.id}
                 </Link>
               </div>
             </li>

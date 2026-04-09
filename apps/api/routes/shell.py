@@ -10,6 +10,3 @@ def system_shell(_: object = Depends(require_permission("system:view"))) -> dict
     return {"section": "system", "state": "allowed"}
 
 
-@router.get("/algorithm-lab")
-def algorithm_lab_shell(_: object = Depends(require_permission("algorithm_lab:view"))) -> dict[str, str]:
-    return {"section": "algorithm-lab", "state": "allowed"}

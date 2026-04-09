@@ -12,8 +12,10 @@ import { HistoryAnalysisJobDetailPage } from "./pages/HistoryAnalysisJobDetailPa
 import { HistoryPage } from "./pages/HistoryPage";
 import { HistoryTrackDetailPage } from "./pages/HistoryTrackDetailPage";
 import { LoginPage } from "./pages/LoginPage";
+import { OverviewPage } from "./pages/OverviewPage";
 import { PlaceholderPage } from "./pages/PlaceholderPage";
 import { RealtimePage } from "./pages/RealtimePage";
+import { SystemPage } from "./pages/SystemPage";
 
 function renderPlaceholderPage(section: ShellSection) {
   return (
@@ -28,6 +30,10 @@ function renderPlaceholderPage(section: ShellSection) {
 }
 
 function renderSection(section: ShellSection, accessToken: string, canManageDevices: boolean) {
+  if (section.key === "overview") {
+    return <OverviewPage accessToken={accessToken} />;
+  }
+
   if (section.key === "devices") {
     return <DevicesPage accessToken={accessToken} canManageDevices={canManageDevices} />;
   }
@@ -38,6 +44,10 @@ function renderSection(section: ShellSection, accessToken: string, canManageDevi
 
   if (section.key === "history") {
     return <HistoryPage accessToken={accessToken} />;
+  }
+
+  if (section.key === "system") {
+    return <SystemPage accessToken={accessToken} />;
   }
 
   return renderPlaceholderPage(section);

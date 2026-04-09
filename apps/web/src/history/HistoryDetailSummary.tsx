@@ -11,7 +11,7 @@ function formatResultVersion(
   resultVersionSlug: string | null,
 ) {
   if (resultVersionId === null || resultVersionSlug === null) {
-    return "Live-aligned workspace";
+    return "实时对齐工作区";
   }
 
   return `${resultVersionSlug} (#${resultVersionId})`;
@@ -19,18 +19,18 @@ function formatResultVersion(
 
 function formatActiveMonitoringSource(source: string | null | undefined) {
   if (source === null || source === undefined || source === "") {
-    return "Unavailable";
+    return "不可用";
   }
 
   switch (source) {
     case "replay_dataset":
-      return "Replay dataset";
+      return "回放数据集";
     case "fixed_demo_cache":
-      return "Fixed demo cache";
+      return "固定演示缓存";
     case "realtime":
-      return "Realtime";
+      return "实时";
     case "auto_startup":
-      return "Auto startup";
+      return "自动启动";
     default:
       return source.replace(/[_-]+/g, " ");
   }
@@ -57,27 +57,27 @@ export function HistoryDetailSummary({
   return (
     <section className="history-detail" data-testid="history-detail-summary">
       <div className="history-detail__lead">
-        <p className="page__eyebrow">Detail summary</p>
-        <h3 className="history-detail__title">Anchor context</h3>
+        <p className="page__eyebrow">详情摘要</p>
+        <h3 className="history-detail__title">锚点上下文</h3>
       </div>
 
       <dl className="history-detail__facts">
         <div>
-          <dt>Anchor</dt>
+          <dt>锚点</dt>
           <dd>{detailSummary.anchor_at}</dd>
         </div>
         <div>
-          <dt>Window</dt>
+          <dt>窗口</dt>
           <dd>
-            {detailSummary.window_start} to {detailSummary.window_end}
+            {detailSummary.window_start} 至 {detailSummary.window_end}
           </dd>
         </div>
         <div>
-          <dt>Primary camera</dt>
+          <dt>主摄像头</dt>
           <dd>{detailSummary.primary_camera_name}</dd>
         </div>
         <div>
-          <dt>Result set</dt>
+          <dt>结果集</dt>
           <dd>
             {formatResultVersion(
               detailSummary.result_version_id,
@@ -87,7 +87,7 @@ export function HistoryDetailSummary({
         </div>
         {hasDistinctActiveMonitoringResultVersion(detailSummary) ? (
           <div>
-            <dt>Active monitoring result</dt>
+            <dt>活跃监控结果</dt>
             <dd>
               {formatResultVersion(
                 detailSummary.active_monitoring_result_version_id,
@@ -98,7 +98,7 @@ export function HistoryDetailSummary({
         ) : null}
         {detailSummary.active_monitoring_result_origin ? (
           <div>
-            <dt>Active monitoring source</dt>
+            <dt>活跃监控来源</dt>
             <dd>
               {formatActiveMonitoringSource(
                 detailSummary.active_monitoring_result_origin,
@@ -107,28 +107,28 @@ export function HistoryDetailSummary({
           </div>
         ) : null}
         <div>
-          <dt>Alignment warnings</dt>
+          <dt>对齐警告</dt>
           <dd>{detailSummary.alignment_warning_count_total}</dd>
         </div>
         <div>
-          <dt>Server time</dt>
+          <dt>服务器时间</dt>
           <dd>{serverTime}</dd>
         </div>
       </dl>
 
       <div className="history-detail__exports">
         <span className="history-detail__chip">
-          Snapshot {exportCapabilities.snapshot ? "enabled" : "disabled"}
+          快照 {exportCapabilities.snapshot ? "已启用" : "已禁用"}
         </span>
         <span className="history-detail__chip">
-          Clip {exportCapabilities.clip ? "enabled" : "disabled"}
+          片段 {exportCapabilities.clip ? "已启用" : "已禁用"}
         </span>
       </div>
 
       <div className="history-detail__notes">
-        <p className="history-detail__notes-label">Workspace notes</p>
+        <p className="history-detail__notes-label">工作区备注</p>
         {detailSummary.notes.length === 0 ? (
-          <p className="history-detail__note">No workspace notes.</p>
+          <p className="history-detail__note">暂无工作区备注。</p>
         ) : (
           <ul className="history-detail__note-list">
             {detailSummary.notes.map((note) => (

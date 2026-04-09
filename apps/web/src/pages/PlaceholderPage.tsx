@@ -27,13 +27,13 @@ export function PlaceholderPage({
 
       <div className="page__band">
         <div>
-          <p className="page__band-label">Current state</p>
+          <p className="page__band-label">当前状态</p>
           <p className="page__band-value">
-            This section is intentionally a placeholder in Phase 1.
+            此模块为占位页面。
           </p>
         </div>
         <div>
-          <p className="page__band-label">What lands here later</p>
+          <p className="page__band-label">后续功能</p>
           <ul className="page__future-list">
             {futurePhases.map((item) => (
               <li key={item}>{item}</li>

@@ -45,14 +45,14 @@ const RUNTIME_REFRESH_INTERVAL_MS = 1000;
 const RECENT_RECORDING_WINDOW_MS = 15 * 60 * 1000;
 
 const EDGE_NODE_TYPE_LABELS: Record<EdgeNodeType, string> = {
-  simulated_edge: "Simulated edge",
-  single_machine: "Single machine",
-  remote_edge: "Remote edge",
+  simulated_edge: "模拟边缘",
+  single_machine: "单机",
+  remote_edge: "远程边缘",
 };
 
 const SOURCE_TYPE_LABELS: Record<SourceType, string> = {
-  file: "File replay",
-  simulated_edge: "Simulated edge",
+  file: "文件回放",
+  simulated_edge: "模拟边缘",
   rtsp: "RTSP",
 };
 
@@ -80,7 +80,7 @@ function compareByName<T extends { name: string; id: number }>(left: T, right: T
 }
 
 function formatErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Request failed.";
+  return error instanceof Error ? error.message : "请求失败。";
 }
 
 function normalizeOptionalText(value: string | undefined) {
@@ -97,7 +97,7 @@ function resolveRuntimeSource(
 }
 
 function formatHeartbeat(value: string | null | undefined) {
-  return value ?? "Not started";
+  return value ?? "未启动";
 }
 
 function formatAnalysisStateLabel(
@@ -105,21 +105,21 @@ function formatAnalysisStateLabel(
 ) {
   switch (value) {
     case "ready_with_overlay":
-      return "Overlay ready";
+      return "叠加层就绪";
     case "starting_analysis":
-      return "Analysis in progress";
+      return "分析进行中";
     case "video_only_degraded":
-      return "Video only degraded";
+      return "仅视频降级";
     case "stopped":
-      return "Stopped";
+      return "已停止";
     default:
-      return "Unavailable";
+      return "不可用";
   }
 }
 
 function formatOptionalStatusText(value: string | null | undefined) {
   if (value === null || value === undefined || value === "") {
-    return "None";
+    return "无";
   }
 
   return value.replace(/[_-]+/g, " ");
@@ -127,7 +127,7 @@ function formatOptionalStatusText(value: string | null | undefined) {
 
 function formatOptionalNumericValue(value: number | null | undefined) {
   if (value === null || value === undefined) {
-    return "None";
+    return "无";
   }
 
   return String(value);
@@ -184,7 +184,7 @@ function createRecentRecordingQueryRange(anchorTimestamp: string | null | undefi
 }
 
 function formatNextExpiry(value: string | null | undefined) {
-  return value ? `Next expiry: ${value}` : "Next expiry: none";
+  return value ? `下次过期：${value}` : "下次过期：无";
 }
 
 export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps) {
@@ -544,7 +544,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         );
         setEdgeNodes((current) => [...current, createdEdgeNode].sort(compareByName));
         resetEdgeNodeDraft();
-        setActionFeedback(`Created edge node ${createdEdgeNode.name}.`);
+        setActionFeedback(`已创建边缘节点 ${createdEdgeNode.name}。`);
       } else {
         const updatedEdgeNode = await updateEdgeNode(editingEdgeNodeId, payload, {
           accessToken,
@@ -557,7 +557,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
             .sort(compareByName),
         );
         resetEdgeNodeDraft();
-        setActionFeedback(`Updated edge node ${updatedEdgeNode.name}.`);
+        setActionFeedback(`已更新边缘节点 ${updatedEdgeNode.name}。`);
       }
     } catch (error) {
       setActionFeedback(formatErrorMessage(error));
@@ -584,7 +584,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
       if (editingEdgeNodeId === edgeNode.id) {
         resetEdgeNodeDraft();
       }
-      setActionFeedback(`Deleted edge node ${edgeNode.name}.`);
+      setActionFeedback(`已删除边缘节点 ${edgeNode.name}。`);
     } catch (error) {
       setActionFeedback(formatErrorMessage(error));
     } finally {
@@ -610,7 +610,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         setCameras((current) => [...current, createdCamera].sort(compareByName));
         setSelectedRecordingCameraId((current) => current ?? createdCamera.id);
         resetCameraDraft();
-        setActionFeedback(`Created camera ${createdCamera.name}.`);
+        setActionFeedback(`已创建摄像头 ${createdCamera.name}。`);
       } else {
         const updatedCamera = await updateCamera(editingCameraId, payload, {
           accessToken,
@@ -621,7 +621,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
             .sort(compareByName),
         );
         resetCameraDraft();
-        setActionFeedback(`Updated camera ${updatedCamera.name}.`);
+        setActionFeedback(`已更新摄像头 ${updatedCamera.name}。`);
       }
     } catch (error) {
       setActionFeedback(formatErrorMessage(error));
@@ -653,7 +653,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
       if (editingCameraId === camera.id) {
         resetCameraDraft();
       }
-      setActionFeedback(`Deleted camera ${camera.name}.`);
+      setActionFeedback(`已删除摄像头 ${camera.name}。`);
     } catch (error) {
       setActionFeedback(formatErrorMessage(error));
     } finally {
@@ -679,7 +679,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         ),
       );
       setStreamSessions((current) => upsertStreamSession(current, nextSession));
-      setActionFeedback(`Started session for ${camera.name}.`);
+      setActionFeedback(`已启动 ${camera.name} 的会话。`);
     } catch (error) {
       setActionFeedback(formatErrorMessage(error));
     } finally {
@@ -705,7 +705,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         ),
       );
       setStreamSessions((current) => upsertStreamSession(current, nextSession));
-      setActionFeedback(`Stopped session for ${camera.name}.`);
+      setActionFeedback(`已停止 ${camera.name} 的会话。`);
     } catch (error) {
       setActionFeedback(formatErrorMessage(error));
     } finally {
@@ -733,32 +733,32 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
     <section className="page devices-page">
       <div className="page__lead">
         <div>
-          <p className="page__eyebrow">Phase 3</p>
-          <h2 className="page__title">Device Management</h2>
-          <p className="page__description">Phase 3 device operations</p>
+          <p className="page__eyebrow">设备管理</p>
+          <h2 className="page__title">设备管理</h2>
+          <p className="page__description">设备运维管理</p>
         </div>
         <code className="page__route">/devices</code>
       </div>
 
-      <div className="devices-summary" aria-label="Device summary">
+      <div className="devices-summary" aria-label="设备概览">
         <div className="devices-summary__item">
-          <span className="devices-summary__label">Edge nodes</span>
+          <span className="devices-summary__label">边缘节点</span>
           <strong className="devices-summary__value">{edgeNodes.length}</strong>
         </div>
         <div className="devices-summary__item">
-          <span className="devices-summary__label">Cameras</span>
+          <span className="devices-summary__label">摄像头</span>
           <strong className="devices-summary__value">{cameras.length}</strong>
         </div>
         <div className="devices-summary__item">
-          <span className="devices-summary__label">Running streams</span>
+          <span className="devices-summary__label">运行中的流</span>
           <strong className="devices-summary__value">{runningSessions.length}</strong>
         </div>
         <div className="devices-summary__item">
-          <span className="devices-summary__label">Healthy streams</span>
+          <span className="devices-summary__label">健康流</span>
           <strong className="devices-summary__value">{healthySessions.length}</strong>
         </div>
         <div className="devices-summary__item">
-          <span className="devices-summary__label">Needs attention</span>
+          <span className="devices-summary__label">需要关注</span>
           <strong className="devices-summary__value">{degradedSessions.length}</strong>
         </div>
       </div>
@@ -769,7 +769,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
       ) : null}
       {!canManageDevices ? (
         <p className="devices-feedback devices-feedback--info">
-          Read-only access
+          只读访问
         </p>
       ) : null}
 
@@ -777,15 +777,15 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         <section className="devices-panel">
           <div className="devices-panel__heading">
             <div>
-              <p className="devices-panel__eyebrow">Registry</p>
-              <h3>Edge nodes</h3>
+              <p className="devices-panel__eyebrow">注册表</p>
+              <h3>边缘节点</h3>
             </div>
-            <span className="devices-panel__meta">Define ingest locations</span>
+            <span className="devices-panel__meta">定义数据接入位置</span>
           </div>
 
           <div className="devices-form">
             <label className="devices-field">
-              <span>Edge node slug</span>
+              <span>节点标识</span>
               <input
                 className="devices-input"
                 disabled={
@@ -801,7 +801,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               />
             </label>
             <label className="devices-field">
-              <span>Edge node name</span>
+              <span>节点名称</span>
               <input
                 className="devices-input"
                 disabled={mutationControlsDisabled || isEdgeNodeSubmitting}
@@ -815,7 +815,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               />
             </label>
             <label className="devices-field">
-              <span>Node type</span>
+              <span>节点类型</span>
               <select
                 className="devices-input"
                 disabled={mutationControlsDisabled || isEdgeNodeSubmitting}
@@ -835,7 +835,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               </select>
             </label>
             <label className="devices-field">
-              <span>Edge node description</span>
+              <span>节点描述</span>
               <input
                 className="devices-input"
                 disabled={mutationControlsDisabled || isEdgeNodeSubmitting}
@@ -865,11 +865,11 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               >
                 {isEdgeNodeSubmitting
                   ? editingEdgeNodeId === null
-                    ? "Creating edge node..."
-                    : "Saving edge node..."
+                    ? "正在创建边缘节点..."
+                    : "正在保存边缘节点..."
                   : editingEdgeNodeId === null
-                    ? "Create edge node"
-                    : "Save edge node"}
+                    ? "创建边缘节点"
+                    : "保存边缘节点"}
               </button>
               {editingEdgeNodeId !== null ? (
                 <button
@@ -878,7 +878,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                   disabled={mutationControlsDisabled || isEdgeNodeSubmitting}
                   onClick={resetEdgeNodeDraft}
                 >
-                  Cancel edge node edit
+                  取消编辑边缘节点
                 </button>
               ) : null}
             </div>
@@ -909,7 +909,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                         beginEdgeNodeEdit(edgeNode);
                       }}
                     >
-                      {`Edit edge node ${edgeNode.name}`}
+                      {`编辑 ${edgeNode.name}`}
                     </button>
                     <button
                       className="session-button session-button--secondary"
@@ -919,14 +919,14 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                         void handleDeleteEdgeNode(edgeNode);
                       }}
                     >
-                      {`Delete edge node ${edgeNode.name}`}
+                      {`删除 ${edgeNode.name}`}
                     </button>
                   </div>
                 </li>
               );
             })}
             {!isLoading && edgeNodes.length === 0 ? (
-              <li className="devices-list__empty">No edge nodes configured yet.</li>
+              <li className="devices-list__empty">暂无边缘节点。</li>
             ) : null}
           </ul>
         </section>
@@ -934,15 +934,15 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         <section className="devices-panel">
           <div className="devices-panel__heading">
             <div>
-              <p className="devices-panel__eyebrow">Ingestion</p>
-              <h3>Cameras</h3>
+              <p className="devices-panel__eyebrow">数据接入</p>
+              <h3>摄像头</h3>
             </div>
-            <span className="devices-panel__meta">Map sources to sessions</span>
+            <span className="devices-panel__meta">映射数据源到会话</span>
           </div>
 
           <div className="devices-form">
             <label className="devices-field">
-              <span>Camera slug</span>
+              <span>摄像头标识</span>
               <input
                 className="devices-input"
                 disabled={mutationControlsDisabled || isCameraSubmitting || editingCameraId !== null}
@@ -956,7 +956,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               />
             </label>
             <label className="devices-field">
-              <span>Camera name</span>
+              <span>摄像头名称</span>
               <input
                 className="devices-input"
                 disabled={mutationControlsDisabled || isCameraSubmitting}
@@ -970,7 +970,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               />
             </label>
             <label className="devices-field">
-              <span>Assigned edge node</span>
+              <span>分配的边缘节点</span>
               <select
                 className="devices-input"
                 disabled={mutationControlsDisabled || isCameraSubmitting}
@@ -983,7 +983,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                   }))
                 }
               >
-                <option value="">Unassigned</option>
+                <option value="">未分配</option>
                 {edgeNodes.map((edgeNode) => (
                   <option key={edgeNode.id} value={edgeNode.id}>
                     {edgeNode.name}
@@ -992,7 +992,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               </select>
             </label>
             <label className="devices-field">
-              <span>Source type</span>
+              <span>数据源类型</span>
               <select
                 className="devices-input"
                 disabled={mutationControlsDisabled || isCameraSubmitting}
@@ -1012,7 +1012,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               </select>
             </label>
             <label className="devices-field">
-              <span>Source URI</span>
+              <span>数据源URI</span>
               <input
                 className="devices-input"
                 disabled={mutationControlsDisabled || isCameraSubmitting}
@@ -1043,11 +1043,11 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               >
                 {isCameraSubmitting
                   ? editingCameraId === null
-                    ? "Creating camera..."
-                    : "Saving camera..."
+                    ? "正在创建摄像头..."
+                    : "正在保存摄像头..."
                   : editingCameraId === null
-                    ? "Create camera"
-                    : "Save camera"}
+                    ? "创建摄像头"
+                    : "保存摄像头"}
               </button>
               {editingCameraId !== null ? (
                 <button
@@ -1056,7 +1056,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                   disabled={mutationControlsDisabled || isCameraSubmitting}
                   onClick={resetCameraDraft}
                 >
-                  Cancel camera edit
+                  取消编辑摄像头
                 </button>
               ) : null}
             </div>
@@ -1097,11 +1097,11 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               const replaySourceLabel =
                 demoDatasetChannel === null || demoDatasetDiagnostics === null
                   ? null
-                  : `Replay dataset ${demoDatasetDiagnostics.dataset_slug}`;
+                  : `回放数据集 ${demoDatasetDiagnostics.dataset_slug}`;
               const edgeNodeName =
                 camera.edge_node_id === null
-                  ? "Unassigned"
-                  : (edgeNodeNameById.get(camera.edge_node_id) ?? `Node ${camera.edge_node_id}`);
+                  ? "未分配"
+                  : (edgeNodeNameById.get(camera.edge_node_id) ?? `节点 ${camera.edge_node_id}`);
               const isRunning = sessionStatus === "running" || sessionStatus === "degraded";
               const isActionPending = activeCameraActionId === camera.id;
 
@@ -1127,63 +1127,63 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                   </div>
                   <dl className="devices-camera__details">
                     <div>
-                      <dt>Configured source</dt>
+                      <dt>配置源</dt>
                       <dd>{camera.source_uri}</dd>
                     </div>
                     <div>
-                      <dt>Runtime source</dt>
+                      <dt>运行时源</dt>
                       <dd>{runtimeSource}</dd>
                     </div>
                     {replaySourceLabel === null ? null : (
                       <div>
-                        <dt>Replay source</dt>
+                        <dt>回放源</dt>
                         <dd>{replaySourceLabel}</dd>
                       </div>
                     )}
                     {demoDatasetChannel === null ? null : (
                       <div>
-                        <dt>Replay result</dt>
+                        <dt>回放结果</dt>
                         <dd>
                           {demoDatasetChannel.result_jsonl_exists
-                            ? "JSONL available"
-                            : "JSONL missing"}
+                            ? "JSONL 可用"
+                            : "JSONL 缺失"}
                         </dd>
                       </div>
                     )}
                     <div>
-                      <dt>Health</dt>
+                      <dt>健康状态</dt>
                       <dd>{healthState}</dd>
                     </div>
                     <div>
-                      <dt>Reconnects</dt>
+                      <dt>重连次数</dt>
                       <dd>{reconnectAttempts}</dd>
                     </div>
                     <div>
-                      <dt>Last heartbeat</dt>
+                      <dt>最近心跳</dt>
                       <dd>{lastHeartbeat}</dd>
                     </div>
                     <div>
-                      <dt>Analysis</dt>
+                      <dt>分析</dt>
                       <dd>{analysisState}</dd>
                     </div>
                     <div>
-                      <dt>Analysis origin</dt>
+                      <dt>分析来源</dt>
                       <dd>{analysisOrigin}</dd>
                     </div>
                     <div>
-                      <dt>Active result version</dt>
+                      <dt>活跃结果版本</dt>
                       <dd>{activeResultVersionId}</dd>
                     </div>
                     <div>
-                      <dt>Active analysis job</dt>
+                      <dt>活跃分析任务</dt>
                       <dd>{activeAnalysisJobId}</dd>
                     </div>
                     <div>
-                      <dt>Failure stage</dt>
+                      <dt>失败阶段</dt>
                       <dd>{analysisFailureStage}</dd>
                     </div>
                     <div>
-                      <dt>Failure reason</dt>
+                      <dt>失败原因</dt>
                       <dd>{analysisFailureReason}</dd>
                     </div>
                   </dl>
@@ -1199,7 +1199,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                         beginCameraEdit(camera);
                       }}
                     >
-                      {`Edit camera ${camera.name}`}
+                      {`编辑 ${camera.name}`}
                     </button>
                     <button
                       className="session-button session-button--secondary"
@@ -1209,7 +1209,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                         void handleDeleteCamera(camera);
                       }}
                     >
-                      {`Delete camera ${camera.name}`}
+                      {`删除 ${camera.name}`}
                     </button>
                     <button
                       className="session-button"
@@ -1220,8 +1220,8 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                       }}
                     >
                       {isActionPending && !isRunning
-                        ? "Starting..."
-                        : `Start session for ${camera.name}`}
+                        ? "正在启动..."
+                        : `启动会话 ${camera.name}`}
                     </button>
                     <button
                       className="session-button session-button--secondary"
@@ -1232,15 +1232,15 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                       }}
                     >
                       {isActionPending && isRunning
-                        ? "Stopping..."
-                        : `Stop session for ${camera.name}`}
+                        ? "正在停止..."
+                        : `停止会话 ${camera.name}`}
                     </button>
                   </div>
                 </li>
               );
             })}
             {!isLoading && cameras.length === 0 ? (
-              <li className="devices-list__empty">No cameras configured yet.</li>
+              <li className="devices-list__empty">暂无摄像头。</li>
             ) : null}
           </ul>
         </section>
@@ -1248,10 +1248,10 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
         <section className="devices-panel" aria-labelledby="recording-health-heading">
           <div className="devices-panel__heading">
             <div>
-              <p className="devices-panel__eyebrow">Recording</p>
-              <h3 id="recording-health-heading">Recording health</h3>
+              <p className="devices-panel__eyebrow">录制</p>
+              <h3 id="recording-health-heading">录制健康</h3>
             </div>
-            <span className="devices-panel__meta">Inspect indexed coverage</span>
+            <span className="devices-panel__meta">检查索引覆盖</span>
           </div>
 
           <ul className="devices-list">
@@ -1294,7 +1294,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                       {camera.name}
                     </button>
                     <p className="devices-list__meta">
-                      {`Retention: ${recordingStatus?.retention_days ?? 0} days`}
+                      {`保留期：${recordingStatus?.retention_days ?? 0} 天`}
                     </p>
                     <p className="devices-list__meta">
                       {formatNextExpiry(recordingStatus?.next_expiry_at)}
@@ -1310,13 +1310,13 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               );
             })}
             {!isLoading && cameras.length === 0 ? (
-              <li className="devices-list__empty">No recording cameras available yet.</li>
+              <li className="devices-list__empty">暂无录制摄像头。</li>
             ) : null}
           </ul>
 
           <div className="devices-form">
             <label className="devices-field">
-              <span>Recording query start</span>
+              <span>录制查询开始</span>
               <input
                 className="devices-input"
                 disabled={
@@ -1332,7 +1332,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               />
             </label>
             <label className="devices-field">
-              <span>Recording query end</span>
+              <span>录制查询结束</span>
               <input
                 className="devices-input"
                 disabled={
@@ -1362,7 +1362,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                   void handleRecordingQuery();
                 }}
               >
-                {isRecordingQueryLoading ? "Running recording query..." : "Run recording query"}
+                {isRecordingQueryLoading ? "正在执行录制查询..." : "执行录制查询"}
               </button>
             </div>
           </div>
@@ -1371,32 +1371,32 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
             <>
               <div>
                 <strong>{selectedRecordingCamera.name}</strong>
-                <p className="devices-list__meta">Selected camera</p>
+                <p className="devices-list__meta">已选摄像头</p>
               </div>
               <dl className="devices-camera__details">
                 <div>
-                  <dt>Health</dt>
+                  <dt>健康状态</dt>
                   <dd>{selectedRecordingStatus?.health_state ?? "idle"}</dd>
                 </div>
                 <div>
-                  <dt>Writer</dt>
-                  <dd>{selectedRecordingStatus?.writer_active ? "active" : "idle"}</dd>
+                  <dt>写入器</dt>
+                  <dd>{selectedRecordingStatus?.writer_active ? "活跃" : "空闲"}</dd>
                 </div>
                 <div>
-                  <dt>Latest segment</dt>
-                  <dd>{selectedRecordingStatus?.latest_segment_status ?? "none"}</dd>
+                  <dt>最新片段</dt>
+                  <dd>{selectedRecordingStatus?.latest_segment_status ?? "无"}</dd>
                 </div>
                 <div>
-                  <dt>Integrity</dt>
-                  <dd>{selectedRecordingStatus?.latest_integrity_flag ?? "n/a"}</dd>
+                  <dt>完整性</dt>
+                  <dd>{selectedRecordingStatus?.latest_integrity_flag ?? "不适用"}</dd>
                 </div>
                 <div>
-                  <dt>Last finalized</dt>
-                  <dd>{selectedRecordingStatus?.last_finalized_at ?? "Not finalized"}</dd>
+                  <dt>最后完成</dt>
+                  <dd>{selectedRecordingStatus?.last_finalized_at ?? "未完成"}</dd>
                 </div>
                 <div>
-                  <dt>Next expiry</dt>
-                  <dd>{selectedRecordingStatus?.next_expiry_at ?? "none"}</dd>
+                  <dt>下次过期</dt>
+                  <dd>{selectedRecordingStatus?.next_expiry_at ?? "无"}</dd>
                 </div>
               </dl>
             </>
@@ -1416,7 +1416,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
           ) : null}
 
           <div>
-            <strong>Recent segments</strong>
+            <strong>最近片段</strong>
           </div>
           <ul className="devices-list">
             {recordingSegments.map((segment) => {
@@ -1429,7 +1429,7 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                 <li key={segment.id} className="devices-camera">
                   <div className="devices-camera__topline">
                     <div>
-                      <strong>{`Segment ${segment.segment_index}`}</strong>
+                      <strong>{`片段 ${segment.segment_index}`}</strong>
                       <p className="devices-list__meta">{segment.local_path}</p>
                     </div>
                     <div className="devices-camera__chips">
@@ -1441,19 +1441,19 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                   </div>
                   <dl className="devices-camera__details">
                     <div>
-                      <dt>Start</dt>
+                      <dt>开始</dt>
                       <dd>{segment.start_timestamp}</dd>
                     </div>
                     <div>
-                      <dt>End</dt>
+                      <dt>结束</dt>
                       <dd>{segment.end_timestamp}</dd>
                     </div>
                     <div>
-                      <dt>Frames</dt>
+                      <dt>帧数</dt>
                       <dd>{segment.frame_count}</dd>
                     </div>
                     <div>
-                      <dt>Duration</dt>
+                      <dt>时长</dt>
                       <dd>{`${segment.duration_seconds}s`}</dd>
                     </div>
                     <div>
@@ -1461,8 +1461,8 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                       <dd>{segment.fps}</dd>
                     </div>
                     <div>
-                      <dt>Retention</dt>
-                      <dd>{segment.retention_expires_at ?? "Not scheduled"}</dd>
+                      <dt>保留期</dt>
+                      <dd>{segment.retention_expires_at ?? "未安排"}</dd>
                     </div>
                   </dl>
                   {segment.last_error ? (
@@ -1472,12 +1472,12 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
               );
             })}
             {!isRecordingQueryLoading && recordingSegments.length === 0 ? (
-              <li className="devices-list__empty">No indexed segments for this range.</li>
+              <li className="devices-list__empty">该范围内无索引片段。</li>
             ) : null}
           </ul>
 
           <div>
-            <strong>Coverage gaps</strong>
+            <strong>覆盖间隙</strong>
           </div>
           <ul className="devices-list">
             {recordingGaps.map((gap) => (
@@ -1489,17 +1489,17 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
                   <div>
                     <strong>{gap.reason}</strong>
                     <p className="devices-list__meta">
-                      {`${gap.start_timestamp} to ${gap.end_timestamp}`}
+                      {`${gap.start_timestamp} 至 ${gap.end_timestamp}`}
                     </p>
                   </div>
                   <div className="devices-camera__chips">
-                    <span className="devices-chip devices-chip--neutral">Gap</span>
+                    <span className="devices-chip devices-chip--neutral">间隙</span>
                   </div>
                 </div>
               </li>
             ))}
             {!isRecordingQueryLoading && recordingGaps.length === 0 ? (
-              <li className="devices-list__empty">No explicit gaps for this range.</li>
+              <li className="devices-list__empty">该范围内无显式间隙。</li>
             ) : null}
           </ul>
         </section>

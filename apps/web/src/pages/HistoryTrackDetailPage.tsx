@@ -12,17 +12,17 @@ type HistoryTrackDetailPageProps = {
 };
 
 function formatErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Failed to load track detail.";
+  return error instanceof Error ? error.message : "加载轨迹详情失败。";
 }
 
 function formatResultVersion(detail: HistoryTrackDetail) {
-  return detail.result_version_slug ?? `result version ${detail.result_version_id}`;
+  return detail.result_version_slug ?? `结果版本 ${detail.result_version_id}`;
 }
 
 function formatHandoffNotice(anchorState: HistoryTrackDetail["history_handoff"]["anchor_state"]) {
   return anchorState === "exact"
-    ? "History handoff reopens the exact replay anchor for this track."
-    : "History handoff uses the nearest valid replay anchor for this track.";
+    ? "历史交接将重新打开此轨迹的精确回放锚点。"
+    : "历史交接将使用此轨迹最近的有效回放锚点。";
 }
 
 function buildHistoryHref(detail: HistoryTrackDetail) {
@@ -45,7 +45,7 @@ export function HistoryTrackDetailPage({
 
   useEffect(() => {
     if (trackKey.length === 0) {
-      setError("Invalid track key.");
+      setError("无效的轨迹 key。");
       setDetail(null);
       return;
     }
@@ -141,7 +141,7 @@ export function HistoryTrackDetailPage({
   if (detail === null) {
     return (
       <section className="page">
-        <p>Loading track detail...</p>
+        <p>正在加载轨迹详情...</p>
       </section>
     );
   }
@@ -150,8 +150,8 @@ export function HistoryTrackDetailPage({
     <section className="page history-track-detail">
       <div className="page__lead">
         <div>
-          <p className="page__eyebrow">Phase 8 track detail</p>
-          <h2 className="page__title">Track {detail.track_id}</h2>
+          <p className="page__eyebrow">Phase 8 轨迹详情</p>
+          <h2 className="page__title">轨迹 {detail.track_id}</h2>
         </div>
         <span className="page__route">{detail.track_key}</span>
       </div>
@@ -160,75 +160,75 @@ export function HistoryTrackDetailPage({
         <section className="history-detail">
           <div className="history-detail__lead">
             <div>
-              <p className="page__eyebrow">Track summary</p>
-              <h3 className="history-detail__title">Replay context</h3>
+              <p className="page__eyebrow">轨迹摘要</p>
+              <h3 className="history-detail__title">回放上下文</h3>
             </div>
           </div>
 
           <div className="history-detail__exports">
-            <span className="history-detail__chip">State {detail.state_summary}</span>
+            <span className="history-detail__chip">状态 {detail.state_summary}</span>
             <span className="history-detail__chip">
-              {detail.observation_count} observations
+              {detail.observation_count} 个观测
             </span>
           </div>
 
           <dl className="history-detail__facts">
             <div>
-              <dt>Camera</dt>
+              <dt>摄像头</dt>
               <dd>{detail.camera_display_name}</dd>
             </div>
             <div>
-              <dt>Camera ID</dt>
+              <dt>摄像头 ID</dt>
               <dd>{detail.camera_id}</dd>
             </div>
             <div>
-              <dt>Result version</dt>
+              <dt>结果版本</dt>
               <dd>{formatResultVersion(detail)}</dd>
             </div>
             <div>
-              <dt>Start</dt>
+              <dt>开始</dt>
               <dd>{detail.start_timestamp}</dd>
             </div>
             <div>
-              <dt>End</dt>
+              <dt>结束</dt>
               <dd>{detail.end_timestamp}</dd>
             </div>
             <div>
-              <dt>Duration</dt>
+              <dt>持续时间</dt>
               <dd>{detail.duration_seconds.toFixed(1)}s</dd>
             </div>
             <div>
-              <dt>Observation count</dt>
+              <dt>观测数量</dt>
               <dd>{detail.observation_count}</dd>
             </div>
             <div>
-              <dt>Track state</dt>
+              <dt>轨迹状态</dt>
               <dd>{detail.state_summary}</dd>
             </div>
             <div>
-              <dt>Trajectory</dt>
+              <dt>轨迹</dt>
               <dd>
-                {detail.trajectory_summary.dominant_state} from{" "}
-                {detail.trajectory_summary.start_anchor.join(", ")} to{" "}
+                {detail.trajectory_summary.dominant_state} 从{" "}
+                {detail.trajectory_summary.start_anchor.join(", ")} 到{" "}
                 {detail.trajectory_summary.end_anchor.join(", ")}
               </dd>
             </div>
           </dl>
 
           <div className="history-detail__notes">
-            <p className="history-detail__notes-label">History handoff</p>
+            <p className="history-detail__notes-label">历史交接</p>
             <p className="history-detail__note">
               {formatHandoffNotice(detail.history_handoff.anchor_state)}
             </p>
             <p className="history-detail__note">
-              Anchor {detail.history_handoff.anchor_at} on camera{" "}
-              {detail.history_handoff.camera_id}.
+              锚点 {detail.history_handoff.anchor_at}，摄像头{" "}
+              {detail.history_handoff.camera_id}。
             </p>
           </div>
 
           <div className="history-analysis-job-detail__actions">
             <Link className="history-phase8-panel__link" to={buildHistoryHref(detail)}>
-              Open in history
+              在历史中打开
             </Link>
           </div>
         </section>
@@ -236,15 +236,15 @@ export function HistoryTrackDetailPage({
         <section className="history-detail">
           <div className="history-detail__lead">
             <div>
-              <p className="page__eyebrow">Representative frames</p>
-              <h3 className="history-detail__title">Preview strip</h3>
+              <p className="page__eyebrow">代表帧</p>
+              <h3 className="history-detail__title">预览条</h3>
             </div>
           </div>
 
           {detail.representative_frames.length === 0 ? (
             <div className="history-detail__notes">
               <p className="history-detail__note">
-                No representative frame previews are available for this track.
+                此轨迹暂无可用的代表帧预览。
               </p>
             </div>
           ) : (
@@ -252,17 +252,17 @@ export function HistoryTrackDetailPage({
               {detail.representative_frames.map((frame) => (
                 <li className="history-track-detail__frame" key={frame.frame_index}>
                   <img
-                    alt={`Representative frame ${frame.frame_index + 1}`}
+                    alt={`代表帧 ${frame.frame_index + 1}`}
                     className="history-track-detail__frame-preview"
                     src={previewUrls[frame.frame_index]}
                   />
                   <div className="history-track-detail__frame-meta">
-                    <strong>Representative frame {frame.frame_index + 1}</strong>
+                    <strong>代表帧 {frame.frame_index + 1}</strong>
                     <span className="history-detail__note">
-                      Captured at {frame.absolute_timestamp}
+                      捕获于 {frame.absolute_timestamp}
                     </span>
                     <span className="history-detail__note">
-                      Score {frame.score.toFixed(2)}
+                      评分 {frame.score.toFixed(2)}
                     </span>
                     <span className="history-detail__note">
                       {frame.alignment_status}

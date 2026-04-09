@@ -2,7 +2,6 @@ export const APP_SECTION_KEYS = [
   "overview",
   "realtime",
   "history",
-  "algorithm-lab",
   "devices",
   "system",
 ] as const;

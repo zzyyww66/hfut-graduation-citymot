@@ -28,12 +28,12 @@ function getExportHelperText(
   }
 
   if (!capabilityEnabled) {
-    return `${kind === "snapshot" ? "Snapshot" : "Clip"} export unavailable for this workspace.`;
+    return `${kind === "snapshot" ? "快照" : "片段"}导出在此工作区不可用。`;
   }
 
   return kind === "snapshot"
-    ? "Create a still image at the shared anchor."
-    : "Create a video clip for the active history window.";
+    ? "在共享锚点处生成静态图像。"
+    : "为当前历史窗口生成视频片段。";
 }
 
 function getStatusClassName(tone: HistoryExportPanelState["tone"]) {
@@ -56,15 +56,15 @@ export function HistoryExportPanel({
     <section className="history-detail" data-testid="history-export-panel">
       <div className="history-detail__lead">
         <div>
-          <p className="page__eyebrow">Evidence export</p>
-          <h3 className="history-detail__title">Snapshot and clip export</h3>
+          <p className="page__eyebrow">证据导出</p>
+          <h3 className="history-detail__title">快照与片段导出</h3>
         </div>
       </div>
 
       <div className="history-detail__notes">
-        <p className="history-detail__notes-label">Default export target</p>
+        <p className="history-detail__notes-label">默认导出目标</p>
         <p className="history-detail__note">
-          {primaryCameraName} (camera {primaryCameraId})
+          {primaryCameraName}（摄像头 {primaryCameraId}）
         </p>
       </div>
 
@@ -81,7 +81,7 @@ export function HistoryExportPanel({
           }}
           type="button"
         >
-          Export snapshot
+          导出快照
         </button>
         <p
           aria-live="polite"
@@ -106,7 +106,7 @@ export function HistoryExportPanel({
           }}
           type="button"
         >
-          Export clip
+          导出片段
         </button>
         <p aria-live="polite" className={getStatusClassName(exportStates.clip.tone)}>
           {getExportHelperText("clip", exportCapabilities.clip, exportStates.clip)}

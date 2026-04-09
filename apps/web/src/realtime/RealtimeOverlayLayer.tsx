@@ -191,7 +191,7 @@ export function RealtimeOverlayLayer({
             x={track.bbox[0]}
             y={Math.max(18, track.bbox[1] - 8)}
           >
-            {`Track ${track.track_id}`}
+            {`轨迹 ${track.track_id}`}
           </text>
         </g>
       ))}

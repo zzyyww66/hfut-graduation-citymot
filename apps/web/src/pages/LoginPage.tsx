@@ -23,11 +23,10 @@ export function LoginPage() {
     return (
       <main className="auth-page auth-page--loading">
         <section className="auth-card auth-card--compact">
-          <p className="auth-card__eyebrow">Restoring session</p>
-          <h1 className="auth-card__title">Checking shell access</h1>
+          <p className="auth-card__eyebrow">正在恢复会话</p>
+          <h1 className="auth-card__title">检查访问权限</h1>
           <p className="auth-card__copy">
-            Reconnecting to the role-aware workspace without changing the Phase 1
-            shell.
+            正在重新连接基于角色的工作区...
           </p>
         </section>
       </main>
@@ -56,7 +55,7 @@ export function LoginPage() {
       navigate(targetPath, { replace: true });
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Unable to sign in.",
+        error instanceof Error ? error.message : "登录失败",
       );
     } finally {
       setIsSubmitting(false);
@@ -67,17 +66,16 @@ export function LoginPage() {
     <main className="auth-page">
       <section className="auth-card">
         <div className="auth-card__lead">
-          <p className="auth-card__eyebrow">City operations console</p>
-          <h1 className="auth-card__title">Sign in</h1>
+          <p className="auth-card__eyebrow">城市运营控制台</p>
+          <h1 className="auth-card__title">登录</h1>
           <p className="auth-card__copy">
-            Use the Phase 2 account seeded into the backend to unlock the shell
-            sections your role allows.
+            使用后端预置的账户登录，解锁您角色对应的功能模块。
           </p>
         </div>
 
         <form className="auth-form" onSubmit={handleSubmit}>
           <label className="auth-field">
-            <span>Email</span>
+            <span>邮箱</span>
             <input
               autoComplete="email"
               className="auth-input"
@@ -90,7 +88,7 @@ export function LoginPage() {
           </label>
 
           <label className="auth-field">
-            <span>Password</span>
+            <span>密码</span>
             <input
               autoComplete="current-password"
               className="auth-input"
@@ -110,7 +108,7 @@ export function LoginPage() {
 
           <div className="auth-form__actions">
             <button className="auth-submit" disabled={isSubmitting} type="submit">
-              {isSubmitting ? "Signing in..." : "Sign in"}
+              {isSubmitting ? "登录中..." : "登录"}
             </button>
           </div>
         </form>

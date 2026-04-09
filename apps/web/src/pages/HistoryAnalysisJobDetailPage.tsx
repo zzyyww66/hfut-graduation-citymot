@@ -9,7 +9,7 @@ type HistoryAnalysisJobDetailPageProps = {
 };
 
 function formatErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Failed to load analysis job.";
+  return error instanceof Error ? error.message : "加载分析任务失败。";
 }
 
 function buildHistoryHref(job: HistoryAnalysisJob) {
@@ -37,7 +37,7 @@ export function HistoryAnalysisJobDetailPage({
 
   useEffect(() => {
     if (!/^\d+$/.test(jobId)) {
-      setError("Invalid analysis job id.");
+      setError("无效的分析任务 ID。");
       setJob(null);
       return;
     }
@@ -77,7 +77,7 @@ export function HistoryAnalysisJobDetailPage({
   if (job === null) {
     return (
       <section className="page">
-        <p>Loading analysis job...</p>
+        <p>正在加载分析任务...</p>
       </section>
     );
   }
@@ -86,8 +86,8 @@ export function HistoryAnalysisJobDetailPage({
     <section className="page history-analysis-job-detail">
       <div className="page__lead">
         <div>
-          <p className="page__eyebrow">Phase 8 analysis job detail</p>
-          <h2 className="page__title">Analysis job {job.id}</h2>
+          <p className="page__eyebrow">Phase 8 分析任务详情</p>
+          <h2 className="page__title">分析任务 {job.id}</h2>
         </div>
         <span className="page__route">/history/jobs/{job.id}</span>
       </div>
@@ -96,64 +96,64 @@ export function HistoryAnalysisJobDetailPage({
         <section className="history-detail">
           <div className="history-detail__lead">
             <div>
-              <p className="page__eyebrow">Execution state</p>
-              <h3 className="history-detail__title">Job summary</h3>
+              <p className="page__eyebrow">执行状态</p>
+              <h3 className="history-detail__title">任务摘要</h3>
             </div>
           </div>
 
           <div className="history-detail__exports">
             <span className="history-detail__chip">{job.status}</span>
-            <span className="history-detail__chip">{job.progress_percent}% progress</span>
+            <span className="history-detail__chip">{job.progress_percent}% 进度</span>
           </div>
 
           <dl className="history-detail__facts">
             <div>
-              <dt>Target version</dt>
+              <dt>目标版本</dt>
               <dd>
                 {job.target_result_version.display_name} ({job.target_result_version.slug})
               </dd>
             </div>
             <div>
-              <dt>Primary camera</dt>
-              <dd>Camera {job.primary_camera_id}</dd>
+              <dt>主摄像头</dt>
+              <dd>摄像头 {job.primary_camera_id}</dd>
             </div>
             <div>
-              <dt>Anchor</dt>
+              <dt>锚点</dt>
               <dd>{job.anchor_at}</dd>
             </div>
             <div>
-              <dt>Window</dt>
+              <dt>窗口</dt>
               <dd>
-                {job.window_start} to {job.window_end}
+                {job.window_start} 至 {job.window_end}
               </dd>
             </div>
             <div>
-              <dt>Failure stage</dt>
-              <dd>{job.failure_stage ?? "No failure stage recorded."}</dd>
+              <dt>失败阶段</dt>
+              <dd>{job.failure_stage ?? "未记录失败阶段。"}</dd>
             </div>
             <div>
-              <dt>Finished</dt>
-              <dd>{job.finished_at ?? "Still running"}</dd>
+              <dt>完成时间</dt>
+              <dd>{job.finished_at ?? "仍在运行"}</dd>
             </div>
           </dl>
 
           <div className="history-detail__notes">
-            <p className="history-detail__notes-label">Failure reason</p>
+            <p className="history-detail__notes-label">失败原因</p>
             <p className="history-detail__note">
-              {job.failure_reason ?? "No failure recorded."}
+              {job.failure_reason ?? "未记录失败信息。"}
             </p>
           </div>
 
           <div className="history-detail__notes">
-            <p className="history-detail__notes-label">Requested note</p>
+            <p className="history-detail__notes-label">请求备注</p>
             <p className="history-detail__note">
-              {job.requested_note ?? "No operator note recorded."}
+              {job.requested_note ?? "未记录操作员备注。"}
             </p>
           </div>
 
           <div className="history-analysis-job-detail__actions">
             <Link className="history-phase8-panel__link" to={buildHistoryHref(job)}>
-              Open in history
+              在历史中打开
             </Link>
           </div>
         </section>
@@ -161,24 +161,24 @@ export function HistoryAnalysisJobDetailPage({
         <section className="history-detail">
           <div className="history-detail__lead">
             <div>
-              <p className="page__eyebrow">Run attempts</p>
-              <h3 className="history-detail__title">Worker history</h3>
+              <p className="page__eyebrow">运行尝试</p>
+              <h3 className="history-detail__title">Worker 历史</h3>
             </div>
           </div>
 
           {job.runs.length === 0 ? (
             <div className="history-detail__notes">
-              <p className="history-detail__note">No worker attempts recorded.</p>
+              <p className="history-detail__note">暂无 Worker 尝试记录。</p>
             </div>
           ) : (
             <ul className="history-phase8-panel__list">
               {job.runs.map((run) => (
                 <li className="history-phase8-panel__list-item" key={run.id}>
                   <div className="history-phase8-panel__list-copy">
-                    <strong>Attempt {run.attempt_number}</strong>
+                    <strong>尝试 {run.attempt_number}</strong>
                     <span className="history-detail__note">{run.worker_id}</span>
                     <span className="history-detail__note">
-                      {run.started_at ?? "Unknown start"} to {run.finished_at ?? "in progress"}
+                      {run.started_at ?? "未知开始时间"} 至 {run.finished_at ?? "进行中"}
                     </span>
                     {run.failure_reason !== null ? (
                       <span className="history-detail__note">{run.failure_reason}</span>
@@ -194,7 +194,7 @@ export function HistoryAnalysisJobDetailPage({
                       </span>
                     ) : null}
                     <span className="history-phase8-panel__badge">
-                      {run.heartbeat_at ?? "No heartbeat"}
+                      {run.heartbeat_at ?? "无心跳"}
                     </span>
                   </div>
                 </li>

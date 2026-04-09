@@ -61,14 +61,14 @@ export function HistoryTrackSearchPanel({
     <section className="history-detail history-phase8-panel" data-testid="history-track-search-panel">
       <div className="history-detail__lead">
         <div>
-          <p className="page__eyebrow">Track search</p>
-          <h3 className="history-detail__title">Structured history search</h3>
+          <p className="page__eyebrow">轨迹搜索</p>
+          <h3 className="history-detail__title">结构化历史搜索</h3>
         </div>
       </div>
 
       <div className="history-phase8-panel__form">
         <label className="history-phase8-panel__field">
-          <span className="history-detail__notes-label">Minimum duration (seconds)</span>
+          <span className="history-detail__notes-label">最小持续时间（秒）</span>
           <input
             className="history-phase8-panel__input"
             disabled={controlsDisabled || isSearching}
@@ -82,7 +82,7 @@ export function HistoryTrackSearchPanel({
           />
         </label>
         <label className="history-phase8-panel__field">
-          <span className="history-detail__notes-label">Summary state</span>
+          <span className="history-detail__notes-label">状态摘要</span>
           <select
             className="history-phase8-panel__select"
             disabled={controlsDisabled || isSearching}
@@ -91,7 +91,7 @@ export function HistoryTrackSearchPanel({
             }}
             value={summaryState}
           >
-            <option value="">Any state</option>
+            <option value="">所有状态</option>
             <option value="tracked">tracked</option>
           </select>
         </label>
@@ -104,16 +104,16 @@ export function HistoryTrackSearchPanel({
           onClick={onSearch}
           type="button"
         >
-          Search tracks
+          搜索轨迹
         </button>
         <p aria-live="polite" className="history-detail__note">
-          {error ?? "Search within the active camera/time/version context."}
+          {error ?? "在当前摄像头/时间/版本上下文中搜索。"}
         </p>
       </div>
 
       {displayedSearchState !== null ? (
         <div className="history-detail__notes">
-          <p className="history-detail__notes-label">Search state</p>
+          <p className="history-detail__notes-label">搜索状态</p>
           <p className="history-detail__chip">{displayedSearchState}</p>
         </div>
       ) : null}
@@ -121,28 +121,28 @@ export function HistoryTrackSearchPanel({
       {coverageState === "no_coverage" ? (
         <div className="history-detail__notes">
           <p className="history-detail__note">
-            No result coverage for the selected version and window.
+            所选版本和窗口无结果覆盖。
           </p>
         </div>
       ) : null}
       {coverageState === "incomplete" ? (
         <div className="history-detail__notes">
           <p className="history-detail__note">
-            The selected result version is incomplete for this window.
+            所选结果版本在此窗口内不完整。
           </p>
         </div>
       ) : null}
       {coverageState === "degraded" ? (
         <div className="history-detail__notes">
           <p className="history-detail__note">
-            The selected result version is degraded for this window.
+            所选结果版本在此窗口内已降级。
           </p>
         </div>
       ) : null}
       {coverageState === "covered" && hasSearched && results.length === 0 ? (
         <div className="history-detail__notes">
           <p className="history-detail__note">
-            No matching tracks for the selected filters.
+            当前过滤条件下无匹配轨迹。
           </p>
         </div>
       ) : null}
@@ -150,8 +150,8 @@ export function HistoryTrackSearchPanel({
         <div className="history-detail__notes">
           <p className="history-detail__note">
             {total > results.length
-              ? `Showing ${results.length} of ${total} matching tracks.`
-              : `Showing ${total} matching tracks.`}
+              ? `显示 ${results.length} / ${total} 条匹配轨迹。`
+              : `显示 ${total} 条匹配轨迹。`}
           </p>
         </div>
       ) : null}
@@ -162,10 +162,10 @@ export function HistoryTrackSearchPanel({
             <li className="history-phase8-panel__list-item" key={item.track_key}>
               <div className="history-phase8-panel__list-copy">
                 <Link className="history-phase8-panel__link" to={`/history/tracks/${item.track_key}`}>
-                  Track {item.track_id}
+                  轨迹 {item.track_id}
                 </Link>
                 <span className="history-detail__note">
-                  {item.result_version_slug ?? `result version ${item.result_version_id}`}
+                  {item.result_version_slug ?? `结果版本 ${item.result_version_id}`}
                 </span>
               </div>
               <div className="history-phase8-panel__list-meta">

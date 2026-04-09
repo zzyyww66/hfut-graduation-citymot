@@ -24,7 +24,7 @@ const DETAIL_DRAWER_BREAKPOINT_PX = 900;
 
 function formatStatusValue(value: string | null | undefined) {
   if (value === null || value === undefined || value === "") {
-    return "Unavailable";
+    return "不可用";
   }
 
   return value.replace(/[_-]+/g, " ");
@@ -33,21 +33,21 @@ function formatStatusValue(value: string | null | undefined) {
 function formatAnalysisStateLabel(value: RealtimeAnalysisState | null | undefined) {
   switch (value) {
     case "ready_with_overlay":
-      return "Overlay ready";
+      return "叠加层就绪";
     case "starting_analysis":
-      return "Analysis in progress";
+      return "分析中";
     case "video_only_degraded":
-      return "Video only degraded";
+      return "仅视频（降级）";
     case "stopped":
-      return "Stopped";
+      return "已停止";
     default:
-      return "Unavailable";
+      return "不可用";
   }
 }
 
 function formatTimestamp(timestamp: string | null | undefined) {
   if (timestamp === null || timestamp === undefined) {
-    return "Unavailable";
+    return "不可用";
   }
 
   const parsed = Date.parse(timestamp);
@@ -88,13 +88,13 @@ function formatPublicationPolicyLabel(
 ) {
   switch (publicationPolicy) {
     case "full_grid":
-      return "Full grid";
+      return "全网格";
     case "bounded_grid":
-      return "Bounded grid";
+      return "有界网格";
     case "focus_only":
-      return "Focus only";
+      return "仅聚焦";
     default:
-      return "Synchronizing";
+      return "同步中";
   }
 }
 
@@ -117,7 +117,7 @@ function getSecondaryMediaStatusText(
   publicationPolicy: RealtimePublicationPolicy | null | undefined,
 ) {
   if (publicationPolicy === "bounded_grid" && media?.status === "standby") {
-    return "Standby preview";
+    return "待机预览";
   }
 
   return null;
@@ -130,13 +130,13 @@ function isManualLockActive(focus: RealtimeFocusState | null | undefined) {
 function getFocusModeLabel(focus: RealtimeFocusState | null | undefined) {
   switch (focus?.mode) {
     case "manual_locked":
-      return "Manual lock active";
+      return "手动锁定";
     case "manual_with_auto_follow":
-      return "Manual focus with auto-follow";
+      return "手动聚焦（自动跟随）";
     case "auto_follow":
-      return "Auto-follow active";
+      return "自动跟随";
     default:
-      return "Focus synchronizing";
+      return "聚焦同步中";
   }
 }
 
@@ -314,7 +314,7 @@ function getOverlayFrameTimestampMsForPlayback(
 
 function getFocusReasonText(focus: RealtimeFocusState | null | undefined) {
   if (focus?.last_switch_reason === null || focus?.last_switch_reason === undefined) {
-    return "Operator focus stable";
+    return "操作员聚焦稳定";
   }
 
   return focus.last_switch_reason.replace(":", " / ");
@@ -581,7 +581,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
     if (isManualLockActive(dashboard?.focus)) {
       setFocusNotice(
-        "Manual lock is active. Resume auto-follow before focusing from the event stream.",
+        "手动锁定已激活。请先恢复自动跟随，然后再从事件流中聚焦。",
       );
       return;
     }
@@ -640,7 +640,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const activeReplaySourceLabel =
     activeDemoDatasetChannel === null || demoDatasetDiagnostics === null
       ? null
-      : `Replay dataset ${demoDatasetDiagnostics.dataset_slug}`;
+      : `回放数据集 ${demoDatasetDiagnostics.dataset_slug}`;
   const activeMediaFailureKey = getMediaFailureKey(
     primaryMedia?.camera_id ?? activeCameraId,
     primaryMedia?.profile ?? "tile",
@@ -660,7 +660,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     activeChannel?.overlay_status ?? "no_active_result_version";
   const activeOverlayStatusReason =
     activeChannel?.overlay_status_reason ??
-    "No active monitoring result is bound to this camera.";
+    "当前摄像头未绑定活跃的监控结果。";
   const hasDemoOverlay = activeCameraId !== null && demoOverlaysByCameraId[activeCameraId] !== undefined;
   const effectiveActiveOverlay = (activeOverlayStatus === "ready" || hasDemoOverlay) ? activeOverlay : null;
   const effectiveLatestOverlayFrame = getOverlayFrameForPlayback(
@@ -702,9 +702,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       >
         <div className="realtime-section-header">
           <div>
-            <p className="page__eyebrow">Combined incident feed</p>
+            <p className="page__eyebrow">综合事件流</p>
             <h3 className="realtime-section-title" id={sectionId}>
-              Realtime event and detail stack
+              实时事件与详情面板
             </h3>
           </div>
         </div>
@@ -717,7 +717,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
           )}
 
           <section className="detail-stack__panel">
-            <h4 className="detail-stack__title">Realtime event stream</h4>
+            <h4 className="detail-stack__title">实时事件流</h4>
             <ol className="event-feed">
               {(dashboard?.events ?? []).map((event) => {
                 const eventChannel = findChannel(channels, event.camera_id);
@@ -753,7 +753,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                             <span className="event-feed__source">{event.source_kind}</span>
                             {event.focus_recommended ? (
                               <span className="event-feed__focus-hint">
-                                Focus recommended
+                                聚焦建议
                               </span>
                             ) : null}
                           </div>
@@ -762,7 +762,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                             <p className="event-feed__detail">{event.detail}</p>
                           )}
                           <p className="event-feed__meta">
-                            {eventChannel?.display_name ?? "Channel unavailable"} ·{" "}
+                            {eventChannel?.display_name ?? "通道不可用"} ·{" "}
                             {formatTimestamp(event.occurred_at)}
                           </p>
                         </article>
@@ -776,60 +776,60 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
           <section className="detail-stack__panel">
             <div className="detail-stack__panel-header">
-              <h4 className="detail-stack__title">Selected channel detail</h4>
+              <h4 className="detail-stack__title">已选通道详情</h4>
               {activeHistoryHandoffUrl === null ? null : (
                 <a
                   className="session-button session-button--secondary detail-stack__history-link"
                   href={activeHistoryHandoffUrl}
                 >
-                  Open history handoff
+                  查看历史
                 </a>
               )}
             </div>
             <dl className="detail-stack__summary">
               <div>
-                <dt>Channel</dt>
-                <dd>{activeChannel?.display_name ?? "Unavailable"}</dd>
+                <dt>通道</dt>
+                <dd>{activeChannel?.display_name ?? "不可用"}</dd>
               </div>
               <div>
-                <dt>Stream</dt>
+                <dt>流</dt>
                 <dd>{formatStatusValue(activeChannel?.stream_status)}</dd>
               </div>
               <div>
-                <dt>Recording</dt>
+                <dt>录制</dt>
                 <dd>{formatStatusValue(activeChannel?.recording_health)}</dd>
               </div>
               <div>
-                <dt>Freshness</dt>
+                <dt>新鲜度</dt>
                 <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
               </div>
               {activeReplaySourceLabel === null ? null : (
                 <div>
-                  <dt>Result source</dt>
+                  <dt>结果来源</dt>
                   <dd>{activeReplaySourceLabel}</dd>
                 </div>
               )}
               <div>
-                <dt>Analysis</dt>
+                <dt>分析</dt>
                 <dd>{formatAnalysisStateLabel(activeChannel?.analysis_state)}</dd>
               </div>
               <div>
-                <dt>Overlay</dt>
+                <dt>叠加层</dt>
                 <dd>{formatStatusValue(activeOverlayStatus)}</dd>
               </div>
               <div>
-                <dt>Latest overlay frame</dt>
+                <dt>最新叠加帧</dt>
                 <dd>{formatTimestamp(effectiveLatestOverlayFrame?.absolute_timestamp)}</dd>
               </div>
               <div>
-                <dt>Focus reason</dt>
+                <dt>聚焦原因</dt>
                 <dd>{focusReasonText}</dd>
               </div>
             </dl>
 
             {latestEventForActiveChannel === null ? null : (
               <div className="detail-stack__incident">
-                <p className="detail-stack__incident-label">Active incident</p>
+                <p className="detail-stack__incident-label">活跃事件</p>
                 <p className="detail-stack__incident-title">
                   {latestEventForActiveChannel.title}
                 </p>
@@ -850,12 +850,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     <section className="page page--realtime">
       <div className="page__lead">
         <div>
-          <p className="page__eyebrow">Phase 6 realtime dashboard</p>
-          <h2 className="page__title">Control Tower Dashboard</h2>
+          <p className="page__eyebrow">实时监控仪表盘</p>
+          <h2 className="page__title">监控中心</h2>
         </div>
         <div className="realtime-page__lead-actions">
           <span className="realtime-badge">
-            {`Publication policy: ${formatPublicationPolicyLabel(publicationPolicy)}`}
+            {`发布策略：${formatPublicationPolicyLabel(publicationPolicy)}`}
           </span>
           {isCompactViewport ? (
             <button
@@ -867,7 +867,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
               }}
               type="button"
             >
-              {isEventDrawerOpen ? "Close event stream" : "Open event stream"}
+              {isEventDrawerOpen ? "关闭事件流" : "打开事件流"}
             </button>
           ) : null}
           <code className="page__route">/realtime</code>
@@ -875,28 +875,27 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
       </div>
 
       <p className="page__description">
-        One dominant analysis channel, operator focus controls, and a single
-        realtime event stack for active incidents.
+        主分析通道、操作员聚焦控制与实时事件流。
       </p>
 
       {dashboardError === null ? null : (
-        <p role="alert">Failed to load control tower snapshot: {dashboardError}</p>
+        <p role="alert">加载监控中心快照失败：{dashboardError}</p>
       )}
 
       {focusError === null ? null : (
-        <p role="alert">Failed to update focus controls: {focusError}</p>
+        <p role="alert">更新聚焦控制失败：{focusError}</p>
       )}
 
       {socketError === null ? null : (
-        <p role="alert">Realtime socket offline: {socketError}</p>
+        <p role="alert">实时连接已断开：{socketError}</p>
       )}
 
       {isDashboardLoading && dashboard === null ? (
-        <p>Loading control tower snapshot...</p>
+        <p>正在加载监控中心快照...</p>
       ) : null}
 
       {!isDashboardLoading && channels.length === 0 ? (
-        <p>No channels are available for the realtime control tower.</p>
+        <p>实时监控中心暂无可用通道。</p>
       ) : null}
 
       {channels.length > 0 ? (
@@ -907,13 +906,13 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
           >
             <div className="realtime-section-header">
               <div>
-                <p className="page__eyebrow">Channel state</p>
+                <p className="page__eyebrow">通道状态</p>
                 <h3 className="realtime-section-title" id="device-state-rail-heading">
-                  Device state rail
+                  设备状态栏
                 </h3>
               </div>
               <span className="realtime-badge">
-                {isSocketStale ? "Socket stale" : "Socket live"}
+                {isSocketStale ? "连接过期" : "连接正常"}
               </span>
             </div>
 
@@ -934,25 +933,25 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                         <div>
                           <p className="channel-rail__name">{channel.display_name}</p>
                           <p className="channel-rail__meta">
-                            Session {channel.active_stream_session_id ?? "offline"}
+                            会话 {channel.active_stream_session_id ?? "offline"}
                           </p>
                         </div>
                         <span className="channel-rail__alerts">
-                          {channel.alert_count} alerts
+                          {channel.alert_count} 告警
                         </span>
                       </div>
 
                       <dl className="channel-rail__status-grid">
                         <div>
-                          <dt>Stream</dt>
+                          <dt>流</dt>
                           <dd>{formatStatusValue(channel.stream_status)}</dd>
                         </div>
                         <div>
-                          <dt>Recording</dt>
+                          <dt>录制</dt>
                           <dd>{formatStatusValue(channel.recording_health)}</dd>
                         </div>
                         <div>
-                          <dt>Freshness</dt>
+                          <dt>新鲜度</dt>
                           <dd>{formatStatusValue(channel.result_freshness)}</dd>
                         </div>
                       </dl>
@@ -971,7 +970,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                             }}
                             type="button"
                           >
-                            {`Focus ${channel.display_name}`}
+                            {`聚焦 ${channel.display_name}`}
                           </button>
                         </div>
                       ) : null}
@@ -988,12 +987,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
           >
             <div className="realtime-section-header">
               <div>
-                <p className="page__eyebrow">Operator focus</p>
+                <p className="page__eyebrow">操作员聚焦</p>
                 <h3
                   className="realtime-section-title"
                   id="main-analysis-workspace-heading"
                 >
-                  Main analysis workspace
+                  主分析工作区
                 </h3>
               </div>
 
@@ -1007,7 +1006,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     onClick={handleReturnToManualCamera}
                     type="button"
                   >
-                    Return to {returnChannel.display_name}
+                    返回 {returnChannel.display_name}
                   </button>
                 ) : null}
                 {isManualLockActive(dashboard?.focus) ? (
@@ -1017,7 +1016,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     onClick={handleResumeAutoFollow}
                     type="button"
                   >
-                    Resume auto-follow
+                    恢复自动跟随
                   </button>
                 ) : (
                   <button
@@ -1026,7 +1025,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     onClick={handleLockMainChannel}
                     type="button"
                   >
-                    Lock main channel
+                    锁定主通道
                   </button>
                 )}
               </div>
@@ -1034,10 +1033,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
             {isStaleSurfaceVisible && dashboard !== null ? (
               <div className="realtime-stale-banner" role="status">
-                <p className="realtime-stale-banner__eyebrow">Snapshot hold</p>
+                <p className="realtime-stale-banner__eyebrow">快照保持</p>
                 <p className="realtime-stale-banner__copy">
-                  Showing the last synchronized snapshot while the realtime feed
-                  reconnects.
+                  实时数据流重新连接中，正在展示最近一次同步快照。
                 </p>
               </div>
             ) : null}
@@ -1045,23 +1043,23 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
             <article className="primary-stage">
               <div className="primary-stage__header">
                 <div>
-                  <p className="primary-stage__eyebrow">Primary analysis channel</p>
+                  <p className="primary-stage__eyebrow">主分析通道</p>
                   <h4 className="primary-stage__title">
-                    {activeChannel?.display_name ?? "Awaiting channel focus"}
+                    {activeChannel?.display_name ?? "等待通道聚焦"}
                   </h4>
                 </div>
 
                 <dl className="primary-stage__metrics">
                   <div>
-                    <dt>Recording</dt>
+                    <dt>录制</dt>
                     <dd>{formatStatusValue(activeChannel?.recording_health)}</dd>
                   </div>
                   <div>
-                    <dt>Freshness</dt>
+                    <dt>新鲜度</dt>
                     <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
                   </div>
                   <div>
-                    <dt>Track load</dt>
+                    <dt>轨迹数</dt>
                     <dd>{effectiveLatestTrackCount}</dd>
                   </div>
                 </dl>
@@ -1110,7 +1108,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 )}
                 {effectiveActiveOverlay === null ? null : (
                   <RealtimeOverlayLayer
-                    ariaLabel="Primary overlay layer"
+                    ariaLabel="主叠加层"
                     className="primary-stage__overlay"
                     frameTimestampMs={getOverlayFrameTimestampMsForPlayback(
                       effectiveActiveOverlay,
@@ -1125,10 +1123,10 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
                 <div className="primary-stage__hud">
                   <div>
-                    <p className="primary-stage__hud-label">Overlay window</p>
+                    <p className="primary-stage__hud-label">叠加窗口</p>
                     <p className="primary-stage__hud-value">
                       {dashboard === null
-                        ? "Synchronizing"
+                        ? "同步中"
                         : formatTimestamp(
                             new Date(
                               activeOverlayWindowEndMs === null
@@ -1139,15 +1137,15 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     </p>
                   </div>
                   <div>
-                    <p className="primary-stage__hud-label">Detections</p>
+                    <p className="primary-stage__hud-label">检测数</p>
                     <p className="primary-stage__hud-value">{effectiveLatestDetectionCount}</p>
                   </div>
                   <div>
-                    <p className="primary-stage__hud-label">Tracks</p>
+                    <p className="primary-stage__hud-label">轨迹数</p>
                     <p className="primary-stage__hud-value">{effectiveLatestTrackCount}</p>
                   </div>
                   <div>
-                    <p className="primary-stage__hud-label">Alignment warnings</p>
+                    <p className="primary-stage__hud-label">对齐警告</p>
                     <p className="primary-stage__hud-value">
                       {effectiveActiveOverlay?.alignment_warning_count_total ?? 0}
                     </p>
@@ -1166,19 +1164,18 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
               {activeOverlayError === null ? null : (
                 <p className="primary-stage__status" role="alert">
-                  Failed to refresh overlay: {activeOverlayError}
+                  刷新叠加层失败：{activeOverlayError}
                 </p>
               )}
 
               {isActiveMediaDegraded ? (
                 <p className="primary-stage__status" role="status">
-                  Playback degraded for the selected channel. Other channels remain
-                  live.
+                  当前通道播放降级，其他通道仍在正常直播。
                 </p>
               ) : null}
 
               {isActiveOverlayLoading ? (
-                <p className="primary-stage__status">Refreshing overlay summary...</p>
+                <p className="primary-stage__status">正在刷新叠加层摘要...</p>
               ) : null}
             </article>
 
@@ -1208,19 +1205,19 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   (isSecondaryOverlayReady || hasDemoSecondaryOverlay) ? secondaryOverlay : null;
                 const latestTrackSummary = formatSummaryCount(
                   isSecondaryOverlayReady ? channel.latest_track_count : 0,
-                  "track",
-                  "tracks",
+                  "轨迹",
+                  "轨迹",
                 );
                 const latestDetectionSummary = formatSummaryCount(
                   isSecondaryOverlayReady ? channel.latest_detection_count : 0,
-                  "detection",
-                  "detections",
+                  "检测",
+                  "检测",
                 );
 
                 return (
                   <button
                     key={channel.camera_id}
-                    aria-label={`Promote ${channel.display_name} to primary analysis`}
+                    aria-label={`切换 ${channel.display_name} 为主分析通道`}
                     className="secondary-tile"
                     disabled={isFocusUpdating}
                     onClick={() => {
@@ -1292,13 +1289,13 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                         </span>
                         {isSecondaryOverlayReady && channel.focus_recommended ? (
                           <span className="secondary-tile__summary-hint">
-                            Focus recommended
+                            聚焦建议
                           </span>
                         ) : null}
                       </div>
                       {isTileMediaDegraded ? (
                         <span className="secondary-tile__status">
-                          Playback degraded
+                          播放降级
                         </span>
                       ) : null}
                       {secondaryMediaStatusText === null ? null : (
