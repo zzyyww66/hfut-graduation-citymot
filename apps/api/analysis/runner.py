@@ -313,12 +313,18 @@ def _tracks_by_frame_from_labels(
                         raise TrackerExecutionError(
                             f"Malformed BoxMOT label line in {txt_file.name}:{line_number}: {line}"
                         )
-                    frame_token, track_token, x, y, w, h, score, class_id, *_rest = values
+                    frame_token, track_token, x, y, w, h, _not_ignored, class_token, *_rest = values
                     frame_number = int(frame_token)
                     if frame_number < 1 or frame_number > frame_count:
                         raise TrackerExecutionError(
                             f"BoxMOT tracking emitted out-of-range frame {frame_number} for camera {camera_id}"
                         )
+                    # BoxMOT writes 1-indexed classes; convert back to 0-indexed.
+                    mot_class = int(class_token)
+                    class_id = max(mot_class - 1, 0)
+                    # Confidence is the 9th column (index 8); fall back to 1.0
+                    # if the line has only 8 columns.
+                    score = float(_rest[0]) if _rest else 1.0
                     tracks_by_frame.setdefault(frame_number, []).append(
                         {
                             "track_id": int(track_token),
@@ -328,8 +334,8 @@ def _tracks_by_frame_from_labels(
                                 float(x) + float(w),
                                 float(y) + float(h),
                             ],
-                            "score": float(score),
-                            "class_id": int(class_id),
+                            "score": score,
+                            "class_id": class_id,
                         }
                     )
     except TrackerExecutionError:

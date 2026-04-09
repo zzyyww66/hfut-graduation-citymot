@@ -7,6 +7,8 @@ type RealtimeOverlayLayerProps = {
   ariaLabel: string;
   className?: string;
   frameTimestampMs?: number | null;
+  frameWidth?: number | null;
+  frameHeight?: number | null;
   overlay: RealtimeOverlay;
 };
 
@@ -68,7 +70,15 @@ function getBoxCenter([x1, y1, x2, y2]: RealtimeOverlayBox): OverlayPoint {
   };
 }
 
-function getViewBox(overlay: RealtimeOverlay) {
+function getViewBox(
+  overlay: RealtimeOverlay,
+  frameWidth?: number | null,
+  frameHeight?: number | null,
+) {
+  if (frameWidth && frameHeight && frameWidth > 0 && frameHeight > 0) {
+    return `0 0 ${frameWidth} ${frameHeight}`;
+  }
+
   const boxes = overlay.frames.flatMap((frame) => [
     ...frame.detections.map((detection) => detection.bbox),
     ...frame.tracks.map((track) => track.bbox),
@@ -88,12 +98,14 @@ function getViewBox(overlay: RealtimeOverlay) {
 
 function buildTrackTailPoints(overlay: RealtimeOverlay, frameIndex: number) {
   const pointsByTrackId = new Map<number, OverlayPoint[]>();
+  const TAIL_WINDOW = 3;
+  const startIndex = Math.max(0, frameIndex - TAIL_WINDOW + 1);
 
-  overlay.frames.slice(0, frameIndex + 1).forEach((frame) => {
+  overlay.frames.slice(startIndex, frameIndex + 1).forEach((frame) => {
     frame.tracks.forEach((track) => {
       const currentPoints = pointsByTrackId.get(track.track_id) ?? [];
       currentPoints.push(getBoxCenter(track.bbox));
-      pointsByTrackId.set(track.track_id, currentPoints.slice(-8));
+      pointsByTrackId.set(track.track_id, currentPoints.slice(-TAIL_WINDOW));
     });
   });
 
@@ -104,6 +116,8 @@ export function RealtimeOverlayLayer({
   ariaLabel,
   className,
   frameTimestampMs,
+  frameWidth,
+  frameHeight,
   overlay,
 }: RealtimeOverlayLayerProps) {
   const frameIndex = getFrameIndexForTimestamp(overlay, frameTimestampMs);
@@ -120,9 +134,9 @@ export function RealtimeOverlayLayer({
     <svg
       aria-label={ariaLabel}
       className={className}
-      preserveAspectRatio="none"
+      preserveAspectRatio="xMidYMid meet"
       role="img"
-      viewBox={getViewBox(overlay)}
+      viewBox={getViewBox(overlay, frameWidth, frameHeight)}
     >
       {Array.from(trackTailPoints.entries()).map(([trackId, points]) => {
         if (points.length < 2) {

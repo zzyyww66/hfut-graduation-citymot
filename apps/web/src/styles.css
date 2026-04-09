@@ -962,7 +962,7 @@ a {
   display: block;
   width: 100%;
   background: rgba(8, 14, 18, 0.94);
-  object-fit: cover;
+  object-fit: contain;
 }
 
 .primary-stage__video {
@@ -1443,7 +1443,7 @@ a {
 .history-playback__video {
   width: 100%;
   display: block;
-  object-fit: cover;
+  object-fit: contain;
   background: rgba(19, 33, 41, 0.88);
 }
 

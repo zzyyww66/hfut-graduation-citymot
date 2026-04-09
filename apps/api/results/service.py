@@ -46,6 +46,52 @@ class ResultIngestConflictError(ValueError):
 CANONICAL_REALTIME_RESULT_VERSION_SLUG = "realtime"
 ALIGNMENT_GRACE_PERIOD = timedelta(milliseconds=250)
 
+_VIDEO_RESOLUTION_CACHE: dict[int, tuple[int | None, int | None]] = {}
+
+
+def _probe_video_resolution_for_camera(camera_id: int) -> tuple[int | None, int | None]:
+    """Return (width, height) for a camera's source video, cached in-process."""
+    if camera_id in _VIDEO_RESOLUTION_CACHE:
+        return _VIDEO_RESOLUTION_CACHE[camera_id]
+
+    width: int | None = None
+    height: int | None = None
+    try:
+        import subprocess
+        from apps.api.settings import get_settings
+        from apps.api.results.package import load_replay_dataset_manifest
+
+        settings = get_settings()
+        manifest = load_replay_dataset_manifest(settings.result_manifest_path)
+        camera = None
+        camera_row = SessionLocal().execute(
+            select(Camera.slug).where(Camera.id == camera_id)
+        ).scalar_one_or_none()
+        if camera_row is not None:
+            camera = manifest.channels_by_camera_slug.get(str(camera_row))
+        if camera is not None and camera.video_path.is_file():
+            result = subprocess.run(
+                [
+                    "ffprobe", "-v", "quiet",
+                    "-show_entries", "stream=width,height",
+                    "-of", "csv=p=0",
+                    str(camera.video_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                parts = result.stdout.strip().split(",")
+                if len(parts) >= 2:
+                    width = int(parts[0])
+                    height = int(parts[1])
+    except Exception:
+        LOGGER.debug("Failed to probe video resolution for camera %d", camera_id, exc_info=True)
+
+    _VIDEO_RESOLUTION_CACHE[camera_id] = (width, height)
+    return width, height
+
 
 def _result_version_slug(source_type: str, result_version_slug: str | None = None) -> str:
     return result_version_slug or source_type
@@ -1328,11 +1374,15 @@ def query_camera_result_overlay(
     resolved_version_id = frame_rows[0].analysis_result_version_id if frame_rows else effective_version_id
     version = db.get(AnalysisResultVersion, resolved_version_id) if resolved_version_id is not None else None
 
+    frame_width, frame_height = _probe_video_resolution_for_camera(camera_id)
+
     return ResultOverlayRead(
         camera_id=camera_id,
         result_version_id=resolved_version_id,
         result_version_slug=version.slug if version is not None else None,
         dataset_slug=frame_rows[0].dataset_slug if frame_rows else None,
+        frame_width=frame_width,
+        frame_height=frame_height,
         frames=frames,
         alignment_warning_count_total=sum(1 for frame in frame_rows if frame.alignment_status == "unaligned"),
     )

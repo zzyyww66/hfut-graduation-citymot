@@ -8,6 +8,8 @@ import type { RealtimeMediaDescriptor } from "./types";
 export type HlsPlaybackState = {
   currentTimeSeconds: number;
   durationSeconds: number | null;
+  videoWidth: number | null;
+  videoHeight: number | null;
 };
 
 type HlsVideoProps = Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> & {
@@ -64,6 +66,8 @@ export function HlsVideo({
       playbackStateChange({
         currentTimeSeconds: video.currentTime,
         durationSeconds,
+        videoWidth: video.videoWidth > 0 ? video.videoWidth : null,
+        videoHeight: video.videoHeight > 0 ? video.videoHeight : null,
       });
     };
 

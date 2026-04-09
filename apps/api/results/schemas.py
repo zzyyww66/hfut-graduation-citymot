@@ -104,6 +104,8 @@ class ResultOverlayRead(BaseModel):
     result_version_id: int | None
     result_version_slug: str | None
     dataset_slug: str | None
+    frame_width: int | None = None
+    frame_height: int | None = None
     frames: list[ResultOverlayFrameRead]
     alignment_warning_count_total: int
 

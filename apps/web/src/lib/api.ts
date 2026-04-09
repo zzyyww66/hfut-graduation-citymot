@@ -32,7 +32,7 @@ export class ApiError extends Error {
 }
 
 let runtimeConfigPromise: Promise<RuntimeConfig> | null = null;
-const DEFAULT_API_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_API_REQUEST_TIMEOUT_MS = 30_000;
 
 function isRuntimeConfig(value: unknown): value is RuntimeConfig {
   if (typeof value !== "object" || value === null) {

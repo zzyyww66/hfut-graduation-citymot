@@ -94,6 +94,8 @@ export type HistoryOverlay = {
   result_version_id: number | null;
   result_version_slug: string | null;
   dataset_slug: string | null;
+  frame_width: number | null;
+  frame_height: number | null;
   alignment_warning_count_total: number;
   frames: HistoryOverlayFrame[];
 };

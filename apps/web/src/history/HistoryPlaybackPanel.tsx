@@ -1,4 +1,7 @@
+import { useState } from "react";
+
 import { HlsVideo } from "../realtime/HlsVideo";
+import type { HlsPlaybackState } from "../realtime/HlsVideo";
 import { RealtimeOverlayLayer } from "../realtime/RealtimeOverlayLayer";
 import type { RealtimeMediaDescriptor } from "../realtime/types";
 
@@ -79,6 +82,56 @@ function getChannelStatuses(
   return statuses;
 }
 
+function getHistoryOverlayFrameTimestampMs(
+  overlay: HistoryOverlay | null,
+  playbackState: HlsPlaybackState | null,
+): number | null {
+  if (
+    overlay === null ||
+    overlay.frames.length === 0 ||
+    playbackState === null ||
+    !Number.isFinite(playbackState.currentTimeSeconds)
+  ) {
+    return null;
+  }
+
+  const currentTimeSeconds = playbackState.currentTimeSeconds;
+
+  // For history overlays with source_timestamp_ms, match against video position
+  const firstFrame = overlay.frames[0] as { source_timestamp_ms?: number | null };
+  if (firstFrame.source_timestamp_ms !== null && firstFrame.source_timestamp_ms !== undefined) {
+    const targetSourceMs = currentTimeSeconds * 1_000;
+    let nearestFrame = overlay.frames[0];
+    let nearestDistance = Number.POSITIVE_INFINITY;
+    for (const frame of overlay.frames) {
+      const sourceMs = (frame as { source_timestamp_ms?: number | null }).source_timestamp_ms;
+      if (sourceMs === null || sourceMs === undefined) continue;
+      const distance = Math.abs(sourceMs - targetSourceMs);
+      if (distance < nearestDistance) {
+        nearestDistance = distance;
+        nearestFrame = frame;
+      }
+    }
+    const parsed = Date.parse(nearestFrame.absolute_timestamp);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+
+  // Fallback: interpolate between first and last frame absolute timestamps
+  if (overlay.frames.length >= 2) {
+    const firstTimestampMs = Date.parse(overlay.frames[0].absolute_timestamp);
+    const lastTimestampMs = Date.parse(overlay.frames[overlay.frames.length - 1].absolute_timestamp);
+    if (!Number.isNaN(firstTimestampMs) && !Number.isNaN(lastTimestampMs)) {
+      const durationSeconds = playbackState.durationSeconds;
+      if (durationSeconds !== null && durationSeconds > 0) {
+        const progress = Math.min(Math.max(currentTimeSeconds / durationSeconds, 0), 1);
+        return firstTimestampMs + progress * (lastTimestampMs - firstTimestampMs);
+      }
+    }
+  }
+
+  return null;
+}
+
 export function HistoryPlaybackCard({
   anchorAt,
   channel,
@@ -91,6 +144,9 @@ export function HistoryPlaybackCard({
   videoClassName,
 }: HistoryPlaybackCardProps) {
   const statuses = getChannelStatuses(channel, overlay);
+  const [playbackState, setPlaybackState] = useState<HlsPlaybackState | null>(null);
+
+  const frameTimestampMs = getHistoryOverlayFrameTimestampMs(overlay, playbackState);
 
   return (
     <article className="history-playback__card" data-testid={playbackTestId}>
@@ -124,6 +180,7 @@ export function HistoryPlaybackCard({
           className={videoClassName}
           media={toRealtimeMediaDescriptor(channel.media)}
           muted
+          onPlaybackStateChange={setPlaybackState}
           playsInline
         />
 
@@ -135,6 +192,9 @@ export function HistoryPlaybackCard({
                 : `History overlay layer ${channel.display_name}`
             }
             className="history-playback__overlay"
+            frameTimestampMs={frameTimestampMs}
+            frameWidth={overlay?.frame_width ?? playbackState?.videoWidth}
+            frameHeight={overlay?.frame_height ?? playbackState?.videoHeight}
             overlay={overlay}
           />
         ) : null}

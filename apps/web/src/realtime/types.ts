@@ -57,6 +57,7 @@ export type RealtimeChannelSummary = {
   focus_recommended: boolean;
   latest_error: string | null;
   history_handoff_url: string;
+  video_url: string | null;
   focused: boolean;
 };
 
@@ -180,6 +181,8 @@ export type RealtimeOverlay = {
   result_version_id: number | null;
   result_version_slug: string | null;
   dataset_slug: string | null;
+  frame_width: number | null;
+  frame_height: number | null;
   alignment_warning_count_total: number;
   frames: RealtimeOverlayFrame[];
 };
