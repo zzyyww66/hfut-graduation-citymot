@@ -2081,7 +2081,9 @@ test("renders the newest overlay counts and actual secondary overlay layers", as
 
   await screen.findByRole("heading", { level: 2, name: "Control Tower Dashboard" });
 
-  expect(screen.getByLabelText("Primary overlay layer")).toBeInTheDocument();
+  await waitFor(() => {
+    expect(screen.getByLabelText("Primary overlay layer")).toBeInTheDocument();
+  });
   expect(
     within(screen.getByRole("region", { name: "Main analysis workspace" })).getByText(
       "3",

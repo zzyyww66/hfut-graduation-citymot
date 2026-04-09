@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-
+import { useEffect, useRef, useState } from "react";
 import { HlsVideo } from "../realtime/HlsVideo";
 import type { HlsPlaybackState } from "../realtime/HlsVideo";
 import { RealtimeOverlayLayer } from "../realtime/RealtimeOverlayLayer";
@@ -339,6 +338,106 @@ function formatSummaryCount(
   return `${count} ${count === 1 ? singularLabel : pluralLabel}`;
 }
 
+function useDemoOverlays(
+  accessToken: string,
+  channels: RealtimeChannelSummary[],
+) {
+  const [overlaysByCameraId, setOverlaysByCameraId] = useState<
+    Record<number, RealtimeOverlay>
+  >({});
+  const fetchedRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    const cameraIds = channels
+      .filter((ch) => ch.video_url !== null)
+      .map((ch) => ch.camera_id);
+
+    for (const cameraId of cameraIds) {
+      if (fetchedRef.current.has(cameraId)) continue;
+      fetchedRef.current.add(cameraId);
+      try {
+        fetch(`/api/v1/demo/cameras/${cameraId}/overlay?source_ms_start=0&source_ms_end=999999`, {
+          headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((overlay: RealtimeOverlay | null) => {
+            if (overlay && overlay.frames) {
+              setOverlaysByCameraId((prev) => ({ ...prev, [cameraId]: overlay }));
+            }
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore fetch errors in test environments.
+      }
+    }
+  }, [accessToken, channels]);
+
+  return overlaysByCameraId;
+}
+
+function DirectMp4Video({
+  videoUrl,
+  className,
+  onPlaybackStateChange,
+  ...rest
+}: {
+  videoUrl: string | null;
+  className?: string;
+  onPlaybackStateChange?: (state: HlsPlaybackState | null) => void;
+  "aria-label"?: string;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!videoUrl) {
+      setResolvedSrc(null);
+      return;
+    }
+    // Use the relative path directly so Vite's dev proxy handles it,
+    // avoiding cross-origin issues with <video> range requests.
+    setResolvedSrc(videoUrl);
+  }, [videoUrl]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !resolvedSrc) return;
+
+    const emitState = () => {
+      onPlaybackStateChange?.({
+        currentTimeSeconds: video.currentTime,
+        durationSeconds: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null,
+        videoWidth: video.videoWidth > 0 ? video.videoWidth : null,
+        videoHeight: video.videoHeight > 0 ? video.videoHeight : null,
+      });
+    };
+
+    video.addEventListener("timeupdate", emitState);
+    video.addEventListener("loadedmetadata", emitState);
+    return () => {
+      video.removeEventListener("timeupdate", emitState);
+      video.removeEventListener("loadedmetadata", emitState);
+    };
+  }, [resolvedSrc, onPlaybackStateChange]);
+
+  if (!resolvedSrc) {
+    return <video ref={videoRef} className={className} aria-label={rest["aria-label"]} />;
+  }
+
+  return (
+    <video
+      ref={videoRef}
+      aria-label={rest["aria-label"]}
+      autoPlay
+      className={className}
+      loop
+      muted
+      playsInline
+      src={resolvedSrc}
+    />
+  );
+}
+
 export function RealtimePage({ accessToken }: RealtimePageProps) {
   const [viewportWidth, setViewportWidth] = useState(getViewportWidth());
   const [isEventDrawerOpen, setIsEventDrawerOpen] = useState(false);
@@ -374,13 +473,15 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     overlayErrorsByCameraId,
     overlayLoadingByCameraId,
     overlayWindowEndMsByCameraRef,
-    overlaysByCameraId,
+    overlaysByCameraId: realtimeOverlaysByCameraId,
   } = useRealtimeOverlayStore({
     accessToken,
     dashboard,
     liveCameraIds,
     overlayUpdateSignal,
   });
+  const demoOverlaysByCameraId = useDemoOverlays(accessToken, channels);
+  const overlaysByCameraId = { ...demoOverlaysByCameraId, ...realtimeOverlaysByCameraId };
 
   useEffect(() => {
     const handleResize = () => {
@@ -560,7 +661,8 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const activeOverlayStatusReason =
     activeChannel?.overlay_status_reason ??
     "No active monitoring result is bound to this camera.";
-  const effectiveActiveOverlay = activeOverlayStatus === "ready" ? activeOverlay : null;
+  const hasDemoOverlay = activeCameraId !== null && demoOverlaysByCameraId[activeCameraId] !== undefined;
+  const effectiveActiveOverlay = (activeOverlayStatus === "ready" || hasDemoOverlay) ? activeOverlay : null;
   const effectiveLatestOverlayFrame = getOverlayFrameForPlayback(
     effectiveActiveOverlay,
     activePlaybackState,
@@ -966,32 +1068,46 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
               </div>
 
               <div className="primary-stage__surface">
-                <HlsVideo
-                  aria-label="Primary analysis video"
-                  autoPlay
-                  className="primary-stage__video"
-                  media={primaryMedia}
-                  muted
-                  onPlaybackStateChange={(playbackState) => {
-                    if (activeCameraId === null) {
-                      return;
-                    }
-                    handlePlaybackStateChange(activeCameraId, playbackState);
-                  }}
-                  onError={() => {
-                    markMediaFailure(
-                      primaryMedia?.camera_id ?? activeCameraId,
-                      primaryMedia?.profile ?? "tile",
-                    );
-                  }}
-                  onLoadedData={() => {
-                    clearMediaFailure(
-                      primaryMedia?.camera_id ?? activeCameraId,
-                      primaryMedia?.profile ?? "tile",
-                    );
-                  }}
-                  playsInline
-                />
+                {activeChannel?.video_url ? (
+                  <DirectMp4Video
+                    aria-label="Primary analysis video"
+                    className="primary-stage__video"
+                    videoUrl={activeChannel.video_url}
+                    onPlaybackStateChange={(playbackState) => {
+                      if (activeCameraId === null) {
+                        return;
+                      }
+                      handlePlaybackStateChange(activeCameraId, playbackState);
+                    }}
+                  />
+                ) : (
+                  <HlsVideo
+                    aria-label="Primary analysis video"
+                    autoPlay
+                    className="primary-stage__video"
+                    media={primaryMedia}
+                    muted
+                    onPlaybackStateChange={(playbackState) => {
+                      if (activeCameraId === null) {
+                        return;
+                      }
+                      handlePlaybackStateChange(activeCameraId, playbackState);
+                    }}
+                    onError={() => {
+                      markMediaFailure(
+                        primaryMedia?.camera_id ?? activeCameraId,
+                        primaryMedia?.profile ?? "tile",
+                      );
+                    }}
+                    onLoadedData={() => {
+                      clearMediaFailure(
+                        primaryMedia?.camera_id ?? activeCameraId,
+                        primaryMedia?.profile ?? "tile",
+                      );
+                    }}
+                    playsInline
+                  />
+                )}
                 {effectiveActiveOverlay === null ? null : (
                   <RealtimeOverlayLayer
                     ariaLabel="Primary overlay layer"
@@ -1001,6 +1117,8 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                       activePlaybackState,
                       primaryMedia,
                     )}
+                    frameWidth={effectiveActiveOverlay.frame_width ?? activePlaybackState?.videoWidth}
+                    frameHeight={effectiveActiveOverlay.frame_height ?? activePlaybackState?.videoHeight}
                     overlay={effectiveActiveOverlay}
                   />
                 )}
@@ -1065,13 +1183,14 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
             </article>
 
             <div className="secondary-strip">
-              {secondaryChannels.map((channel) => {
+              {secondaryChannels.map((channel, secondaryIndex) => {
                 const secondaryMedia = findMedia(
                   dashboard?.media ?? [],
                   channel.camera_id,
                   "tile",
                 );
-                const isSecondaryTileLive = isPublishedMediaDescriptor(secondaryMedia);
+                const hasDirectVideo = !!channel.video_url;
+                const isSecondaryTileLive = hasDirectVideo || isPublishedMediaDescriptor(secondaryMedia);
                 const secondaryMediaStatusText = getSecondaryMediaStatusText(
                   secondaryMedia,
                   publicationPolicy,
@@ -1082,10 +1201,11 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   tileMediaFailureKey !== null &&
                   mediaFailures[tileMediaFailureKey] === true;
                 const isSecondaryOverlayReady = channel.overlay_status === "ready";
+                const hasDemoSecondaryOverlay = demoOverlaysByCameraId[channel.camera_id] !== undefined;
                 const secondaryOverlay =
                   overlaysByCameraId[channel.camera_id] ?? null;
                 const effectiveSecondaryOverlay =
-                  isSecondaryOverlayReady && isSecondaryTileLive ? secondaryOverlay : null;
+                  (isSecondaryOverlayReady || hasDemoSecondaryOverlay) ? secondaryOverlay : null;
                 const latestTrackSummary = formatSummaryCount(
                   isSecondaryOverlayReady ? channel.latest_track_count : 0,
                   "track",
@@ -1112,24 +1232,35 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                       className="secondary-tile__media"
                       style={{ position: "relative" }}
                     >
-                      <HlsVideo
-                        aria-label={`Secondary channel video ${channel.display_name}`}
-                        autoPlay
-                        className="secondary-tile__video"
-                        enabled={isSecondaryTileLive}
-                        media={secondaryMedia}
-                        muted
-                        onPlaybackStateChange={(playbackState) => {
-                          handlePlaybackStateChange(channel.camera_id, playbackState);
-                        }}
-                        onError={() => {
-                          markMediaFailure(channel.camera_id, "tile");
-                        }}
-                        onLoadedData={() => {
-                          clearMediaFailure(channel.camera_id, "tile");
-                        }}
-                        playsInline
-                      />
+                      {channel.video_url ? (
+                        <DirectMp4Video
+                          aria-label={`Secondary channel video ${channel.display_name}`}
+                          className="secondary-tile__video"
+                          videoUrl={channel.video_url}
+                          onPlaybackStateChange={(playbackState) => {
+                            handlePlaybackStateChange(channel.camera_id, playbackState);
+                          }}
+                        />
+                      ) : (
+                        <HlsVideo
+                          aria-label={`Secondary channel video ${channel.display_name}`}
+                          autoPlay
+                          className="secondary-tile__video"
+                          enabled={isSecondaryTileLive}
+                          media={secondaryMedia}
+                          muted
+                          onPlaybackStateChange={(playbackState) => {
+                            handlePlaybackStateChange(channel.camera_id, playbackState);
+                          }}
+                          onError={() => {
+                            markMediaFailure(channel.camera_id, "tile");
+                          }}
+                          onLoadedData={() => {
+                            clearMediaFailure(channel.camera_id, "tile");
+                          }}
+                          playsInline
+                        />
+                      )}
                       {effectiveSecondaryOverlay === null ? null : (
                         <RealtimeOverlayLayer
                           ariaLabel={`Secondary overlay layer ${channel.display_name}`}
@@ -1139,6 +1270,8 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                             playbackStateByCameraId[channel.camera_id] ?? null,
                             secondaryMedia,
                           )}
+                          frameWidth={effectiveSecondaryOverlay.frame_width ?? (playbackStateByCameraId[channel.camera_id] ?? null)?.videoWidth}
+                          frameHeight={effectiveSecondaryOverlay.frame_height ?? (playbackStateByCameraId[channel.camera_id] ?? null)?.videoHeight}
                           overlay={effectiveSecondaryOverlay}
                         />
                       )}
