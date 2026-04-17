@@ -1,0 +1,178 @@
+/* ================================================================
+   CityMOT — Design Tokens (Light SaaS)
+   Single source of truth for color / typography / spacing / motion
+   Consumed by every atomic component and page in the new UI.
+   ================================================================ */
+
+:root {
+  color-scheme: light;
+
+  /* ── Color · neutrals ─────────────────────────────────────────── */
+  --c-bg:            #fafbfc;   /* page floor */
+  --c-bg-elev-1:     #ffffff;   /* card surface */
+  --c-bg-elev-2:     #ffffff;   /* popover / drawer */
+  --c-bg-inset:      #f1f3f6;   /* video / code well */
+  --c-bg-muted:      #f5f7fa;   /* table-row zebra, soft panel */
+  --c-bg-overlay:    rgba(15, 23, 42, 0.55);
+
+  --c-border:        #e5e8ec;   /* default hairline */
+  --c-border-strong: #cdd3dc;   /* hover / focus ring outer */
+  --c-border-soft:   #eef1f4;   /* inner divisions */
+
+  --c-text-1:        #0f172a;   /* primary */
+  --c-text-2:        #334155;   /* secondary */
+  --c-text-3:        #64748b;   /* tertiary / labels */
+  --c-text-4:        #94a3b8;   /* disabled / hint */
+  --c-text-inverse:  #ffffff;
+
+  /* ── Color · brand ────────────────────────────────────────────── */
+  --c-primary:        #4f46e5;  /* indigo-600 */
+  --c-primary-hover:  #4338ca;
+  --c-primary-soft:   #eef2ff;
+  --c-primary-fg:     #ffffff;
+
+  /* ── Color · semantic (status) ────────────────────────────────── */
+  --c-success:        #10b981;
+  --c-success-soft:   #ecfdf5;
+  --c-warning:        #f59e0b;
+  --c-warning-soft:   #fffbeb;
+  --c-danger:         #ef4444;
+  --c-danger-soft:    #fef2f2;
+  --c-info:           #0ea5e9;
+  --c-info-soft:      #f0f9ff;
+  --c-neutral:        #64748b;
+  --c-neutral-soft:   #f1f5f9;
+
+  /* ── Color · event-type atlas (8 semantic events) ────────────── */
+  --c-evt-region-entry:    #10b981;   /* ⤓ */
+  --c-evt-region-exit:     #0ea5e9;   /* ⤒ */
+  --c-evt-line-crossing:   #4f46e5;   /* ⇌ */
+  --c-evt-dwell:           #f59e0b;   /* ⏱ */
+  --c-evt-wandering:       #a855f7;   /* 🌀 */
+  --c-evt-sudden-running:  #ef4444;   /* ⚡ */
+  --c-evt-panic-dispersal: #e11d48;   /* 💥 */
+  --c-evt-abnormal-gath:   #f97316;   /* 👥 */
+
+  /* ── Color · chart series (qualitative, color-blind safe) ─────── */
+  --c-chart-1: #4f46e5;
+  --c-chart-2: #0ea5e9;
+  --c-chart-3: #10b981;
+  --c-chart-4: #f59e0b;
+  --c-chart-5: #ef4444;
+  --c-chart-6: #a855f7;
+  --c-chart-7: #f97316;
+  --c-chart-8: #06b6d4;
+
+  /* ── Typography ───────────────────────────────────────────────── */
+  --font-sans:
+    "Inter", "HarmonyOS Sans SC", "PingFang SC",
+    "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono:
+    "JetBrains Mono", "IBM Plex Mono", "Sarasa Mono SC",
+    ui-monospace, monospace;
+  --font-display: var(--font-sans);
+
+  /* 7-tier modular scale (rem) */
+  --fs-xs:   0.75rem;   /* 12 · captions, timestamps */
+  --fs-sm:   0.8125rem; /* 13 · table body, meta */
+  --fs-base: 0.875rem;  /* 14 · default body */
+  --fs-md:   1rem;      /* 16 · card heading */
+  --fs-lg:   1.25rem;   /* 20 · section heading */
+  --fs-xl:   1.75rem;   /* 28 · KPI number */
+  --fs-2xl:  2.5rem;    /* 40 · hero number */
+
+  --fw-regular: 400;
+  --fw-medium:  500;
+  --fw-semibold:600;
+  --fw-bold:    700;
+
+  --lh-tight:   1.2;
+  --lh-snug:    1.35;
+  --lh-normal:  1.5;
+
+  /* ── Spacing · 4pt grid ───────────────────────────────────────── */
+  --sp-0: 0;
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+  --sp-16: 64px;
+
+  /* ── Radius ───────────────────────────────────────────────────── */
+  --rd-xs: 4px;
+  --rd-sm: 6px;
+  --rd-md: 8px;
+  --rd-lg: 12px;
+  --rd-xl: 16px;
+  --rd-pill: 999px;
+
+  /* ── Shadow (subtle, layered) ─────────────────────────────────── */
+  --sh-xs:  0 1px 2px rgba(15, 23, 42, 0.04);
+  --sh-sm:  0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --sh-md:  0 4px 6px -2px rgba(15, 23, 42, 0.05), 0 2px 4px -1px rgba(15, 23, 42, 0.04);
+  --sh-lg:  0 10px 15px -3px rgba(15, 23, 42, 0.08), 0 4px 6px -2px rgba(15, 23, 42, 0.03);
+  --sh-xl:  0 20px 25px -5px rgba(15, 23, 42, 0.10), 0 10px 10px -5px rgba(15, 23, 42, 0.04);
+  --sh-focus: 0 0 0 3px rgba(79, 70, 229, 0.22);
+
+  /* ── Motion ───────────────────────────────────────────────────── */
+  --mo-fast:   120ms;
+  --mo-base:   180ms;
+  --mo-slow:   260ms;
+  --mo-ease:   cubic-bezier(0.22, 1, 0.36, 1);     /* expo out */
+  --mo-ease-in:cubic-bezier(0.5, 0, 0.75, 0);      /* ease in */
+  --mo-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* ── Layout ───────────────────────────────────────────────────── */
+  --ly-sidebar-w: 224px;
+  --ly-sidebar-w-collapsed: 64px;
+  --ly-topbar-h: 56px;
+  --ly-content-max: 1680px;
+  --ly-content-pad: var(--sp-6);
+
+  /* ── Z-index ──────────────────────────────────────────────────── */
+  --z-sticky: 20;
+  --z-overlay: 40;
+  --z-drawer: 50;
+  --z-modal: 60;
+  --z-toast: 80;
+  --z-tooltip: 90;
+}
+
+/* Legacy bridge: keep old variables in sync so un-migrated pages still work */
+:root {
+  --bg:             var(--c-bg);
+  --bg-detail:      var(--c-bg-muted);
+  --surface:        var(--c-bg-elev-1);
+  --surface-raised: var(--c-bg-elev-1);
+  --line:           var(--c-border);
+  --line-strong:    var(--c-border-strong);
+  --text:           var(--c-text-1);
+  --text-secondary: var(--c-text-3);
+  --accent:         var(--c-primary);
+  --accent-light:   var(--c-primary-soft);
+  --accent-hover:   var(--c-primary-hover);
+  --danger:         var(--c-danger);
+  --danger-bg:      var(--c-danger-soft);
+  --warning:        var(--c-warning);
+  --warning-bg:     var(--c-warning-soft);
+  --radius-sm:      var(--rd-sm);
+  --radius:         var(--rd-md);
+  --radius-lg:      var(--rd-lg);
+  --shadow-sm:      var(--sh-xs);
+  --shadow:         var(--sh-sm);
+  --shadow-lg:      var(--sh-lg);
+  --transition:     var(--mo-fast) var(--mo-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --mo-fast: 1ms;
+    --mo-base: 1ms;
+    --mo-slow: 1ms;
+  }
+}

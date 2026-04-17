@@ -1,0 +1,197 @@
+/* ================================================================
+   CityMOT — New Shell (topbar + collapsible icon sidebar)
+   ================================================================ */
+
+.ds-shell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: var(--ly-sidebar-w) 1fr;
+  background: var(--c-bg);
+}
+.ds-shell--collapsed { grid-template-columns: var(--ly-sidebar-w-collapsed) 1fr; }
+
+/* ── Sidebar ─────────────────────────────────────────────────── */
+.ds-sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--c-bg-elev-1);
+  border-right: 1px solid var(--c-border);
+  display: flex;
+  flex-direction: column;
+  z-index: var(--z-sticky);
+}
+.ds-sidebar__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--c-border-soft);
+  min-height: var(--ly-topbar-h);
+}
+.ds-sidebar__brand-mark {
+  width: 28px; height: 28px;
+  border-radius: 7px;
+  background: var(--c-text-1);
+  display: grid; place-items: center;
+  color: var(--c-text-inverse);
+  flex: 0 0 auto;
+}
+.ds-sidebar__brand-name {
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.01em;
+  color: var(--c-text-1);
+}
+.ds-sidebar--collapsed .ds-sidebar__brand-name { display: none; }
+
+.ds-sidenav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--sp-3) var(--sp-2);
+  flex: 1;
+}
+.ds-sidenav__link {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 8px 10px;
+  border-radius: var(--rd-md);
+  color: var(--c-text-2);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  text-decoration: none;
+  position: relative;
+  transition: background var(--mo-fast) var(--mo-ease), color var(--mo-fast) var(--mo-ease);
+}
+.ds-sidenav__link:hover { background: var(--c-bg-muted); color: var(--c-text-1); }
+.ds-sidenav__link--active {
+  background: var(--c-primary-soft);
+  color: var(--c-primary);
+  font-weight: var(--fw-semibold);
+}
+.ds-sidenav__link--active::before {
+  content: "";
+  position: absolute;
+  left: -8px; top: 8px; bottom: 8px;
+  width: 3px;
+  background: var(--c-primary);
+  border-radius: var(--rd-pill);
+}
+.ds-sidenav__icon { display: inline-flex; color: currentColor; flex: 0 0 auto; }
+.ds-sidenav__label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ds-sidenav__badge {
+  min-width: 18px; height: 18px; padding: 0 5px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--c-danger); color: var(--c-text-inverse);
+  border-radius: var(--rd-pill);
+  font-size: 11px; font-weight: var(--fw-semibold);
+}
+.ds-sidebar--collapsed .ds-sidenav__link { justify-content: center; padding: 10px 0; }
+.ds-sidebar--collapsed .ds-sidenav__label,
+.ds-sidebar--collapsed .ds-sidenav__badge { display: none; }
+
+.ds-sidebar__foot {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border-top: 1px solid var(--c-border-soft);
+}
+.ds-avatar {
+  width: 32px; height: 32px; flex: 0 0 auto;
+  border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--c-primary-soft);
+  color: var(--c-primary);
+  font-size: 12px;
+  font-weight: var(--fw-semibold);
+  font-family: var(--font-mono);
+  letter-spacing: 0;
+  overflow: hidden;
+}
+.ds-sidebar__foot-meta {
+  flex: 1; min-width: 0;
+  display: flex; flex-direction: column;
+}
+.ds-sidebar__foot-name {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  color: var(--c-text-1);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ds-sidebar__foot-email {
+  font-size: 11px;
+  color: var(--c-text-3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ds-sidebar--collapsed .ds-sidebar__foot-meta,
+.ds-sidebar--collapsed .ds-sidebar__foot .ds-icon-btn[data-action="logout"] { display: none; }
+.ds-sidebar--collapsed .ds-sidebar__foot { justify-content: center; }
+
+/* ── Workspace ───────────────────────────────────────────────── */
+.ds-workspace {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ds-topbar {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: var(--ly-topbar-h);
+  padding: 0 var(--sp-5);
+  background: var(--c-bg-elev-1);
+  border-bottom: 1px solid var(--c-border);
+  z-index: calc(var(--z-sticky) - 1);
+}
+.ds-topbar__spacer { flex: 1; }
+.ds-topbar__status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: 4px 10px;
+  background: var(--c-bg-muted);
+  border-radius: var(--rd-pill);
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+.ds-topbar__status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ds-topbar__clock {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--c-text-2);
+  font-variant-numeric: tabular-nums;
+  padding: 4px 10px;
+  background: var(--c-bg-muted);
+  border-radius: var(--rd-pill);
+}
+
+.ds-workspace__body {
+  padding: var(--sp-6);
+  max-width: var(--ly-content-max);
+  width: 100%;
+  margin: 0 auto;
+}
+
+/* Override legacy shell grid so new sidebar layout wins */
+.shell { display: none !important; }
+
+@media (max-width: 960px) {
+  .ds-shell,
+  .ds-shell--collapsed {
+    grid-template-columns: var(--ly-sidebar-w-collapsed) 1fr;
+  }
+  .ds-sidebar { position: fixed; z-index: var(--z-drawer); }
+  .ds-workspace { padding-left: var(--ly-sidebar-w-collapsed); }
+  .ds-workspace__body { padding: var(--sp-4); }
+}
