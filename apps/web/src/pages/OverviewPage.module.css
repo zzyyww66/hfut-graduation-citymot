@@ -1,0 +1,189 @@
+.page {
+  display: grid;
+  gap: var(--sp-6);
+  padding-bottom: var(--sp-8);
+}
+
+.statusInline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+.cardHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  margin-bottom: var(--sp-3);
+}
+
+.cardHeadMeta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-3);
+}
+
+.cardHeadTitle {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+  color: var(--c-text-1);
+}
+
+.cardHeadHint {
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.legend {
+  display: inline-flex;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.legendValue {
+  color: var(--c-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.kpiRow {
+  display: grid;
+  gap: var(--sp-4);
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+}
+
+.metricFoot {
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+.grid {
+  display: grid;
+  gap: var(--sp-3);
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+}
+
+.cameraLink {
+  text-decoration: none;
+  color: inherit;
+}
+
+.cameraCard {
+  display: grid;
+  gap: var(--sp-2);
+  border: 1px solid var(--c-border);
+  border-radius: var(--rd-md);
+  background: var(--c-bg-elev-1);
+  padding: var(--sp-2);
+  transition:
+    border-color var(--mo-fast) var(--mo-ease),
+    box-shadow var(--mo-fast) var(--mo-ease);
+}
+
+.cameraCard:hover {
+  border-color: var(--c-border-strong);
+  box-shadow: var(--sh-sm);
+}
+
+.thumb {
+  position: relative;
+  width: 100%;
+  padding-top: 56.25%;
+  background: var(--c-bg-inset);
+  border-radius: var(--rd-sm);
+  overflow: hidden;
+}
+
+.thumbIcon {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--c-text-4);
+}
+
+.thumbBadge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--rd-pill);
+  background: var(--c-bg-elev-1);
+  border: 1px solid var(--c-border);
+  font-size: 10px;
+  color: var(--c-text-2);
+}
+
+.cameraFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.cameraText {
+  min-width: 0;
+}
+
+.cameraName {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--c-text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cameraSlug {
+  font-size: 10px;
+  color: var(--c-text-3);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.emptyAction {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 var(--sp-4);
+  border-radius: var(--rd-sm);
+  background: var(--c-primary);
+  color: var(--c-primary-fg);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  text-decoration: none;
+}
+
+.skeletonGrid {
+  display: grid;
+  gap: var(--sp-3);
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+}
+
+.skeletonCard {
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--rd-md);
+  padding: var(--sp-2);
+}

@@ -1,0 +1,86 @@
+/* Page-scoped styles for LoginPage.
+   Only layout primitives live here — no colors beyond tokens,
+   no shadows heavier than --sh-md, no decorative chrome.            */
+
+.page {
+  position: relative;
+  min-height: 100vh;
+  background: var(--c-bg);
+  display: grid;
+  place-items: center;
+  padding: var(--sp-6);
+  isolation: isolate;
+}
+
+.watermark {
+  position: fixed;
+  top: var(--sp-6);
+  left: var(--sp-6);
+  font-size: 12px;
+  color: var(--c-text-4);
+  letter-spacing: 0.02em;
+  user-select: none;
+  pointer-events: none;
+}
+
+.card {
+  width: min(420px, 100%);
+}
+
+.head {
+  display: grid;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-5);
+}
+
+.logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--c-text-1);
+  color: var(--c-text-inverse);
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+
+.title {
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+  color: var(--c-text-1);
+  margin: 0;
+  line-height: var(--lh-tight);
+}
+
+.hint {
+  font-size: 13px;
+  color: var(--c-text-3);
+  margin: 0;
+  line-height: var(--lh-snug);
+}
+
+.form {
+  display: grid;
+  gap: var(--sp-4);
+}
+
+.submit {
+  width: 100%;
+  justify-content: center;
+}
+
+.footer {
+  margin-top: var(--sp-5);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-xs);
+  color: var(--c-text-4);
+  text-align: center;
+}
+
+.loading {
+  display: grid;
+  gap: var(--sp-3);
+}

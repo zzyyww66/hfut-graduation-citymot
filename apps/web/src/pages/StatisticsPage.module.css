@@ -1,0 +1,104 @@
+.page { display: grid; gap: var(--sp-4); padding: 0; }
+
+.filterbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-3) var(--sp-5);
+}
+.group {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.groupRight { margin-left: auto; }
+.label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+  font-weight: var(--fw-medium);
+  letter-spacing: 0.01em;
+}
+.sep { color: var(--c-text-4); font-size: var(--fs-xs); }
+
+.presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--c-bg-muted);
+  border: 1px solid var(--c-border-soft);
+  border-radius: var(--rd-md);
+}
+.preset {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--c-text-2);
+  font-size: var(--fs-xs);
+  padding: 4px 10px;
+  border-radius: var(--rd-sm);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.preset:hover { color: var(--c-text-1); }
+.presetActive {
+  background: var(--c-bg-elev-1);
+  color: var(--c-primary);
+  box-shadow: var(--sh-sm);
+}
+.datepicker { width: 148px; }
+
+.kpis {
+  display: grid;
+  gap: var(--sp-3);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+@media (max-width: 1200px) { .kpis { grid-template-columns: repeat(3, 1fr); } }
+@media (max-width: 720px)  { .kpis { grid-template-columns: repeat(2, 1fr); } }
+
+.grid {
+  display: grid;
+  gap: var(--sp-4);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.wide { grid-column: 1 / -1; }
+@media (max-width: 960px) {
+  .grid { grid-template-columns: 1fr; }
+  .wide { grid-column: auto; }
+}
+
+.cardTitle { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.cardIcon {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  color: var(--c-primary);
+  background: var(--c-primary-soft);
+  border-radius: var(--rd-sm);
+}
+
+.pie {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 220px);
+  gap: var(--sp-4);
+  align-items: center;
+}
+.pieChart { min-width: 0; }
+.pieLegend { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-2); }
+.pieRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-xs);
+  color: var(--c-text-2);
+}
+.pieCount { font-variant-numeric: tabular-nums; color: var(--c-text-1); font-weight: var(--fw-medium); }
+.piePct { color: var(--c-text-3); font-variant-numeric: tabular-nums; min-width: 44px; text-align: right; }
+@media (max-width: 640px) { .pie { grid-template-columns: 1fr; } }

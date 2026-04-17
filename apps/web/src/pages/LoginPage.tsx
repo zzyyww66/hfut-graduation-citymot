@@ -1,8 +1,19 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 
 import { useAuth } from "../auth/AuthProvider";
 import { getDefaultShellPath } from "../layout/AppShell";
+import {
+  Alert,
+  Button,
+  Card,
+  CardBody,
+  Field,
+  Skeleton,
+  TextInput,
+} from "../ui";
+
+import styles from "./LoginPage.module.css";
 
 type LoginLocationState = {
   from?: {
@@ -10,10 +21,24 @@ type LoginLocationState = {
   };
 };
 
+function BrandMark() {
+  return (
+    <div className={styles.logo} aria-hidden>
+      MOT
+    </div>
+  );
+}
+
+function Watermark() {
+  return <span className={styles.watermark}>城市 MOT</span>;
+}
+
 export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { status, session, login } = useAuth();
+  const emailId = useId();
+  const passwordId = useId();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -21,14 +46,22 @@ export function LoginPage() {
 
   if (status === "loading") {
     return (
-      <main className="auth-page auth-page--loading">
-        <section className="auth-card auth-card--compact">
-          <p className="auth-card__eyebrow">正在恢复会话</p>
-          <h1 className="auth-card__title">检查访问权限</h1>
-          <p className="auth-card__copy">
-            正在重新连接基于角色的工作区...
-          </p>
-        </section>
+      <main className={styles.page}>
+        <Watermark />
+        <Card className={styles.card}>
+          <CardBody>
+            <div className={styles.head}>
+              <BrandMark />
+              <Skeleton width={96} height={20} />
+              <Skeleton width={220} height={13} />
+            </div>
+            <div className={styles.loading}>
+              <Skeleton height={36} />
+              <Skeleton height={36} />
+              <Skeleton height={36} />
+            </div>
+          </CardBody>
+        </Card>
       </main>
     );
   }
@@ -54,65 +87,68 @@ export function LoginPage() {
 
       navigate(targetPath, { replace: true });
     } catch (error) {
-      setErrorMessage(
-        error instanceof Error ? error.message : "登录失败",
-      );
+      setErrorMessage(error instanceof Error ? error.message : "登录失败");
     } finally {
       setIsSubmitting(false);
     }
   }
 
   return (
-    <main className="auth-page">
-      <section className="auth-card">
-        <div className="auth-card__lead">
-          <p className="auth-card__eyebrow">城市运营控制台</p>
-          <h1 className="auth-card__title">登录</h1>
-          <p className="auth-card__copy">
-            使用后端预置的账户登录，解锁您角色对应的功能模块。
-          </p>
-        </div>
-
-        <form className="auth-form" onSubmit={handleSubmit}>
-          <label className="auth-field">
-            <span>邮箱</span>
-            <input
-              autoComplete="email"
-              className="auth-input"
-              name="email"
-              type="email"
-              value={email}
-              onChange={(event) => setEmail(event.target.value)}
-              required
-            />
-          </label>
-
-          <label className="auth-field">
-            <span>密码</span>
-            <input
-              autoComplete="current-password"
-              className="auth-input"
-              name="password"
-              type="password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              required
-            />
-          </label>
-
-          {errorMessage !== null ? (
-            <p className="auth-alert" role="alert">
-              {errorMessage}
-            </p>
-          ) : null}
-
-          <div className="auth-form__actions">
-            <button className="auth-submit" disabled={isSubmitting} type="submit">
-              {isSubmitting ? "登录中..." : "登录"}
-            </button>
+    <main className={styles.page}>
+      <Watermark />
+      <Card className={styles.card}>
+        <CardBody>
+          <div className={styles.head}>
+            <BrandMark />
+            <h1 className={styles.title}>登录</h1>
+            <p className={styles.hint}>使用系统分配的账户登录</p>
           </div>
-        </form>
-      </section>
+
+          <form className={styles.form} onSubmit={handleSubmit} noValidate>
+            <Field label="邮箱" htmlFor={emailId}>
+              <TextInput
+                id={emailId}
+                name="email"
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+                required
+                disabled={isSubmitting}
+              />
+            </Field>
+
+            <Field label="密码" htmlFor={passwordId}>
+              <TextInput
+                id={passwordId}
+                name="password"
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                required
+                disabled={isSubmitting}
+              />
+            </Field>
+
+            {errorMessage !== null ? (
+              <Alert tone="danger">{errorMessage}</Alert>
+            ) : null}
+
+            <Button
+              type="submit"
+              variant="primary"
+              size="md"
+              loading={isSubmitting}
+              className={styles.submit}
+            >
+              登录
+            </Button>
+          </form>
+
+          <div className={styles.footer}>v1.0 · 2026</div>
+        </CardBody>
+      </Card>
     </main>
   );
 }

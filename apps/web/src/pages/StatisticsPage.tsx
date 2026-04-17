@@ -1,446 +1,630 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { ReactNode } from "react";
+import {
+  Activity, BarChart3, Calendar, Download, Grid3x3,
+  LineChart as LineChartIcon, MapPin, Route, Timer, Users, Video,
+} from "lucide-react";
+
+import {
+  Alert, Button, Card, CardBody, CardHeader, EmptyState,
+  EVENT_TYPE_META, EventTypeChip, MetricCard, PageHeader,
+  Select, Skeleton, Tab, TabList,
+} from "../ui";
+import type { EventTypeKey } from "../ui";
+import { EChart } from "../ui/chart/EChart";
+import { chartLabelColor, chartPalette } from "../ui/chart/echartsTheme";
 import { listCameras } from "../devices/deviceApi";
 import type { Camera } from "../devices/types";
 import {
-  getCameraStatisticsSummary,
-  getHeatmap,
-  getTrafficTrend,
-  getTrajectories,
+  exportTrackEventsCsvUrl, getCameraStatisticsSummary, getHeatmap,
+  getTrafficTrend, getTrajectories, queryTrackEvents,
 } from "../events/eventsApi";
 import type { TrajectoryPoint } from "../events/eventsApi";
-import type {
-  CameraStatisticsSummary,
-  StatisticsSnapshot,
-} from "../events/types";
+import type { CameraStatisticsSummary, StatisticsSnapshot, TrackEvent } from "../events/types";
+import styles from "./StatisticsPage.module.css";
 
 type StatisticsPageProps = { accessToken: string };
+type BucketType = "hourly" | "daily";
+type PresetKey = "today" | "yesterday" | "7d" | "30d" | "custom";
 
-function formatBucketLabel(isoString: string): string {
-  const d = new Date(isoString);
-  return `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:00`;
-}
-
-function setupCanvas(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
-  const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  canvas.width = rect.width * dpr;
-  canvas.height = rect.height * dpr;
-  ctx.scale(dpr, dpr);
-  return ctx;
-}
-
-// ── Bar Chart ─────────────────────────────────────────────────────
-
-function drawBarChart(canvas: HTMLCanvasElement, snapshots: StatisticsSnapshot[]) {
-  const ctx = setupCanvas(canvas);
-  if (!ctx) return;
-  const rect = canvas.getBoundingClientRect();
-  const w = rect.width;
-  const h = rect.height;
-  const padding = { top: 20, right: 20, bottom: 50, left: 50 };
-  const chartW = w - padding.left - padding.right;
-  const chartH = h - padding.top - padding.bottom;
-
-  ctx.clearRect(0, 0, w, h);
-
-  if (snapshots.length === 0) {
-    ctx.fillStyle = "#888";
-    ctx.font = "14px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("暂无数据", w / 2, h / 2);
-    return;
-  }
-
-  const maxVal = Math.max(1, ...snapshots.map((s) => s.total_event_count));
-  const barWidth = Math.max(4, chartW / snapshots.length - 2);
-  const gap = (chartW - barWidth * snapshots.length) / (snapshots.length + 1);
-
-  ctx.strokeStyle = "#ccc";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(padding.left, padding.top);
-  ctx.lineTo(padding.left, padding.top + chartH);
-  ctx.lineTo(padding.left + chartW, padding.top + chartH);
-  ctx.stroke();
-
-  ctx.fillStyle = "#666";
-  ctx.font = "11px sans-serif";
-  ctx.textAlign = "right";
-  for (let i = 0; i <= 4; i++) {
-    const val = Math.round((maxVal * i) / 4);
-    const y = padding.top + chartH - (chartH * i) / 4;
-    ctx.fillText(String(val), padding.left - 6, y + 4);
-    if (i > 0) {
-      ctx.strokeStyle = "#eee";
-      ctx.beginPath();
-      ctx.moveTo(padding.left, y);
-      ctx.lineTo(padding.left + chartW, y);
-      ctx.stroke();
-    }
-  }
-
-  const colors = ["#4a90d9", "#50c878", "#f5a623", "#d94a4a"];
-  snapshots.forEach((snap, i) => {
-    const x = padding.left + gap + i * (barWidth + gap);
-    const segments = [
-      { count: snap.region_entry_count, color: colors[0] },
-      { count: snap.line_crossing_count, color: colors[1] },
-      { count: snap.dwell_event_count, color: colors[2] },
-      { count: Math.max(0, snap.total_event_count - snap.region_entry_count - snap.line_crossing_count - snap.dwell_event_count), color: colors[3] },
-    ];
-    let currentY = padding.top + chartH;
-    for (const seg of segments) {
-      if (seg.count <= 0) continue;
-      const segH = (seg.count / maxVal) * chartH;
-      currentY -= segH;
-      ctx.fillStyle = seg.color;
-      ctx.fillRect(x, currentY, barWidth, segH);
-    }
-    if (i % Math.max(1, Math.floor(snapshots.length / 12)) === 0) {
-      ctx.fillStyle = "#666";
-      ctx.font = "10px sans-serif";
-      ctx.textAlign = "center";
-      ctx.save();
-      ctx.translate(x + barWidth / 2, padding.top + chartH + 8);
-      ctx.rotate(-Math.PI / 4);
-      ctx.fillText(formatBucketLabel(snap.bucket_start), 0, 0);
-      ctx.restore();
-    }
-  });
-
-  const legendItems = [
-    { label: "区域进入", color: colors[0] },
-    { label: "越线", color: colors[1] },
-    { label: "滞留", color: colors[2] },
-    { label: "其他", color: colors[3] },
-  ];
-  let legendX = padding.left;
-  ctx.font = "11px sans-serif";
-  ctx.textAlign = "left";
-  for (const item of legendItems) {
-    ctx.fillStyle = item.color;
-    ctx.fillRect(legendX, 4, 12, 12);
-    ctx.fillStyle = "#333";
-    ctx.fillText(item.label, legendX + 16, 14);
-    legendX += ctx.measureText(item.label).width + 30;
-  }
-}
-
-// ── Heatmap ───────────────────────────────────────────────────────
-
-function heatColor(ratio: number): string {
-  // green -> yellow -> red
-  const r = ratio < 0.5 ? Math.round(ratio * 2 * 255) : 255;
-  const g = ratio < 0.5 ? 255 : Math.round((1 - (ratio - 0.5) * 2) * 255);
-  return `rgba(${r}, ${g}, 40, 0.7)`;
-}
-
-function drawHeatmap(canvas: HTMLCanvasElement, grid: number[][]) {
-  const ctx = setupCanvas(canvas);
-  if (!ctx) return;
-  const rect = canvas.getBoundingClientRect();
-  const w = rect.width;
-  const h = rect.height;
-
-  ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = "#111";
-  ctx.fillRect(0, 0, w, h);
-
-  if (grid.length === 0) {
-    ctx.fillStyle = "#888";
-    ctx.font = "14px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("暂无数据", w / 2, h / 2);
-    return;
-  }
-
-  const rows = grid.length;
-  const cols = grid[0].length;
-  const cellW = w / cols;
-  const cellH = h / rows;
-  const maxVal = Math.max(1, ...grid.flat());
-
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const val = grid[r][c];
-      if (val === 0) continue;
-      const ratio = Math.min(val / maxVal, 1);
-      ctx.fillStyle = heatColor(ratio);
-      ctx.fillRect(c * cellW, r * cellH, cellW + 0.5, cellH + 0.5);
-    }
-  }
-
-  // Legend bar
-  const legendH = 12;
-  const legendW = 120;
-  const legendX = w - legendW - 10;
-  const legendY = 10;
-  const gradient = ctx.createLinearGradient(legendX, 0, legendX + legendW, 0);
-  gradient.addColorStop(0, "rgba(0,255,40,0.7)");
-  gradient.addColorStop(0.5, "rgba(255,255,40,0.7)");
-  gradient.addColorStop(1, "rgba(255,0,40,0.7)");
-  ctx.fillStyle = gradient;
-  ctx.fillRect(legendX, legendY, legendW, legendH);
-  ctx.fillStyle = "#fff";
-  ctx.font = "10px sans-serif";
-  ctx.textAlign = "left";
-  ctx.fillText("少", legendX, legendY + legendH + 12);
-  ctx.textAlign = "right";
-  ctx.fillText("多", legendX + legendW, legendY + legendH + 12);
-}
-
-// ── Trajectories ──────────────────────────────────────────────────
-
-const TRACK_COLORS = [
-  "#4a90d9", "#50c878", "#f5a623", "#d94a4a", "#9b59b6",
-  "#1abc9c", "#e67e22", "#e74c3c", "#3498db", "#2ecc71",
-  "#f39c12", "#8e44ad", "#16a085", "#c0392b", "#2980b9",
+const PRESETS: { key: PresetKey; label: string }[] = [
+  { key: "today", label: "今日" },
+  { key: "yesterday", label: "昨日" },
+  { key: "7d", label: "最近 7 天" },
+  { key: "30d", label: "最近 30 天" },
 ];
+const WEEKDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+// indigo scale matching --c-primary-soft → --c-primary (ECharts Canvas cannot read CSS vars)
+const HEAT_GRADIENT = ["#eef2ff", "#c7d2fe", "#818cf8", "#4f46e5"] as const;
 
-function drawTrajectories(canvas: HTMLCanvasElement, trajectories: TrajectoryPoint[][]) {
-  const ctx = setupCanvas(canvas);
-  if (!ctx) return;
-  const rect = canvas.getBoundingClientRect();
-  const w = rect.width;
-  const h = rect.height;
+// ECharts (Canvas) cannot resolve CSS vars, so mirror --c-evt-* tokens from tokens.css
+// into literal hex strings. Keep in sync with tokens.css.
+const EVENT_HEX: Record<string, string> = {
+  region_entry: "#10b981",
+  region_exit: "#0ea5e9",
+  line_crossing: "#4f46e5",
+  dwell: "#f59e0b",
+  wandering: "#a855f7",
+  sudden_running: "#ef4444",
+  panic_dispersal: "#e11d48",
+  abnormal_gathering: "#f97316",
+};
 
-  ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = "#111";
-  ctx.fillRect(0, 0, w, h);
-
-  if (trajectories.length === 0) {
-    ctx.fillStyle = "#888";
-    ctx.font = "14px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("暂无数据", w / 2, h / 2);
-    return;
+// ── date helpers ──────────────────────────────────────────────────
+function toInputDate(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+    d.getDate(),
+  ).padStart(2, "0")}`;
+}
+function fromInputDate(value: string, endOfDay = false): Date {
+  const [y, m, d] = value.split("-").map(Number);
+  return new Date(y, (m ?? 1) - 1, d ?? 1, endOfDay ? 23 : 0, endOfDay ? 59 : 0, endOfDay ? 59 : 0);
+}
+function applyPreset(key: PresetKey): { start: string; end: string } {
+  const now = new Date();
+  const endD = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (key === "today") return { start: toInputDate(endD), end: toInputDate(endD) };
+  if (key === "yesterday") {
+    const y = new Date(endD); y.setDate(endD.getDate() - 1);
+    return { start: toInputDate(y), end: toInputDate(y) };
   }
-
-  for (let i = 0; i < trajectories.length; i++) {
-    const track = trajectories[i];
-    if (track.length < 2) continue;
-    const color = TRACK_COLORS[i % TRACK_COLORS.length];
-
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.5;
-    ctx.globalAlpha = 0.6;
-    ctx.beginPath();
-    ctx.moveTo(track[0].x * w, track[0].y * h);
-    for (let j = 1; j < track.length; j++) {
-      ctx.lineTo(track[j].x * w, track[j].y * h);
-    }
-    ctx.stroke();
-
-    // Start point
-    ctx.globalAlpha = 0.9;
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.arc(track[0].x * w, track[0].y * h, 3, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = "#aaa";
-  ctx.font = "11px sans-serif";
-  ctx.textAlign = "left";
-  ctx.fillText(`${trajectories.length} 条轨迹`, 10, h - 10);
+  const days = key === "7d" ? 6 : 29;
+  const s = new Date(endD); s.setDate(endD.getDate() - days);
+  return { start: toInputDate(s), end: toInputDate(endD) };
+}
+function windowIso(s: string, e: string) {
+  return { startIso: fromInputDate(s).toISOString(), endIso: fromInputDate(e, true).toISOString() };
+}
+function previousWindowIso(s: string, e: string) {
+  const ss = fromInputDate(s); const ee = fromInputDate(e, true);
+  const span = ee.getTime() - ss.getTime();
+  const prevEnd = new Date(ss.getTime() - 1);
+  const prevStart = new Date(prevEnd.getTime() - span);
+  return { startIso: prevStart.toISOString(), endIso: prevEnd.toISOString() };
+}
+function deltaRatio(cur: number, prev: number): number | undefined {
+  if (!Number.isFinite(prev) || prev === 0) return cur > 0 ? 1 : undefined;
+  return (cur - prev) / prev;
+}
+function formatNumber(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return "—";
+  return new Intl.NumberFormat("zh-CN").format(Math.round(n));
+}
+function formatDuration(secs: number | null | undefined): string {
+  if (secs == null || !Number.isFinite(secs)) return "—";
+  if (secs < 60) return `${secs.toFixed(0)}`;
+  const m = Math.floor(secs / 60); const s = Math.round(secs % 60);
+  return `${m}m${String(s).padStart(2, "0")}`;
 }
 
-// ── Page Component ────────────────────────────────────────────────
+// ── data ──────────────────────────────────────────────────────────
+type ChartsData = {
+  snapshots: StatisticsSnapshot[];
+  summary: CameraStatisticsSummary | null;
+  prevSummary: CameraStatisticsSummary | null;
+  grid: number[][];
+  trajectories: TrajectoryPoint[][];
+  events: TrackEvent[];
+};
+const EMPTY_DATA: ChartsData = {
+  snapshots: [], summary: null, prevSummary: null, grid: [], trajectories: [], events: [],
+};
 
 export function StatisticsPage({ accessToken }: StatisticsPageProps) {
   const [cameras, setCameras] = useState<Camera[]>([]);
-  const [selectedCameraId, setSelectedCameraId] = useState<string>("");
-  const [bucketType, setBucketType] = useState<"hourly" | "daily">("hourly");
-  const [start, setStart] = useState("");
-  const [end, setEnd] = useState("");
-  const [snapshots, setSnapshots] = useState<StatisticsSnapshot[]>([]);
-  const [summary, setSummary] = useState<CameraStatisticsSummary | null>(null);
-  const [heatmapGrid, setHeatmapGrid] = useState<number[][]>([]);
-  const [trajectoryData, setTrajectoryData] = useState<TrajectoryPoint[][]>([]);
+  const [primaryCameraId, setPrimaryCameraId] = useState<string>("");
+  const [preset, setPreset] = useState<PresetKey>("7d");
+  const initial = applyPreset("7d");
+  const [start, setStart] = useState<string>(initial.start);
+  const [end, setEnd] = useState<string>(initial.end);
+  const [bucketType, setBucketType] = useState<BucketType>("hourly");
+  const [data, setData] = useState<ChartsData>(EMPTY_DATA);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const barCanvasRef = useRef<HTMLCanvasElement>(null);
-  const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
-  const trajectoryCanvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
     listCameras({ accessToken })
-      .then(setCameras)
+      .then((cs) => { setCameras(cs); if (cs.length > 0) setPrimaryCameraId(String(cs[0].id)); })
       .catch((e) => setError(e instanceof Error ? e.message : "加载摄像头失败"));
   }, [accessToken]);
 
-  useEffect(() => {
-    if (barCanvasRef.current) drawBarChart(barCanvasRef.current, snapshots);
-  }, [snapshots]);
-
-  useEffect(() => {
-    if (heatmapCanvasRef.current) drawHeatmap(heatmapCanvasRef.current, heatmapGrid);
-  }, [heatmapGrid]);
-
-  useEffect(() => {
-    if (trajectoryCanvasRef.current) drawTrajectories(trajectoryCanvasRef.current, trajectoryData);
-  }, [trajectoryData]);
-
-  const handleQuery = useCallback(async () => {
-    if (!selectedCameraId) {
-      setError("请选择摄像头");
-      return;
-    }
-    const effectiveStart = start || "2020-01-01T00:00";
-    const effectiveEnd = end || new Date(Date.now() + 86400000).toISOString().slice(0, 16);
-    setError(null);
+  const runQuery = useCallback(async () => {
+    if (!primaryCameraId) return;
+    const cameraId = Number(primaryCameraId);
+    const { startIso, endIso } = windowIso(start, end);
+    const prev = previousWindowIso(start, end);
+    setLoading(true); setError(null);
     try {
-      const [trendResult, summaryResult, heatmapResult, trajectoryResult] = await Promise.all([
-        getTrafficTrend(
-          { cameraId: Number(selectedCameraId), start: effectiveStart, end: effectiveEnd, bucketType },
-          { accessToken },
-        ),
-        getCameraStatisticsSummary(
-          { cameraId: Number(selectedCameraId), start: effectiveStart, end: effectiveEnd },
-          { accessToken },
-        ),
-        getHeatmap(
-          { cameraId: Number(selectedCameraId), start: effectiveStart, end: effectiveEnd },
-          { accessToken },
-        ),
-        getTrajectories(
-          { cameraId: Number(selectedCameraId), start: effectiveStart, end: effectiveEnd },
-          { accessToken },
-        ),
+      const [trend, summary, prevSummary, heat, traj, evts] = await Promise.all([
+        getTrafficTrend({ cameraId, start: startIso, end: endIso, bucketType: "hourly" }, { accessToken }),
+        getCameraStatisticsSummary({ cameraId, start: startIso, end: endIso }, { accessToken }),
+        getCameraStatisticsSummary({ cameraId, start: prev.startIso, end: prev.endIso }, { accessToken }).catch(() => null),
+        getHeatmap({ cameraId, start: startIso, end: endIso }, { accessToken }),
+        getTrajectories({ cameraId, start: startIso, end: endIso, limit: 80 }, { accessToken }),
+        queryTrackEvents({ cameraIds: [cameraId], start: startIso, end: endIso, limit: 500 }, { accessToken }),
       ]);
-      setSnapshots(trendResult.snapshots);
-      setSummary(summaryResult);
-      setHeatmapGrid(heatmapResult.grid);
-      setTrajectoryData(trajectoryResult.trajectories);
+      setData({
+        snapshots: trend.snapshots,
+        summary,
+        prevSummary: prevSummary ?? null,
+        grid: heat.grid,
+        trajectories: traj.trajectories,
+        events: evts.events,
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : "查询失败");
+      setData(EMPTY_DATA);
+    } finally {
+      setLoading(false);
     }
-  }, [accessToken, selectedCameraId, start, end, bucketType]);
+  }, [accessToken, primaryCameraId, start, end]);
+
+  useEffect(() => { if (primaryCameraId) runQuery(); }, [primaryCameraId, runQuery]);
+
+  const handleExport = useCallback(async () => {
+    if (!primaryCameraId) return;
+    const cameraId = Number(primaryCameraId);
+    const { startIso, endIso } = windowIso(start, end);
+    const url = await exportTrackEventsCsvUrl(
+      { cameraIds: [cameraId], start: startIso, end: endIso },
+      { accessToken },
+    );
+    window.open(url, "_blank", "noopener,noreferrer");
+  }, [accessToken, primaryCameraId, start, end]);
+
+  const applyPresetKey = (key: PresetKey) => {
+    setPreset(key);
+    const { start: s, end: e } = applyPreset(key);
+    setStart(s); setEnd(e);
+  };
+  const onDateChange = (which: "start" | "end", value: string) => {
+    setPreset("custom");
+    if (which === "start") setStart(value); else setEnd(value);
+  };
+
+  const hasCamera = !!primaryCameraId;
+  const hasData = data.snapshots.length > 0 || data.events.length > 0;
 
   return (
-    <section className="page statistics-page">
-      <h2 className="statistics-page__title">统计分析</h2>
-      {error && <p className="statistics-error">{error}</p>}
-
-      <div className="statistics-controls">
-        <label>
-          摄像头
-          <select
-            value={selectedCameraId}
-            onChange={(e) => setSelectedCameraId(e.target.value)}
+    <section className={styles.page}>
+      <PageHeader
+        eyebrow="Analytics"
+        title="统计分析"
+        description="事件趋势、时段热度、空间分布与轨迹洞察"
+        actions={
+          <Button
+            variant="subtle"
+            size="sm"
+            leftIcon={<Download size={14} strokeWidth={1.8} />}
+            onClick={handleExport}
+            disabled={!hasCamera}
           >
-            <option value="">选择摄像头</option>
-            {cameras.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          开始
-          <input
-            type="datetime-local"
-            value={start}
-            onChange={(e) => setStart(e.target.value)}
-          />
-        </label>
-        <label>
-          结束
-          <input
-            type="datetime-local"
-            value={end}
-            onChange={(e) => setEnd(e.target.value)}
-          />
-        </label>
-        <label>
-          粒度
-          <select
-            value={bucketType}
-            onChange={(e) => setBucketType(e.target.value as "hourly" | "daily")}
-          >
-            <option value="hourly">按小时</option>
-            <option value="daily">按天</option>
-          </select>
-        </label>
-        <button type="button" className="statistics-query-btn" onClick={handleQuery}>
-          查询
-        </button>
-      </div>
+            导出 CSV
+          </Button>
+        }
+      />
 
-      {summary && (
-        <div className="statistics-cards">
-          <div className="statistics-card">
-            <span className="statistics-card__value">{summary.pedestrian_count}</span>
-            <span className="statistics-card__label">行人总数</span>
-          </div>
-          <div className="statistics-card">
-            <span className="statistics-card__value">{summary.region_entry_count}</span>
-            <span className="statistics-card__label">区域进入</span>
-          </div>
-          <div className="statistics-card">
-            <span className="statistics-card__value">{summary.line_crossing_count}</span>
-            <span className="statistics-card__label">越线次数</span>
-          </div>
-          <div className="statistics-card">
-            <span className="statistics-card__value">{summary.dwell_event_count}</span>
-            <span className="statistics-card__label">滞留事件</span>
-          </div>
-          <div className="statistics-card">
-            <span className="statistics-card__value">
-              {summary.avg_dwell_seconds != null
-                ? `${summary.avg_dwell_seconds}s`
-                : "-"}
-            </span>
-            <span className="statistics-card__label">平均滞留时间</span>
-          </div>
-        </div>
-      )}
+      <Card variant="flat">
+        <CardBody density="compact">
+          <div className={styles.filterbar}>
+            <div className={styles.group}>
+              <label className={styles.label}>
+                <Video size={12} strokeWidth={1.8} /> 摄像头
+              </label>
+              <Select value={primaryCameraId} onChange={(e) => setPrimaryCameraId(e.target.value)}>
+                <option value="">选择摄像头</option>
+                {cameras.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </Select>
+            </div>
 
-      <div className="statistics-chart">
-        <h3 className="statistics-chart__title">事件趋势</h3>
-        <canvas ref={barCanvasRef} />
-      </div>
+            <div className={styles.group}>
+              <label className={styles.label}>
+                <Calendar size={12} strokeWidth={1.8} /> 时间段
+              </label>
+              <div className={styles.presets}>
+                {PRESETS.map((p) => (
+                  <button
+                    key={p.key}
+                    type="button"
+                    className={`${styles.preset}${preset === p.key ? " " + styles.presetActive : ""}`}
+                    onClick={() => applyPresetKey(p.key)}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="date"
+                className={`ds-input ${styles.datepicker}`}
+                value={start}
+                max={end || undefined}
+                onChange={(e) => onDateChange("start", e.target.value)}
+              />
+              <span className={styles.sep}>→</span>
+              <input
+                type="date"
+                className={`ds-input ${styles.datepicker}`}
+                value={end}
+                min={start || undefined}
+                onChange={(e) => onDateChange("end", e.target.value)}
+              />
+            </div>
 
-      <div className="statistics-spatial-row">
-        <div className="statistics-spatial-card">
-          <h3 className="statistics-chart__title">空间热力图</h3>
-          <canvas ref={heatmapCanvasRef} className="statistics-spatial-canvas" />
-        </div>
-        <div className="statistics-spatial-card">
-          <h3 className="statistics-chart__title">轨迹动线图</h3>
-          <canvas ref={trajectoryCanvasRef} className="statistics-spatial-canvas" />
-        </div>
-      </div>
+            <div className={`${styles.group} ${styles.groupRight}`}>
+              <label className={styles.label}>粒度</label>
+              <TabList variant="segment" aria-label="bucket type">
+                <Tab active={bucketType === "hourly"} onSelect={() => setBucketType("hourly")}
+                  icon={<Activity size={12} strokeWidth={1.8} />}>按小时</Tab>
+                <Tab active={bucketType === "daily"} onSelect={() => setBucketType("daily")}
+                  icon={<BarChart3 size={12} strokeWidth={1.8} />}>按日</Tab>
+              </TabList>
+            </div>
+          </div>
 
-      {snapshots.length > 0 && (
-        <table className="statistics-table">
-          <thead>
-            <tr>
-              <th>时段</th>
-              <th>行人数</th>
-              <th>区域进入</th>
-              <th>越线</th>
-              <th>滞留</th>
-              <th>总事件</th>
-            </tr>
-          </thead>
-          <tbody>
-            {snapshots.map((s) => (
-              <tr key={s.id}>
-                <td>{formatBucketLabel(s.bucket_start)}</td>
-                <td>{s.pedestrian_count}</td>
-                <td>{s.region_entry_count}</td>
-                <td>{s.line_crossing_count}</td>
-                <td>{s.dwell_event_count}</td>
-                <td>{s.total_event_count}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+          {bucketType === "daily" ? (
+            <div style={{ marginTop: "var(--sp-3)" }}>
+              <Alert tone="info" title="按日聚合即将上线">
+                当前展示仍基于小时粒度的数据。
+              </Alert>
+            </div>
+          ) : null}
+        </CardBody>
+      </Card>
+
+      {error ? (
+        <Alert tone="danger" title="加载失败">{error}</Alert>
+      ) : null}
+
+      {!hasCamera ? (
+        <Card>
+          <CardBody>
+            <EmptyState
+              icon={<Video size={32} strokeWidth={1.5} />}
+              title="选择一台摄像头以开始"
+              hint="从上方下拉菜单选择摄像头，所有图表会自动加载。"
+            />
+          </CardBody>
+        </Card>
+      ) : (
+        <>
+          <KpiRow data={data} loading={loading} />
+          <ChartGrid data={data} loading={loading} hasData={hasData} />
+        </>
       )}
     </section>
   );
+}
+
+// ── KPI row ──────────────────────────────────────────────────────
+function KpiRow({ data, loading }: { data: ChartsData; loading: boolean }) {
+  const { snapshots, summary, prevSummary } = data;
+
+  const sparks = useMemo(() => {
+    const n = snapshots.length;
+    const pick = (g: (s: StatisticsSnapshot) => number): number[] => {
+      if (n === 0) return [];
+      const step = Math.max(1, Math.ceil(n / 24));
+      const out: number[] = [];
+      for (let i = 0; i < n; i += step) out.push(g(snapshots[i]));
+      return out.slice(-24);
+    };
+    return {
+      pedestrian: pick((s) => s.pedestrian_count),
+      region: pick((s) => s.region_entry_count),
+      line: pick((s) => s.line_crossing_count),
+      dwell: pick((s) => s.dwell_event_count),
+      avgDwell: pick((s) => s.avg_dwell_seconds ?? 0),
+    };
+  }, [snapshots]);
+
+  if (loading && !summary) {
+    return (
+      <div className={styles.kpis}>
+        {Array.from({ length: 5 }).map((_, i) => (
+          <Card key={i}>
+            <CardBody density="compact">
+              <Skeleton width="60%" height={10} />
+              <div style={{ height: 12 }} />
+              <Skeleton width="40%" height={28} />
+              <div style={{ height: 12 }} />
+              <Skeleton width="100%" height={32} />
+            </CardBody>
+          </Card>
+        ))}
+      </div>
+    );
+  }
+
+  const cur = summary; const prev = prevSummary;
+  const ic = (Icon: typeof Users) => <Icon size={14} strokeWidth={1.8} />;
+  const n = (k: keyof CameraStatisticsSummary) => (cur?.[k] as number | null | undefined) ?? 0;
+  const cards: Array<{ label: string; icon: ReactNode; value: string; unit?: string; delta?: number; spark: number[]; color: string }> = [
+    { label: "行人总数", icon: ic(Users), value: formatNumber(n("pedestrian_count")),
+      delta: deltaRatio(n("pedestrian_count"), (prev?.pedestrian_count ?? 0)),
+      spark: sparks.pedestrian, color: "var(--c-primary)" },
+    { label: "区域进入", icon: ic(MapPin), value: formatNumber(n("region_entry_count")),
+      delta: deltaRatio(n("region_entry_count"), (prev?.region_entry_count ?? 0)),
+      spark: sparks.region, color: EVENT_TYPE_META.region_entry.color },
+    { label: "越线事件", icon: ic(Route), value: formatNumber(n("line_crossing_count")),
+      delta: deltaRatio(n("line_crossing_count"), (prev?.line_crossing_count ?? 0)),
+      spark: sparks.line, color: EVENT_TYPE_META.line_crossing.color },
+    { label: "滞留事件", icon: ic(Timer), value: formatNumber(n("dwell_event_count")),
+      delta: deltaRatio(n("dwell_event_count"), (prev?.dwell_event_count ?? 0)),
+      spark: sparks.dwell, color: EVENT_TYPE_META.dwell.color },
+    { label: "平均滞留", icon: ic(Activity), value: formatDuration(cur?.avg_dwell_seconds ?? null),
+      unit: cur?.avg_dwell_seconds != null && cur.avg_dwell_seconds < 60 ? "s" : undefined,
+      delta: deltaRatio(cur?.avg_dwell_seconds ?? 0, prev?.avg_dwell_seconds ?? 0),
+      spark: sparks.avgDwell, color: "var(--c-chart-4)" },
+  ];
+
+  return (
+    <div className={styles.kpis}>
+      {cards.map((c) => (
+        <MetricCard key={c.label} label={c.label} icon={c.icon} value={c.value} unit={c.unit}
+          delta={c.delta} spark={c.spark.length > 0 ? c.spark : undefined} sparkColor={c.color} />
+      ))}
+    </div>
+  );
+}
+
+// ── Chart grid ───────────────────────────────────────────────────
+function ChartGrid({ data, loading, hasData }: { data: ChartsData; loading: boolean; hasData: boolean }) {
+  const ic = (Icon: typeof LineChartIcon) => <Icon size={14} strokeWidth={1.8} />;
+  type Slot = { title: string; sub: string; icon: ReactNode; span?: 2; empty: boolean; height: number; render: () => ReactNode };
+  const slots: Slot[] = [
+    { title: "事件趋势", sub: "按小时聚合 · 双轴", icon: ic(LineChartIcon), span: 2,
+      empty: data.snapshots.length === 0, height: 300,
+      render: () => <EChart option={buildTrendOption(data.snapshots)} height={300} /> },
+    { title: "星期 × 小时热矩阵", sub: "活跃时段分布", icon: ic(Grid3x3),
+      empty: data.snapshots.length === 0, height: 280,
+      render: () => <EChart option={buildDowHourOption(data.snapshots)} height={280} /> },
+    { title: "事件类型分布", sub: "按占比排序", icon: ic(BarChart3),
+      empty: data.events.length === 0, height: 280,
+      render: () => <EventTypePie events={data.events} /> },
+    { title: "空间热力图", sub: "空间密度（1280×720 归一化）", icon: ic(Grid3x3),
+      empty: data.grid.length === 0, height: 280,
+      render: () => <EChart option={buildSpatialHeatmapOption(data.grid)} height={280} /> },
+    { title: "轨迹可视化", sub: `${data.trajectories.length} 条轨迹`, icon: ic(Route),
+      empty: data.trajectories.length === 0, height: 280,
+      render: () => <EChart option={buildTrajectoryOption(data.trajectories)} height={280} /> },
+  ];
+  return (
+    <div className={styles.grid}>
+      {slots.map((s) => (
+        <ChartCard key={s.title} title={s.title} sub={s.sub} icon={s.icon} span={s.span}>
+          {loading ? <ChartSkeleton height={s.height} />
+            : s.empty ? <ChartEmpty hasData={hasData} />
+            : s.render()}
+        </ChartCard>
+      ))}
+    </div>
+  );
+}
+
+function ChartCard({
+  title, sub, icon, span = 1, children,
+}: {
+  title: string; sub?: string; icon?: ReactNode; span?: 1 | 2; children: ReactNode;
+}) {
+  return (
+    <Card className={span === 2 ? styles.wide : undefined}>
+      <CardHeader
+        title={
+          <span className={styles.cardTitle}>
+            {icon ? <span className={styles.cardIcon}>{icon}</span> : null}
+            {title}
+          </span>
+        }
+        sub={sub}
+      />
+      <CardBody density="compact">{children}</CardBody>
+    </Card>
+  );
+}
+
+function ChartSkeleton({ height }: { height: number }) {
+  return (
+    <div style={{ padding: "var(--sp-2)", display: "grid", gap: 8 }}>
+      <Skeleton width="100%" height={height - 40} radius={8} />
+      <Skeleton width="50%" height={10} />
+    </div>
+  );
+}
+
+function ChartEmpty({ hasData }: { hasData: boolean }) {
+  return (
+    <div style={{ padding: "var(--sp-6) 0" }}>
+      <EmptyState
+        title={hasData ? "此维度暂无数据" : "暂无数据"}
+        hint="尝试调整时间段或选择其他摄像头。"
+      />
+    </div>
+  );
+}
+
+// ── Event-type pie with side legend using EventTypeChip ──────────
+function EventTypePie({ events }: { events: TrackEvent[] }) {
+  const counts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const e of events) map.set(e.event_type, (map.get(e.event_type) ?? 0) + 1);
+    return Array.from(map.entries()).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+  }, [events]);
+  const total = counts.reduce((acc, [, n]) => acc + n, 0);
+
+  const pieData = counts.map(([key, value], i) => {
+    const meta = (EVENT_TYPE_META as Record<string, (typeof EVENT_TYPE_META)[EventTypeKey]>)[key];
+    return {
+      name: meta?.label ?? key,
+      value,
+      itemStyle: { color: EVENT_HEX[key] ?? chartPalette[i % chartPalette.length] },
+    };
+  });
+
+  const option = {
+    tooltip: {
+      trigger: "item" as const,
+      formatter: (p: { name: string; value: number; percent: number }) =>
+        `${p.name}<br/>${p.value} · ${p.percent.toFixed(1)}%`,
+    },
+    legend: { show: false },
+    series: [{
+      type: "pie",
+      radius: ["58%", "82%"],
+      center: ["50%", "50%"],
+      avoidLabelOverlap: true,
+      label: { show: false },
+      labelLine: { show: false },
+      data: pieData,
+    }],
+  };
+
+  return (
+    <div className={styles.pie}>
+      <div className={styles.pieChart}>
+        <EChart option={option} height={220} />
+      </div>
+      <ul className={styles.pieLegend}>
+        {counts.map(([key, value]) => {
+          const pct = total > 0 ? (value / total) * 100 : 0;
+          return (
+            <li key={key} className={styles.pieRow}>
+              <EventTypeChip type={key} variant="soft" short />
+              <span className={styles.pieCount}>{value}</span>
+              <span className={styles.piePct}>{pct.toFixed(1)}%</span>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+// ── ECharts option builders ──────────────────────────────────────
+function buildTrendOption(snapshots: StatisticsSnapshot[]) {
+  const xs = snapshots.map((s) => s.bucket_start);
+  const fmt = (iso: string) => {
+    const d = new Date(iso);
+    return `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:00`;
+  };
+  const bar = (name: string, pick: (s: StatisticsSnapshot) => number) =>
+    ({ name, type: "bar" as const, stack: "events", barMaxWidth: 18, data: snapshots.map(pick) });
+  return {
+    color: [EVENT_HEX.region_entry, EVENT_HEX.line_crossing, EVENT_HEX.dwell, chartPalette[0]],
+    tooltip: { trigger: "axis" as const, axisPointer: { type: "cross" } },
+    legend: { show: true, bottom: 0, icon: "roundRect", itemWidth: 10, itemHeight: 6,
+      textStyle: { color: chartLabelColor, fontSize: 11 } },
+    grid: { left: 48, right: 56, top: 16, bottom: 64, containLabel: true },
+    xAxis: { type: "category" as const, data: xs,
+      axisLabel: { color: chartLabelColor, fontSize: 11, formatter: (v: string) => fmt(v) } },
+    yAxis: [
+      { type: "value" as const, name: "事件数", position: "left" as const },
+      { type: "value" as const, name: "行人", position: "right" as const, splitLine: { show: false } },
+    ],
+    dataZoom: [
+      { type: "inside" as const, xAxisIndex: 0 },
+      { type: "slider" as const, xAxisIndex: 0, height: 16, bottom: 32, borderColor: "transparent" },
+    ],
+    series: [
+      bar("区域进入", (s) => s.region_entry_count),
+      bar("越线", (s) => s.line_crossing_count),
+      bar("滞留", (s) => s.dwell_event_count),
+      { name: "行人数", type: "line", smooth: true, yAxisIndex: 1, showSymbol: false,
+        lineStyle: { width: 2 }, areaStyle: { opacity: 0.08 },
+        data: snapshots.map((s) => s.pedestrian_count) },
+    ],
+  };
+}
+
+function buildDowHourOption(snapshots: StatisticsSnapshot[]) {
+  const matrix: number[][] = Array.from({ length: 7 }, () => Array(24).fill(0));
+  const counts: number[][] = Array.from({ length: 7 }, () => Array(24).fill(0));
+  for (const s of snapshots) {
+    const d = new Date(s.bucket_start);
+    matrix[d.getDay()][d.getHours()] += s.total_event_count;
+    counts[d.getDay()][d.getHours()] += 1;
+  }
+  const cells: [number, number, number | "-"][] = [];
+  let maxV = 0;
+  for (let r = 0; r < 7; r++) for (let c = 0; c < 24; c++) {
+    const has = counts[r][c] > 0; const v = matrix[r][c];
+    cells.push([c, r, has ? v : "-"]);
+    if (has && v > maxV) maxV = v;
+  }
+  return {
+    tooltip: {
+      position: "top" as const,
+      formatter: (p: { data: [number, number, number | "-"] }) => {
+        const [h, d, v] = p.data;
+        return `${WEEKDAY_LABELS[d]} · ${String(h).padStart(2, "0")}:00<br/>事件 ${v === "-" ? "无数据" : v}`;
+      },
+    },
+    grid: { left: 48, right: 16, top: 10, bottom: 20, containLabel: true },
+    xAxis: {
+      type: "category" as const,
+      data: Array.from({ length: 24 }, (_, i) => String(i)),
+      splitArea: { show: false },
+      axisLabel: { color: chartLabelColor, fontSize: 10,
+        formatter: (v: string) => (Number(v) % 3 === 0 ? `${v}h` : "") },
+    },
+    yAxis: { type: "category" as const, data: WEEKDAY_LABELS, splitArea: { show: false },
+      axisLabel: { color: chartLabelColor, fontSize: 11 } },
+    visualMap: { min: 0, max: Math.max(1, maxV), show: false, inRange: { color: [...HEAT_GRADIENT] } },
+    series: [{
+      type: "heatmap", data: cells,
+      itemStyle: { borderRadius: 2, borderColor: "#fff", borderWidth: 1 },
+      emphasis: { itemStyle: { shadowBlur: 6, shadowColor: "rgba(79, 70, 229, 0.35)" } },
+    }],
+  };
+}
+
+function buildSpatialHeatmapOption(grid: number[][]) {
+  const rows = grid.length; const cols = grid[0]?.length ?? 0;
+  const cells: [number, number, number][] = [];
+  let maxV = 0;
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    const v = grid[r][c];
+    if (v > 0) { cells.push([c, r, v]); if (v > maxV) maxV = v; }
+  }
+  const range = (n: number) => Array.from({ length: n }, (_, i) => String(i));
+  return {
+    tooltip: { position: "top" as const,
+      formatter: (p: { data: [number, number, number] }) =>
+        `x=${p.data[0]} · y=${p.data[1]}<br/>密度 ${p.data[2].toFixed(3)}` },
+    grid: { left: 28, right: 16, top: 8, bottom: 32, containLabel: true },
+    xAxis: { type: "category" as const, data: range(cols), show: false },
+    yAxis: { type: "category" as const, data: range(rows), show: false, inverse: true },
+    visualMap: {
+      min: 0, max: Math.max(0.0001, maxV),
+      calculable: true, orient: "horizontal" as const,
+      left: "center", bottom: 0, itemWidth: 140, itemHeight: 8,
+      textStyle: { color: chartLabelColor, fontSize: 10 },
+      inRange: { color: [...HEAT_GRADIENT] },
+    },
+    series: [{ type: "heatmap", data: cells, progressive: 600,
+      itemStyle: { borderColor: "transparent" } }],
+  };
+}
+
+function buildTrajectoryOption(trajectories: TrajectoryPoint[][]) {
+  const series = trajectories.map((track, i) => {
+    const color = chartPalette[i % chartPalette.length];
+    const pts = track.map((p) => [p.x, 1 - p.y]);
+    return {
+      type: "line" as const, coordinateSystem: "cartesian2d" as const,
+      showSymbol: false, smooth: 0.2, silent: true,
+      lineStyle: { color, width: 1.2, opacity: 0.55 }, data: pts,
+      markPoint: { symbol: "circle", symbolSize: 6, itemStyle: { color },
+        data: pts.length > 0 ? [{ coord: pts[0] }, { coord: pts[pts.length - 1] }] : [] },
+    };
+  });
+  return {
+    tooltip: { show: false },
+    legend: { show: false },
+    grid: { left: 8, right: 8, top: 8, bottom: 8, containLabel: false },
+    xAxis: { type: "value" as const, min: 0, max: 1, show: false, splitLine: { show: false } },
+    yAxis: { type: "value" as const, min: 0, max: 1, show: false, splitLine: { show: false } },
+    series,
+  };
 }

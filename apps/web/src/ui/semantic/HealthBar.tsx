@@ -12,7 +12,7 @@ type Props = {
 };
 
 export function HealthBar({ segments, total, className }: Props) {
-  const sum = total ?? segments.reduce((acc, s) => acc + s.value, 0) || 1;
+  const sum = (total ?? segments.reduce((acc, s) => acc + s.value, 0)) || 1;
   return (
     <div
       className={["ds-hbar", className].filter(Boolean).join(" ")}
