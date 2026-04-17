@@ -1,0 +1,355 @@
+.page {
+  display: grid;
+  gap: var(--sp-6);
+  padding-bottom: var(--sp-8);
+}
+
+/* ── Filter bars ─────────────────────────────────────────── */
+.filterBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--c-border);
+  border-radius: var(--rd-md);
+  background: var(--c-bg-elev-1);
+}
+
+.filterLabel {
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.filterGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.filterSpacer {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ── Segment control (shared) ────────────────────────────── */
+.segment {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--c-bg-muted);
+  border: 1px solid var(--c-border-soft);
+  border-radius: var(--rd-md);
+}
+
+.segmentButton {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--c-text-2);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  padding: 4px 12px;
+  border-radius: var(--rd-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background var(--mo-fast), color var(--mo-fast);
+}
+
+.segmentButton:hover {
+  color: var(--c-text-1);
+}
+
+.segmentButtonActive {
+  background: var(--c-bg-elev-1);
+  color: var(--c-text-1);
+  box-shadow: var(--sh-xs);
+}
+
+/* ── Chip strip for event type toggles ───────────────────── */
+.chipStrip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chipButton {
+  appearance: none;
+  border: 1px solid var(--c-border);
+  background: var(--c-bg-elev-1);
+  border-radius: var(--rd-pill);
+  padding: 2px;
+  cursor: pointer;
+  transition: border-color var(--mo-fast), background var(--mo-fast);
+}
+
+.chipButton:hover {
+  border-color: var(--c-border-strong);
+}
+
+.chipButtonActive {
+  border-color: var(--c-primary);
+  background: var(--c-primary-soft);
+}
+
+.chipInactive {
+  opacity: 0.45;
+  filter: grayscale(0.4);
+}
+
+/* ── Camera multi-select chips ───────────────────────────── */
+.cameraChip {
+  appearance: none;
+  border: 1px solid var(--c-border);
+  background: var(--c-bg-elev-1);
+  border-radius: var(--rd-pill);
+  padding: 3px 10px;
+  font-size: var(--fs-xs);
+  color: var(--c-text-2);
+  cursor: pointer;
+  transition: border-color var(--mo-fast), background var(--mo-fast), color var(--mo-fast);
+}
+
+.cameraChip:hover {
+  border-color: var(--c-border-strong);
+}
+
+.cameraChipActive {
+  background: var(--c-primary-soft);
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+}
+
+/* ── Rule card grid ──────────────────────────────────────── */
+.ruleGrid {
+  display: grid;
+  gap: var(--sp-4);
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+}
+
+.rulePreview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: var(--c-bg-inset);
+  border-radius: var(--rd-sm);
+  overflow: hidden;
+  border: 1px solid var(--c-border-soft);
+}
+
+.rulePreview svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ruleMeta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: var(--sp-3);
+}
+
+.ruleFoot {
+  margin-top: var(--sp-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+.ruleTypeRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  color: var(--c-text-2);
+}
+
+/* ── Event time stream ───────────────────────────────────── */
+.eventList {
+  display: grid;
+  gap: var(--sp-2);
+}
+
+.eventRow {
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--c-border);
+  border-radius: var(--rd-md);
+  background: var(--c-bg-elev-1);
+  transition: border-color var(--mo-fast);
+}
+
+.eventRow:hover {
+  border-color: var(--c-border-strong);
+}
+
+.eventRowHead {
+  display: contents;
+}
+
+.eventToggle {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: var(--rd-sm);
+  color: var(--c-text-3);
+  cursor: pointer;
+  transition: transform var(--mo-fast), color var(--mo-fast);
+}
+
+.eventToggle:hover { color: var(--c-text-1); }
+
+.eventToggleOpen { transform: rotate(180deg); }
+
+.eventLead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.eventBody {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.eventRule {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--c-text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.eventSub {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+  font-family: var(--font-mono);
+}
+
+.eventRight {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+.eventDetail {
+  grid-column: 1 / -1;
+  margin-top: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--c-border-soft);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.paginationBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--c-border-soft);
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+/* ── Drawer ─────────────────────────────────────────────── */
+.drawerBody {
+  display: grid;
+  gap: var(--sp-4);
+}
+
+.drawerPlaceholder {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: var(--c-bg-inset);
+  border-radius: var(--rd-md);
+  display: grid;
+  place-items: center;
+  color: var(--c-text-3);
+  font-size: var(--fs-xs);
+  border: 1px dashed var(--c-border);
+}
+
+.drawerFormRow {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--sp-3);
+}
+
+.slider {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: var(--sp-2);
+  align-items: center;
+}
+
+.sliderRange {
+  width: 100%;
+}
+
+.sliderValue {
+  min-width: 40px;
+  text-align: right;
+  font-size: var(--fs-sm);
+  color: var(--c-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.advanced {
+  border: 1px dashed var(--c-border);
+  border-radius: var(--rd-sm);
+  padding: var(--sp-2) var(--sp-3);
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+.advanced summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.advanced textarea {
+  margin-top: var(--sp-2);
+  font-family: var(--font-mono);
+}
+
+.drawerFooter {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+
+/* ── Tab head bar ────────────────────────────────────────── */
+.tabHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+
+.cardTight { padding: var(--sp-3) var(--sp-4); }

@@ -1,0 +1,117 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.cameraRow {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--rd-sm);
+  background: var(--c-bg-muted);
+}
+
+.cameraLabel {
+  font-size: 10px;
+  color: var(--c-text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.cameraName {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  color: var(--c-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.cameraId {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: var(--sp-4) var(--sp-3);
+  border: 1px solid var(--c-border);
+  border-radius: var(--rd-md);
+  background: var(--c-bg-elev-1);
+  cursor: pointer;
+  text-align: center;
+  font: inherit;
+  color: inherit;
+  transition:
+    border-color var(--mo-fast) var(--mo-ease),
+    background var(--mo-fast) var(--mo-ease);
+}
+
+.tile:hover:not(:disabled) {
+  border-color: var(--c-primary);
+  background: var(--c-primary-soft);
+}
+
+.tile:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.tileErr {
+  border-color: var(--c-danger);
+}
+
+.tileIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--rd-md);
+  background: var(--c-bg-inset);
+  color: var(--c-text-2);
+}
+
+.tileTitle {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  color: var(--c-text-1);
+}
+
+.tileDesc {
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+.busyLine {
+  font-size: 10px;
+  color: var(--c-text-3);
+  margin-top: 2px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.busyOk {
+  color: var(--c-success);
+}
+
+.busyErr {
+  color: var(--c-danger);
+}

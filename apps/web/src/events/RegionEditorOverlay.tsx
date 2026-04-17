@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { MousePointerClick, Move, Trash2 } from "lucide-react";
 import { resolveRuntimeUrl } from "../lib/api";
+import { KbdHint } from "../ui";
 
 type RegionEditorOverlayProps = {
   cameraSlug: string;
@@ -176,11 +178,18 @@ export function RegionEditorOverlay({
       </svg>
 
       <div className="region-editor__hint">
-        {ruleType === "region"
-          ? `点击画面添加区域顶点 (已 ${points.length} 点)，右键删除点`
-          : points.length < 2
-            ? `点击画面设置线段端点 (${points.length}/2)`
-            : "拖拽端点调整位置，右键删除"}
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <MousePointerClick size={12} strokeWidth={2} />
+          {ruleType === "region" ? `顶点 ${points.length}` : `端点 ${points.length}/2`}
+        </span>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <Move size={12} strokeWidth={2} />
+          拖拽
+        </span>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <Trash2 size={12} strokeWidth={2} />
+          <KbdHint>右键</KbdHint>
+        </span>
       </div>
     </div>
   );

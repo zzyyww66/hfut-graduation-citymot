@@ -1,5 +1,17 @@
 import { Link } from "react-router-dom";
+import { Search } from "lucide-react";
 
+import {
+  Badge,
+  Button,
+  CoverageLamp,
+  EmptyState,
+  Field,
+  Select,
+  TextInput,
+} from "../ui";
+
+import styles from "./HistoryTrackSearchPanel.module.css";
 import type {
   HistoryTrackCoverageState,
   HistoryTrackSearchItem,
@@ -21,21 +33,15 @@ type HistoryTrackSearchPanelProps = {
   total: number;
 };
 
-function getDisplayedSearchState(
-  coverageState: HistoryTrackCoverageState | null,
-  hasSearched: boolean,
-  results: HistoryTrackSearchItem[],
-) {
-  if (!hasSearched || coverageState === null) {
-    return null;
-  }
-
-  if (coverageState !== "covered") {
-    return coverageState;
-  }
-
-  return results.length === 0 ? "covered-empty" : "covered";
-}
+const COVERAGE_TO_LAMP: Record<
+  HistoryTrackCoverageState,
+  "ok" | "degraded" | "incomplete" | "missing"
+> = {
+  covered: "ok",
+  degraded: "degraded",
+  incomplete: "incomplete",
+  no_coverage: "missing",
+};
 
 export function HistoryTrackSearchPanel({
   controlsDisabled = false,
@@ -51,130 +57,109 @@ export function HistoryTrackSearchPanel({
   summaryState,
   total,
 }: HistoryTrackSearchPanelProps) {
-  const displayedSearchState = getDisplayedSearchState(
-    coverageState,
-    hasSearched,
-    results,
-  );
+  const lampState = coverageState !== null
+    ? hasSearched && coverageState === "covered" && results.length === 0
+      ? "empty"
+      : COVERAGE_TO_LAMP[coverageState]
+    : null;
 
   return (
-    <section className="history-detail history-phase8-panel" data-testid="history-track-search-panel">
-      <div className="history-detail__lead">
-        <h3 className="history-detail__title">轨迹搜索</h3>
-      </div>
-
-      <div className="history-phase8-panel__form">
-        <label className="history-phase8-panel__field">
-          <span className="history-detail__notes-label">最短持续时间(秒)</span>
-          <input
-            className="history-phase8-panel__input"
+    <section
+      data-testid="history-track-search-panel"
+      className={styles.root}
+    >
+      <div className={styles.controlsRow}>
+        <Field label="最短持续(秒)" className={styles.fieldShort}>
+          <TextInput
             disabled={controlsDisabled || isSearching}
-            min="0"
-            onChange={(event) => {
-              onMinDurationSecondsChange(event.target.value);
-            }}
-            step="1"
-            type="number"
+            inputMode="numeric"
+            onChange={(event) => onMinDurationSecondsChange(event.target.value)}
             value={minDurationSeconds}
           />
-        </label>
-        <label className="history-phase8-panel__field">
-          <span className="history-detail__notes-label">状态筛选</span>
-          <select
-            className="history-phase8-panel__select"
+        </Field>
+
+        <Field label="状态" className={styles.fieldShort}>
+          <Select
             disabled={controlsDisabled || isSearching}
-            onChange={(event) => {
-              onSummaryStateChange(event.target.value as HistoryTrackSummaryState | "");
-            }}
+            onChange={(event) =>
+              onSummaryStateChange(
+                event.target.value as HistoryTrackSummaryState | "",
+              )
+            }
             value={summaryState}
           >
             <option value="">全部</option>
             <option value="tracked">tracked</option>
-          </select>
-        </label>
+          </Select>
+        </Field>
+
+        <div className={styles.searchBtnWrap}>
+          <Button
+            variant="primary"
+            size="sm"
+            leftIcon={<Search size={12} strokeWidth={2} />}
+            disabled={controlsDisabled || isSearching}
+            onClick={onSearch}
+          >
+            搜索
+          </Button>
+        </div>
       </div>
 
-      <div className="history-detail__notes">
-        <button
-          className="session-button"
-          disabled={controlsDisabled || isSearching}
-          onClick={onSearch}
-          type="button"
-        >
-          搜索
-        </button>
-        <p aria-live="polite" className="history-detail__note">
-          {error ?? "在当前时间范围内搜索目标轨迹。"}
+      {lampState !== null ? (
+        <div className={styles.statusRow}>
+          <CoverageLamp state={lampState} />
+          {hasSearched && results.length > 0 ? (
+            <span className={styles.count}>
+              {total > results.length
+                ? `${results.length} / ${total}`
+                : `${total} 条`}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {error !== null ? (
+        <p className={styles.errorLine} aria-live="polite">
+          {error}
         </p>
-      </div>
-
-      {displayedSearchState !== null ? (
-        <div className="history-detail__notes">
-          <p className="history-detail__chip">{displayedSearchState}</p>
-        </div>
-      ) : null}
-
-      {coverageState === "no_coverage" ? (
-        <div className="history-detail__notes">
-          <p className="history-detail__note">
-            当前时间范围内无分析数据。
-          </p>
-        </div>
-      ) : null}
-      {coverageState === "incomplete" ? (
-        <div className="history-detail__notes">
-          <p className="history-detail__note">
-            当前时间范围内分析数据不完整。
-          </p>
-        </div>
-      ) : null}
-      {coverageState === "degraded" ? (
-        <div className="history-detail__notes">
-          <p className="history-detail__note">
-            当前时间范围内分析数据质量异常。
-          </p>
-        </div>
-      ) : null}
-      {coverageState === "covered" && hasSearched && results.length === 0 ? (
-        <div className="history-detail__notes">
-          <p className="history-detail__note">
-            未找到匹配的轨迹。
-          </p>
-        </div>
-      ) : null}
-      {coverageState === "covered" && hasSearched && results.length > 0 ? (
-        <div className="history-detail__notes">
-          <p className="history-detail__note">
-            {total > results.length
-              ? `显示 ${results.length} / ${total} 条轨迹`
-              : `共 ${total} 条轨迹`}
-          </p>
-        </div>
       ) : null}
 
       {results.length > 0 ? (
-        <ul className="history-phase8-panel__list">
+        <ul className={styles.list}>
           {results.map((item) => (
-            <li className="history-phase8-panel__list-item" key={item.track_key}>
-              <div className="history-phase8-panel__list-copy">
-                <Link className="history-phase8-panel__link" to={`/history/tracks/${item.track_key}`}>
-                  轨迹 {item.track_id}
-                </Link>
-                <span className="history-detail__note">
-                  {item.result_version_slug ?? `版本 ${item.result_version_id}`}
-                </span>
-              </div>
-              <div className="history-phase8-panel__list-meta">
-                <span className="history-phase8-panel__badge">
-                  {item.duration_seconds.toFixed(1)}s
-                </span>
-                <span className="history-phase8-panel__badge">
-                  {item.observation_count} 帧
-                </span>
-              </div>
+            <li key={item.track_key}>
+              <Link
+                className={styles.card}
+                to={`/history/tracks/${item.track_key}`}
+              >
+                <div className={styles.cardHead}>
+                  <span className={styles.title}>轨迹 #{item.track_id}</span>
+                  <Badge tone="neutral" variant="soft">
+                    {item.duration_seconds.toFixed(1)}s
+                  </Badge>
+                </div>
+                <div className={styles.cardMeta}>
+                  <span className={styles.slug}>
+                    {item.result_version_slug ?? `v${item.result_version_id}`}
+                  </span>
+                  <Badge tone="info" variant="outline">
+                    {item.observation_count} 帧
+                  </Badge>
+                  <Badge tone="neutral" variant="outline">
+                    分 {item.max_score.toFixed(2)}
+                  </Badge>
+                </div>
+              </Link>
             </li>
           ))}
         </ul>
+      ) : hasSearched && lampState === "empty" ? (
+        <EmptyState
+          icon={<Search size={24} strokeWidth={1.6} />}
+          title="无匹配轨迹"
+          hint="尝试放宽最短持续时间。"
+        />
       ) : null}
     </section>
   );

@@ -130,6 +130,8 @@ describe("realtimeApi", () => {
       frames: [],
       result_version_id: 3,
       result_version_slug: "realtime",
+      frame_width: 1280,
+      frame_height: 720,
     };
 
     const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {

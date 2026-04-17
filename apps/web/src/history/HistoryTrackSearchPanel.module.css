@@ -1,0 +1,92 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.controlsRow {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: var(--sp-2);
+  align-items: end;
+}
+
+.fieldShort {
+  min-width: 0;
+}
+
+.searchBtnWrap {
+  padding-bottom: 2px;
+}
+
+.statusRow {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.count {
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.errorLine {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--c-danger);
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--c-border-soft);
+  border-radius: var(--rd-md);
+  background: var(--c-bg-elev-1);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color var(--mo-fast) var(--mo-ease);
+}
+
+.card:hover {
+  border-color: var(--c-border-strong);
+}
+
+.cardHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.title {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  color: var(--c-text-1);
+}
+
+.cardMeta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.slug {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--c-text-3);
+}

@@ -1,3 +1,8 @@
+import { Camera as CameraIcon, Film } from "lucide-react";
+
+import { Badge } from "../ui";
+
+import styles from "./HistoryExportPanel.module.css";
 import type {
   HistoryExportCapabilities,
   HistoryExportKind,
@@ -18,30 +23,31 @@ type HistoryExportPanelProps = {
   onExport: (kind: HistoryExportKind) => void;
 };
 
-function getExportHelperText(
-  kind: HistoryExportKind,
-  capabilityEnabled: boolean,
-  state: HistoryExportPanelState,
-) {
-  if (state.message !== null) {
-    return state.message;
-  }
+type TileMeta = {
+  icon: React.ReactNode;
+  title: string;
+  kind: HistoryExportKind;
+  description: string;
+};
 
-  if (!capabilityEnabled) {
-    return "当前无可导出的数据。";
-  }
+const TILES: TileMeta[] = [
+  {
+    icon: <CameraIcon size={22} strokeWidth={1.6} />,
+    title: "截图",
+    kind: "snapshot",
+    description: "当前时间点",
+  },
+  {
+    icon: <Film size={22} strokeWidth={1.6} />,
+    title: "视频片段",
+    kind: "clip",
+    description: "当前时间范围",
+  },
+];
 
-  return kind === "snapshot"
-    ? "导出当前时间点的截图。"
-    : "导出当前时间范围的视频。";
-}
-
-function getStatusClassName(tone: HistoryExportPanelState["tone"]) {
-  if (tone === "error") {
-    return "history-detail__note";
-  }
-
-  return tone === "success" ? "history-detail__chip" : "history-detail__note";
+function getBusyHint(state: HistoryExportPanelState): string | null {
+  if (!state.isBusy) return null;
+  return state.message ?? "准备中…";
 }
 
 export function HistoryExportPanel({
@@ -53,61 +59,80 @@ export function HistoryExportPanel({
   onExport,
 }: HistoryExportPanelProps) {
   return (
-    <section className="history-detail" data-testid="history-export-panel">
-      <div className="history-detail__lead">
-        <h3 className="history-detail__title">导出</h3>
+    <section
+      data-testid="history-export-panel"
+      className={styles.root}
+    >
+      <div className={styles.cameraRow}>
+        <span className={styles.cameraLabel}>导出自</span>
+        <span className={styles.cameraName} title={primaryCameraName}>
+          {primaryCameraName}
+        </span>
+        <span className={styles.cameraId}>#{primaryCameraId}</span>
       </div>
 
-      <div className="history-detail__notes">
-        <p className="history-detail__notes-label">导出摄像头</p>
-        <p className="history-detail__note">
-          {primaryCameraName}（#{primaryCameraId}）
-        </p>
-      </div>
+      <div className={styles.tiles}>
+        {TILES.map((tile) => {
+          const available = tile.kind === "snapshot"
+            ? exportCapabilities.snapshot
+            : exportCapabilities.clip;
+          const state = exportStates[tile.kind];
+          const disabled = controlsDisabled || !available || state.isBusy;
+          const busyHint = getBusyHint(state);
+          const resultMessage =
+            !state.isBusy && state.message !== null ? state.message : null;
 
-      <div className="history-detail__notes">
-        <button
-          className="session-button"
-          disabled={
-            controlsDisabled ||
-            !exportCapabilities.snapshot ||
-            exportStates.snapshot.isBusy
-          }
-          onClick={() => {
-            onExport("snapshot");
-          }}
-          type="button"
-        >
-          导出截图
-        </button>
-        <p
-          aria-live="polite"
-          className={getStatusClassName(exportStates.snapshot.tone)}
-        >
-          {getExportHelperText(
-            "snapshot",
-            exportCapabilities.snapshot,
-            exportStates.snapshot,
-          )}
-        </p>
-      </div>
-
-      <div className="history-detail__notes">
-        <button
-          className="session-button"
-          disabled={
-            controlsDisabled || !exportCapabilities.clip || exportStates.clip.isBusy
-          }
-          onClick={() => {
-            onExport("clip");
-          }}
-          type="button"
-        >
-          导出视频
-        </button>
-        <p aria-live="polite" className={getStatusClassName(exportStates.clip.tone)}>
-          {getExportHelperText("clip", exportCapabilities.clip, exportStates.clip)}
-        </p>
+          return (
+            <button
+              key={tile.kind}
+              type="button"
+              className={[
+                styles.tile,
+                state.tone === "error" ? styles.tileErr : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              disabled={disabled}
+              onClick={() => onExport(tile.kind)}
+            >
+              <span className={styles.tileIcon} aria-hidden>
+                {tile.icon}
+              </span>
+              <span className={styles.tileTitle}>{tile.title}</span>
+              <span className={styles.tileDesc}>{tile.description}</span>
+              <Badge
+                tone={available ? "success" : "neutral"}
+                variant="soft"
+              >
+                {available ? "可用" : "不可用"}
+              </Badge>
+              {busyHint !== null ? (
+                <span
+                  className={styles.busyLine}
+                  aria-live="polite"
+                >
+                  {busyHint}
+                </span>
+              ) : resultMessage !== null ? (
+                <span
+                  className={[
+                    styles.busyLine,
+                    state.tone === "error"
+                      ? styles.busyErr
+                      : state.tone === "success"
+                        ? styles.busyOk
+                        : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  aria-live="polite"
+                >
+                  {resultMessage}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
       </div>
     </section>
   );

@@ -1362,7 +1362,7 @@ a:hover { color: var(--accent-hover); }
 .region-editor__line { stroke: rgba(251, 191, 36, 0.9); stroke-width: 0.005; }
 .region-editor__point { fill: var(--accent); stroke: #fff; stroke-width: 0.003; cursor: grab; }
 .region-editor__point:hover { fill: var(--accent-hover); r: 0.016; }
-.region-editor__hint { position: absolute; bottom: 0; left: 0; right: 0; background: rgba(0,0,0,0.6); color: #fff; font-size: 0.75rem; padding: 0.3rem 0.6rem; text-align: center; }
+.region-editor__hint { position: absolute; bottom: 0; left: 0; right: 0; background: rgba(0,0,0,0.6); color: #fff; font-size: 0.75rem; padding: 0.3rem 0.6rem; display: flex; align-items: center; justify-content: center; gap: 12px; }
 .events-rule-form__toggle { display: flex; align-items: center; gap: 0.35rem; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer; align-self: flex-end; }
 
 /* ================================================================

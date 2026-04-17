@@ -1,4 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  Expand,
+  Lock,
+  Pause,
+  Play,
+  Repeat,
+  Square,
+  Target,
+  Video,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+
 import { HlsVideo } from "../realtime/HlsVideo";
 import type { HlsPlaybackState } from "../realtime/HlsVideo";
 import { RealtimeOverlayLayer } from "../realtime/RealtimeOverlayLayer";
@@ -11,144 +31,82 @@ import type {
   RealtimeFocusState,
   RealtimeMediaDescriptor,
   RealtimeOverlay,
-  RealtimeOverlayStatus,
   RealtimePublicationPolicy,
 } from "../realtime/types";
-import { findDemoDatasetChannel } from "../system/demoDatasetApi";
+
+import {
+  Badge,
+  Donut,
+  EmptyState,
+  EventTypeChip,
+  FocusModePill,
+  HealthTrafficLight,
+  KbdHint,
+  PageHeader,
+  PolicyShield,
+  RelativeTime,
+  StatusDot,
+  Tooltip,
+} from "../ui";
+import { EChart } from "../ui/chart/EChart";
+
+import styles from "./RealtimePage.module.css";
 
 type RealtimePageProps = {
   accessToken: string;
 };
 
-const DETAIL_DRAWER_BREAKPOINT_PX = 900;
+// ---------------------------------------------------------------
+// Constants kept for any legacy callers that still import these
+// (purely string look-ups; no UI consumes them here anymore).
+// ---------------------------------------------------------------
+export const REALTIME_FOCUS_LABELS = {
+  manual_locked: "手动锁定",
+  manual_with_auto_follow: "手动聚焦（自动跟随）",
+  auto_follow: "自动跟随",
+  syncing: "同步中",
+};
 
-function formatStatusValue(value: string | null | undefined) {
-  if (value === null || value === undefined || value === "") {
-    return "不可用";
-  }
+export const REALTIME_POLICY_LABELS = {
+  full_grid: "全网格",
+  bounded_grid: "有界网格",
+  focus_only: "仅聚焦",
+};
 
-  return value.replace(/[_-]+/g, " ");
-}
+// ---------------------------------------------------------------
+// Key assignments for 14 channels + modal shortcuts.
+// ---------------------------------------------------------------
+const CHANNEL_HOTKEYS = [
+  "1", "2", "3", "4", "5", "6", "7", "8", "9",
+  "0", "Q", "W", "E", "R",
+];
 
-function formatAnalysisStateLabel(value: RealtimeAnalysisState | null | undefined) {
-  switch (value) {
-    case "ready_with_overlay":
-      return "叠加层就绪";
-    case "starting_analysis":
-      return "分析中";
-    case "video_only_degraded":
-      return "仅视频（降级）";
-    case "stopped":
-      return "已停止";
-    default:
-      return "不可用";
-  }
-}
+const TILE_CAMERA_DOT_PALETTE = [
+  "var(--c-chart-1)",
+  "var(--c-chart-2)",
+  "var(--c-chart-3)",
+  "var(--c-chart-4)",
+  "var(--c-chart-5)",
+  "var(--c-chart-6)",
+  "var(--c-chart-7)",
+  "var(--c-chart-8)",
+];
 
-function formatTimestamp(timestamp: string | null | undefined) {
-  if (timestamp === null || timestamp === undefined) {
-    return "不可用";
-  }
-
-  const parsed = Date.parse(timestamp);
-
-  if (Number.isNaN(parsed)) {
-    return timestamp;
-  }
-
-  return new Intl.DateTimeFormat(undefined, {
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    month: "short",
-    second: "2-digit",
-  }).format(parsed);
-}
-
+// ---------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------
 function parseTimestampMs(timestamp: string | null | undefined) {
-  if (timestamp === null || timestamp === undefined) {
-    return null;
-  }
-
+  if (timestamp === null || timestamp === undefined) return null;
   const parsed = Date.parse(timestamp);
-
   return Number.isNaN(parsed) ? null : parsed;
-}
-
-function getViewportWidth() {
-  if (typeof window === "undefined") {
-    return DETAIL_DRAWER_BREAKPOINT_PX + 1;
-  }
-
-  return window.innerWidth;
-}
-
-function formatPublicationPolicyLabel(
-  publicationPolicy: RealtimePublicationPolicy | null | undefined,
-) {
-  switch (publicationPolicy) {
-    case "full_grid":
-      return "全网格";
-    case "bounded_grid":
-      return "有界网格";
-    case "focus_only":
-      return "仅聚焦";
-    default:
-      return "同步中";
-  }
-}
-
-function isPublishedMediaDescriptor(
-  media: RealtimeMediaDescriptor | null | undefined,
-) {
-  return media?.status === "ready";
-}
-
-function getPublishedLiveCameraIds(media: RealtimeMediaDescriptor[]) {
-  return [...new Set(
-    media
-      .filter((descriptor) => isPublishedMediaDescriptor(descriptor))
-      .map((descriptor) => descriptor.camera_id),
-  )];
-}
-
-function getSecondaryMediaStatusText(
-  media: RealtimeMediaDescriptor | null | undefined,
-  publicationPolicy: RealtimePublicationPolicy | null | undefined,
-) {
-  if (publicationPolicy === "bounded_grid" && media?.status === "standby") {
-    return "待机预览";
-  }
-
-  return null;
-}
-
-function isManualLockActive(focus: RealtimeFocusState | null | undefined) {
-  return focus?.mode === "manual_locked" && focus.locked_camera_id !== null;
-}
-
-function getFocusModeLabel(focus: RealtimeFocusState | null | undefined) {
-  switch (focus?.mode) {
-    case "manual_locked":
-      return "手动锁定";
-    case "manual_with_auto_follow":
-      return "手动聚焦（自动跟随）";
-    case "auto_follow":
-      return "自动跟随";
-    default:
-      return "聚焦同步中";
-  }
 }
 
 function findChannel(
   channels: RealtimeChannelSummary[],
   cameraId: number | null,
 ) {
-  if (cameraId === null) {
-    return null;
-  }
-
-  return channels.find((channel) => channel.camera_id === cameraId) ?? null;
+  if (cameraId === null) return null;
+  return channels.find((c) => c.camera_id === cameraId) ?? null;
 }
 
 function findMedia(
@@ -156,300 +114,360 @@ function findMedia(
   cameraId: number | null,
   profile: "primary" | "tile",
 ) {
-  if (cameraId === null) {
-    return null;
-  }
-
+  if (cameraId === null) return null;
   return (
     media.find(
-      (descriptor) =>
-        descriptor.camera_id === cameraId && descriptor.profile === profile,
+      (d) => d.camera_id === cameraId && d.profile === profile,
     ) ?? null
   );
 }
 
-function getMediaFailureKey(
-  cameraId: number | null | undefined,
-  profile: "primary" | "tile",
-) {
-  if (cameraId === null || cameraId === undefined) {
-    return null;
-  }
-
-  return `${cameraId}:${profile}`;
+function mapStreamStateToSeg(value: string | null | undefined) {
+  if (value == null) return "off" as const;
+  if (value === "running" || value === "ready" || value === "healthy") return "on" as const;
+  if (value === "starting" || value === "degraded" || value.startsWith("stale")) return "warn" as const;
+  if (value === "failed" || value === "error") return "error" as const;
+  return "warn" as const;
 }
 
-function getLatestOverlayFrame(overlay: RealtimeOverlay | null) {
-  if (overlay === null || overlay.frames.length === 0) {
-    return null;
-  }
+function mapRecordingHealthToSeg(value: string | null | undefined) {
+  if (value == null) return "off" as const;
+  if (value === "healthy" || value === "ok") return "on" as const;
+  if (value === "warning" || value === "degraded") return "warn" as const;
+  if (value === "error" || value === "failed") return "error" as const;
+  return "warn" as const;
+}
 
+function mapAnalysisStateToSeg(state: RealtimeAnalysisState | null | undefined) {
+  if (state === "ready_with_overlay") return "on" as const;
+  if (state === "starting_analysis") return "warn" as const;
+  if (state === "video_only_degraded") return "error" as const;
+  return "off" as const;
+}
+
+function mapFocusMode(focus: RealtimeFocusState | null | undefined) {
+  switch (focus?.mode) {
+    case "manual_locked":
+      return "manual_locked" as const;
+    case "manual_with_auto_follow":
+      return "manual_follow" as const;
+    case "auto_follow":
+      return "auto" as const;
+    default:
+      return "syncing" as const;
+  }
+}
+
+function mapPolicy(policy: RealtimePublicationPolicy | null | undefined) {
+  switch (policy) {
+    case "full_grid":
+      return "full" as const;
+    case "bounded_grid":
+      return "bounded" as const;
+    case "focus_only":
+      return "focus" as const;
+    default:
+      return "sync" as const;
+  }
+}
+
+function surfaceBorderTone(params: {
+  isStale: boolean;
+  isDegraded: boolean;
+  analysisState: RealtimeAnalysisState | null | undefined;
+  alertCount: number;
+}): "neutral" | "info" | "warn" | "danger" {
+  if (params.isDegraded) return "danger";
+  if (params.alertCount > 0) return "danger";
+  if (params.isStale) return "warn";
+  if (params.analysisState === "starting_analysis") return "info";
+  if (params.analysisState === "video_only_degraded") return "warn";
+  return "neutral";
+}
+
+function getLatestFrame(overlay: RealtimeOverlay | null) {
+  if (!overlay || overlay.frames.length === 0) return null;
   return overlay.frames[overlay.frames.length - 1] ?? null;
 }
 
-function getClosestOverlayFrame(
-  overlay: RealtimeOverlay,
-  targetTimestampMs: number,
-) {
-  let selectedFrame = overlay.frames[overlay.frames.length - 1] ?? null;
-  let smallestDistance = Number.POSITIVE_INFINITY;
-
-  for (const frame of overlay.frames) {
-    const frameTimestampMs = parseTimestampMs(frame.absolute_timestamp);
-
-    if (frameTimestampMs === null) {
-      continue;
-    }
-
-    const distance = Math.abs(frameTimestampMs - targetTimestampMs);
-    if (distance < smallestDistance) {
-      smallestDistance = distance;
-      selectedFrame = frame;
-    }
-  }
-
-  return selectedFrame;
-}
-
-function getLivePlaybackTimestampMs(
-  media: RealtimeMediaDescriptor | null | undefined,
-  playbackState: HlsPlaybackState | null | undefined,
-) {
-  const latestSegmentEndMs = parseTimestampMs(media?.latest_segment_end);
-  const durationSeconds = playbackState?.durationSeconds ?? null;
-  const currentTimeSeconds = playbackState?.currentTimeSeconds ?? null;
-
-  if (
-    latestSegmentEndMs === null ||
-    durationSeconds === null ||
-    !Number.isFinite(durationSeconds) ||
-    durationSeconds <= 0 ||
-    currentTimeSeconds === null ||
-    !Number.isFinite(currentTimeSeconds)
-  ) {
-    return null;
-  }
-
-  const normalizedCurrentTimeSeconds = Math.min(
-    Math.max(currentTimeSeconds, 0),
-    durationSeconds,
-  );
-  const remainingWindowSeconds = Math.max(
-    durationSeconds - normalizedCurrentTimeSeconds,
-    0,
-  );
-
-  return latestSegmentEndMs - remainingWindowSeconds * 1_000;
-}
-
-function getClosestFrameBySourceTimestamp(
+function getClosestFrameBySourceMs(
   overlay: RealtimeOverlay,
   targetSourceMs: number,
 ) {
-  let selectedFrame = overlay.frames[0] ?? null;
-  let smallestDistance = Number.POSITIVE_INFINITY;
-
+  let selected = overlay.frames[0] ?? null;
+  let bestDelta = Number.POSITIVE_INFINITY;
   for (const frame of overlay.frames) {
-    const sourceMs = frame.source_timestamp_ms;
-    if (sourceMs === null || sourceMs === undefined) {
-      continue;
-    }
-    const distance = Math.abs(sourceMs - targetSourceMs);
-    if (distance < smallestDistance) {
-      smallestDistance = distance;
-      selectedFrame = frame;
+    const ms = frame.source_timestamp_ms;
+    if (ms == null) continue;
+    const delta = Math.abs(ms - targetSourceMs);
+    if (delta < bestDelta) {
+      bestDelta = delta;
+      selected = frame;
     }
   }
-
-  return selectedFrame;
+  return selected;
 }
 
-function hasSourceTimestamps(overlay: RealtimeOverlay): boolean {
-  return overlay.frames.length > 0 &&
-    overlay.frames[0]?.source_timestamp_ms !== null &&
-    overlay.frames[0]?.source_timestamp_ms !== undefined;
+function getClosestFrameByAbsolute(overlay: RealtimeOverlay, targetMs: number) {
+  let selected = overlay.frames[overlay.frames.length - 1] ?? null;
+  let bestDelta = Number.POSITIVE_INFINITY;
+  for (const frame of overlay.frames) {
+    const ms = parseTimestampMs(frame.absolute_timestamp);
+    if (ms === null) continue;
+    const delta = Math.abs(ms - targetMs);
+    if (delta < bestDelta) {
+      bestDelta = delta;
+      selected = frame;
+    }
+  }
+  return selected;
 }
 
-function getOverlayFrameForPlayback(
-  overlay: RealtimeOverlay | null,
-  playbackState: HlsPlaybackState | null | undefined,
+function getLivePlaybackMs(
   media: RealtimeMediaDescriptor | null | undefined,
+  playbackState: HlsPlaybackState | null | undefined,
 ) {
-  if (overlay === null || overlay.frames.length === 0) {
+  const latestEndMs = parseTimestampMs(media?.latest_segment_end);
+  const dur = playbackState?.durationSeconds ?? null;
+  const cur = playbackState?.currentTimeSeconds ?? null;
+  if (
+    latestEndMs === null ||
+    dur === null ||
+    !Number.isFinite(dur) ||
+    dur <= 0 ||
+    cur === null ||
+    !Number.isFinite(cur)
+  ) {
     return null;
   }
-
-  const currentTimeSeconds = playbackState?.currentTimeSeconds ?? null;
-
-  // Primary strategy: match video.currentTime (seconds in source video)
-  // against overlay frame source_timestamp_ms (ms in source video).
-  // This works because HLS segments are numbered from 0 matching the source.
-  if (
-    currentTimeSeconds !== null &&
-    Number.isFinite(currentTimeSeconds) &&
-    hasSourceTimestamps(overlay)
-  ) {
-    const targetSourceMs = currentTimeSeconds * 1_000;
-    return getClosestFrameBySourceTimestamp(overlay, targetSourceMs);
-  }
-
-  // Fallback: try absolute timestamp matching.
-  const livePlaybackTimestampMs = getLivePlaybackTimestampMs(media, playbackState);
-  if (livePlaybackTimestampMs !== null) {
-    return getClosestOverlayFrame(overlay, livePlaybackTimestampMs);
-  }
-
-  return getLatestOverlayFrame(overlay);
+  const normalizedCur = Math.min(Math.max(cur, 0), dur);
+  const remaining = Math.max(dur - normalizedCur, 0);
+  return latestEndMs - remaining * 1_000;
 }
 
-function getOverlayFrameTimestampMsForPlayback(
+function pickOverlayFrame(
   overlay: RealtimeOverlay | null,
   playbackState: HlsPlaybackState | null | undefined,
   media: RealtimeMediaDescriptor | null | undefined,
 ) {
-  return parseTimestampMs(
-    getOverlayFrameForPlayback(overlay, playbackState, media)?.absolute_timestamp,
-  );
-}
+  if (overlay === null || overlay.frames.length === 0) return null;
+  const cur = playbackState?.currentTimeSeconds ?? null;
+  const hasSourceMs =
+    overlay.frames.length > 0 &&
+    overlay.frames[0]?.source_timestamp_ms != null;
 
-function getFocusReasonText(focus: RealtimeFocusState | null | undefined) {
-  if (focus?.last_switch_reason === null || focus?.last_switch_reason === undefined) {
-    return "操作员聚焦稳定";
+  if (cur !== null && Number.isFinite(cur) && hasSourceMs) {
+    return getClosestFrameBySourceMs(overlay, cur * 1_000);
   }
-
-  return focus.last_switch_reason.replace(":", " / ");
-}
-
-function getSummaryCount(value: number | null | undefined) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return 0;
+  const absMs = getLivePlaybackMs(media, playbackState);
+  if (absMs !== null) {
+    return getClosestFrameByAbsolute(overlay, absMs);
   }
-
-  return Math.max(0, value);
+  return getLatestFrame(overlay);
 }
 
-function formatSummaryCount(
-  value: number | null | undefined,
-  singularLabel: string,
-  pluralLabel: string,
-) {
-  const count = getSummaryCount(value);
-
-  return `${count} ${count === 1 ? singularLabel : pluralLabel}`;
+function isManualLockActive(focus: RealtimeFocusState | null | undefined) {
+  return focus?.mode === "manual_locked" && focus.locked_camera_id !== null;
 }
 
+// ---------------------------------------------------------------
+// Demo overlays hook (kept for legacy demo dataset endpoint)
+// ---------------------------------------------------------------
 function useDemoOverlays(
   accessToken: string,
   channels: RealtimeChannelSummary[],
 ) {
-  const [overlaysByCameraId, setOverlaysByCameraId] = useState<
-    Record<number, RealtimeOverlay>
-  >({});
-  const fetchedRef = useRef<Set<number>>(new Set());
+  const [overlays, setOverlays] = useState<Record<number, RealtimeOverlay>>({});
+  const fetched = useRef<Set<number>>(new Set());
 
   useEffect(() => {
-    const cameraIds = channels
-      .filter((ch) => ch.video_url !== null)
-      .map((ch) => ch.camera_id);
-
-    for (const cameraId of cameraIds) {
-      if (fetchedRef.current.has(cameraId)) continue;
-      fetchedRef.current.add(cameraId);
+    const ids = channels
+      .filter((c) => c.video_url !== null)
+      .map((c) => c.camera_id);
+    for (const id of ids) {
+      if (fetched.current.has(id)) continue;
+      fetched.current.add(id);
       try {
-        fetch(`/api/v1/demo/cameras/${cameraId}/overlay?source_ms_start=0&source_ms_end=999999`, {
-          headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
-        })
-          .then((res) => (res.ok ? res.json() : null))
-          .then((overlay: RealtimeOverlay | null) => {
-            if (overlay && overlay.frames) {
-              setOverlaysByCameraId((prev) => ({ ...prev, [cameraId]: overlay }));
+        fetch(
+          `/api/v1/demo/cameras/${id}/overlay?source_ms_start=0&source_ms_end=999999`,
+          {
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              Accept: "application/json",
+            },
+          },
+        )
+          .then((r) => (r.ok ? r.json() : null))
+          .then((ov: RealtimeOverlay | null) => {
+            if (ov && ov.frames) {
+              setOverlays((prev) => ({ ...prev, [id]: ov }));
             }
           })
           .catch(() => {});
       } catch {
-        // Ignore fetch errors in test environments.
+        // ignore
       }
     }
   }, [accessToken, channels]);
 
-  return overlaysByCameraId;
+  return overlays;
 }
 
+// ---------------------------------------------------------------
+// Plain MP4 video (falls back to <video> when `video_url` present)
+// ---------------------------------------------------------------
 function DirectMp4Video({
   videoUrl,
   className,
   onPlaybackStateChange,
-  ...rest
+  muted = true,
+  ariaLabel,
 }: {
   videoUrl: string | null;
   className?: string;
   onPlaybackStateChange?: (state: HlsPlaybackState | null) => void;
-  "aria-label"?: string;
+  muted?: boolean;
+  ariaLabel?: string;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
+  const [src, setSrc] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!videoUrl) {
-      setResolvedSrc(null);
-      return;
-    }
-    // Use the relative path directly so Vite's dev proxy handles it,
-    // avoiding cross-origin issues with <video> range requests.
-    setResolvedSrc(videoUrl);
+    setSrc(videoUrl ?? null);
   }, [videoUrl]);
 
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !resolvedSrc) return;
-
-    const emitState = () => {
+    const v = videoRef.current;
+    if (!v || !src) return;
+    const emit = () => {
       onPlaybackStateChange?.({
-        currentTimeSeconds: video.currentTime,
-        durationSeconds: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null,
-        videoWidth: video.videoWidth > 0 ? video.videoWidth : null,
-        videoHeight: video.videoHeight > 0 ? video.videoHeight : null,
+        currentTimeSeconds: v.currentTime,
+        durationSeconds:
+          Number.isFinite(v.duration) && v.duration > 0 ? v.duration : null,
+        videoWidth: v.videoWidth > 0 ? v.videoWidth : null,
+        videoHeight: v.videoHeight > 0 ? v.videoHeight : null,
       });
     };
-
-    video.addEventListener("timeupdate", emitState);
-    video.addEventListener("loadedmetadata", emitState);
+    v.addEventListener("timeupdate", emit);
+    v.addEventListener("loadedmetadata", emit);
     return () => {
-      video.removeEventListener("timeupdate", emitState);
-      video.removeEventListener("loadedmetadata", emitState);
+      v.removeEventListener("timeupdate", emit);
+      v.removeEventListener("loadedmetadata", emit);
     };
-  }, [resolvedSrc, onPlaybackStateChange]);
+  }, [src, onPlaybackStateChange]);
 
-  if (!resolvedSrc) {
-    return <video ref={videoRef} className={className} aria-label={rest["aria-label"]} />;
+  if (!src) {
+    return <video ref={videoRef} className={className} aria-label={ariaLabel} />;
   }
-
   return (
     <video
       ref={videoRef}
-      aria-label={rest["aria-label"]}
+      aria-label={ariaLabel}
       autoPlay
       className={className}
       loop
-      muted
+      muted={muted}
       playsInline
-      src={resolvedSrc}
+      src={src}
     />
   );
 }
 
+// ---------------------------------------------------------------
+// Channel icon cell (left column)
+// ---------------------------------------------------------------
+type ChannelIconCellProps = {
+  channel: RealtimeChannelSummary;
+  hotkey: string;
+  isActive: boolean;
+  onSelect: (cameraId: number) => void;
+  disabled?: boolean;
+  overlay: RealtimeOverlay | null;
+  mediaDescriptor: RealtimeMediaDescriptor | null;
+  onPlaybackStateChange: (id: number, state: HlsPlaybackState | null) => void;
+  playbackState: HlsPlaybackState | null;
+};
+
+function ChannelIconCell({
+  channel,
+  hotkey,
+  isActive,
+  onSelect,
+  disabled,
+  overlay,
+  mediaDescriptor,
+  onPlaybackStateChange,
+  playbackState,
+}: ChannelIconCellProps) {
+  const streamTone = mapStreamStateToSeg(channel.stream_status);
+  const recTone = mapRecordingHealthToSeg(channel.recording_health);
+  const analTone = mapAnalysisStateToSeg(channel.analysis_state);
+  const frame = pickOverlayFrame(overlay, playbackState, mediaDescriptor);
+
+  return (
+    <button
+      type="button"
+      className={styles.iconCell}
+      data-active={isActive}
+      onClick={() => onSelect(channel.camera_id)}
+      disabled={disabled}
+      title={`${channel.display_name} · ${hotkey}`}
+    >
+      {channel.video_url ? (
+        <DirectMp4Video
+          videoUrl={channel.video_url}
+          className={styles.iconThumb}
+          ariaLabel={`Thumbnail ${channel.display_name}`}
+          onPlaybackStateChange={(s) =>
+            onPlaybackStateChange(channel.camera_id, s)
+          }
+        />
+      ) : (
+        <HlsVideo
+          aria-label={`Thumbnail ${channel.display_name}`}
+          autoPlay
+          className={styles.iconThumb}
+          media={mediaDescriptor}
+          muted
+          onPlaybackStateChange={(s) =>
+            onPlaybackStateChange(channel.camera_id, s)
+          }
+          playsInline
+        />
+      )}
+      {overlay && frame ? (
+        <RealtimeOverlayLayer
+          ariaLabel={`Thumbnail overlay ${channel.display_name}`}
+          className={styles.stripOverlay}
+          frameTimestampMs={parseTimestampMs(frame.absolute_timestamp)}
+          frameWidth={overlay.frame_width ?? playbackState?.videoWidth}
+          frameHeight={overlay.frame_height ?? playbackState?.videoHeight}
+          overlay={overlay}
+        />
+      ) : null}
+
+      <span className={styles.iconKbd}>{hotkey}</span>
+      <span className={styles.iconHealthCluster} aria-hidden>
+        <span className={styles.iconHealthDot} data-tone={streamTone} />
+        <span className={styles.iconHealthDot} data-tone={recTone} />
+        <span className={styles.iconHealthDot} data-tone={analTone} />
+      </span>
+      {channel.alert_count > 0 ? (
+        <span className={styles.iconAlertBadge}>{channel.alert_count}</span>
+      ) : null}
+      <span className={styles.iconName}>{channel.display_name}</span>
+    </button>
+  );
+}
+
+// ---------------------------------------------------------------
+// Page
+// ---------------------------------------------------------------
 export function RealtimePage({ accessToken }: RealtimePageProps) {
-  const [viewportWidth, setViewportWidth] = useState(getViewportWidth());
-  const [isEventDrawerOpen, setIsEventDrawerOpen] = useState(false);
-  const [mediaFailures, setMediaFailures] = useState<Record<string, true>>({});
-  const [playbackStateByCameraId, setPlaybackStateByCameraId] = useState<
-    Record<number, HlsPlaybackState | null>
-  >({});
   const {
     activeCameraId,
     dashboard,
     dashboardError,
-    demoDatasetDiagnostics,
     focusError,
     focusNotice,
     isDashboardLoading,
@@ -461,18 +479,23 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     socketError,
     submitFocusUpdate,
   } = useRealtimeDashboard(accessToken);
-  const isCompactViewport = viewportWidth <= DETAIL_DRAWER_BREAKPOINT_PX;
+
   const channels = dashboard?.channels ?? [];
   const publicationPolicy = dashboard?.publication_policy ?? null;
-  const secondaryChannels = channels.filter(
-    (channel) => channel.camera_id !== activeCameraId,
-  );
-  const liveCameraIds = getPublishedLiveCameraIds(dashboard?.media ?? []);
-  const liveCameraIdSet = new Set(liveCameraIds);
+
+  const liveCameraIds = useMemo(() => {
+    return [
+      ...new Set(
+        (dashboard?.media ?? [])
+          .filter((m) => m.status === "ready")
+          .map((m) => m.camera_id),
+      ),
+    ];
+  }, [dashboard?.media]);
+
   const {
     overlayErrorsByCameraId,
     overlayLoadingByCameraId,
-    overlayWindowEndMsByCameraRef,
     overlaysByCameraId: realtimeOverlaysByCameraId,
   } = useRealtimeOverlayStore({
     accessToken,
@@ -480,867 +503,965 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     liveCameraIds,
     overlayUpdateSignal,
   });
+
   const demoOverlaysByCameraId = useDemoOverlays(accessToken, channels);
-  const overlaysByCameraId = { ...demoOverlaysByCameraId, ...realtimeOverlaysByCameraId };
+  const overlaysByCameraId = useMemo(
+    () => ({ ...demoOverlaysByCameraId, ...realtimeOverlaysByCameraId }),
+    [demoOverlaysByCameraId, realtimeOverlaysByCameraId],
+  );
 
-  useEffect(() => {
-    const handleResize = () => {
-      setViewportWidth(getViewportWidth());
-    };
+  const [playbackStateByCameraId, setPlaybackStateByCameraId] = useState<
+    Record<number, HlsPlaybackState | null>
+  >({});
+  const [isEventDrawerOpen, setIsEventDrawerOpen] = useState(false);
+  const [isOverlayVisible, setIsOverlayVisible] = useState(true);
+  const [isPaused, setIsPaused] = useState(false);
+  const [isMuted, setIsMuted] = useState(true);
+  const [showOverlayDebug, setShowOverlayDebug] = useState(false);
+  const [highlightedTrackId, setHighlightedTrackId] = useState<number | null>(
+    null,
+  );
+  const [focusedEventId, setFocusedEventId] = useState<string | null>(null);
+  const [mediaFailures, setMediaFailures] = useState<Record<string, true>>({});
+  const surfaceRef = useRef<HTMLDivElement>(null);
 
-    handleResize();
-    window.addEventListener("resize", handleResize);
+  const handlePlaybackStateChange = useCallback(
+    (cameraId: number, state: HlsPlaybackState | null) => {
+      setPlaybackStateByCameraId((prev) => {
+        const existing = prev[cameraId] ?? null;
+        if (
+          existing?.currentTimeSeconds === state?.currentTimeSeconds &&
+          existing?.durationSeconds === state?.durationSeconds
+        ) {
+          return prev;
+        }
+        return { ...prev, [cameraId]: state };
+      });
+    },
+    [],
+  );
 
-    return () => {
-      window.removeEventListener("resize", handleResize);
-    };
-  }, []);
+  const handlePromoteCamera = useCallback(
+    (cameraId: number) => {
+      void submitFocusUpdate({
+        auto_follow_enabled: true,
+        camera_id: cameraId,
+        mode: "manual_with_auto_follow",
+      });
+    },
+    [submitFocusUpdate],
+  );
 
-  useEffect(() => {
-    if (!isCompactViewport) {
-      setIsEventDrawerOpen(false);
-    }
-  }, [isCompactViewport]);
-
-  function markMediaFailure(cameraId: number | null, profile: "primary" | "tile") {
-    const key = getMediaFailureKey(cameraId, profile);
-
-    if (key === null) {
-      return;
-    }
-
-    setMediaFailures((currentFailures) => {
-      if (currentFailures[key] === true) {
-        return currentFailures;
-      }
-
-      return {
-        ...currentFailures,
-        [key]: true,
-      };
-    });
-  }
-
-  function clearMediaFailure(cameraId: number | null, profile: "primary" | "tile") {
-    const key = getMediaFailureKey(cameraId, profile);
-
-    if (key === null) {
-      return;
-    }
-
-    setMediaFailures((currentFailures) => {
-      if (currentFailures[key] !== true) {
-        return currentFailures;
-      }
-
-      const nextFailures = { ...currentFailures };
-      delete nextFailures[key];
-      return nextFailures;
-    });
-  }
-
-  function handlePromoteCamera(cameraId: number) {
-    void submitFocusUpdate({
-      auto_follow_enabled: true,
-      camera_id: cameraId,
-      mode: "manual_with_auto_follow",
-    });
-  }
-
-  function handleLockMainChannel() {
-    if (activeCameraId === null) {
-      return;
-    }
-
+  const handleLockMainChannel = useCallback(() => {
+    if (activeCameraId === null) return;
     void submitFocusUpdate({
       auto_follow_enabled: false,
       camera_id: activeCameraId,
       mode: "manual_locked",
     });
-  }
+  }, [activeCameraId, submitFocusUpdate]);
 
-  function handleResumeAutoFollow() {
-    if (activeCameraId === null) {
-      return;
-    }
-
+  const handleResumeAutoFollow = useCallback(() => {
+    if (activeCameraId === null) return;
     void submitFocusUpdate({
       auto_follow_enabled: true,
       mode: "auto_follow",
     });
-  }
+  }, [activeCameraId, submitFocusUpdate]);
 
-  function handleEventFocus(event: RealtimeEvent) {
-    if (event.camera_id === null) {
-      return;
-    }
+  const handleManualFollow = useCallback(() => {
+    if (activeCameraId === null) return;
+    void submitFocusUpdate({
+      auto_follow_enabled: true,
+      camera_id: activeCameraId,
+      mode: "manual_with_auto_follow",
+    });
+  }, [activeCameraId, submitFocusUpdate]);
 
-    if (isFocusUpdating) {
-      return;
-    }
-
-    if (isManualLockActive(dashboard?.focus)) {
-      setFocusNotice(
-        "手动锁定已激活。请先恢复自动跟随，然后再从事件流中聚焦。",
+  const markMediaFailure = useCallback(
+    (cameraId: number | null, profile: "primary" | "tile") => {
+      if (cameraId == null) return;
+      const key = `${cameraId}:${profile}`;
+      setMediaFailures((prev) =>
+        prev[key] ? prev : { ...prev, [key]: true },
       );
-      return;
-    }
+    },
+    [],
+  );
 
-    if (isCompactViewport) {
-      setIsEventDrawerOpen(false);
-    }
+  const clearMediaFailure = useCallback(
+    (cameraId: number | null, profile: "primary" | "tile") => {
+      if (cameraId == null) return;
+      const key = `${cameraId}:${profile}`;
+      setMediaFailures((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    },
+    [],
+  );
 
-    void submitFocusUpdate({
-      auto_follow_enabled: true,
-      camera_id: event.camera_id,
-      mode: "manual_with_auto_follow",
-    });
-  }
+  // ── Keyboard shortcuts ──────────────────────────────────
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const k = e.key.toUpperCase();
 
-  function handleReturnToManualCamera() {
-    const returnCameraId = dashboard?.focus.return_camera_id ?? null;
+      // Channel hotkeys
+      const idx = CHANNEL_HOTKEYS.indexOf(k);
+      if (idx !== -1 && channels[idx]) {
+        e.preventDefault();
+        handlePromoteCamera(channels[idx].camera_id);
+        return;
+      }
 
-    if (returnCameraId === null) {
-      return;
-    }
-
-    void submitFocusUpdate({
-      auto_follow_enabled: true,
-      camera_id: returnCameraId,
-      mode: "manual_with_auto_follow",
-    });
-  }
-
-  const activeChannel = findChannel(channels, activeCameraId);
-  const primaryMedia = findMedia(dashboard?.media ?? [], activeCameraId, "primary");
-  const activeOverlay =
-    activeCameraId === null ? null : overlaysByCameraId[activeCameraId] ?? null;
-  const activePlaybackState =
-    activeCameraId === null ? null : playbackStateByCameraId[activeCameraId] ?? null;
-  const activeOverlayError =
-    activeCameraId === null ? null : overlayErrorsByCameraId[activeCameraId] ?? null;
-  const isActiveOverlayLoading =
-    activeCameraId !== null && overlayLoadingByCameraId[activeCameraId] === true;
-  const latestOverlayFrame = getLatestOverlayFrame(activeOverlay);
-  const focusLabel = getFocusModeLabel(dashboard?.focus);
-  const focusReasonText = getFocusReasonText(dashboard?.focus);
-  const latestTrackCount = latestOverlayFrame?.tracks.length ?? 0;
-  const latestDetectionCount = latestOverlayFrame?.detections.length ?? 0;
-  const latestEventForActiveChannel =
-    dashboard?.events.find((event) => event.camera_id === activeCameraId) ?? null;
-  const returnChannel = findChannel(
+      if (e.key === " ") {
+        e.preventDefault();
+        setIsOverlayVisible((v) => !v);
+        return;
+      }
+      if (k === "F") {
+        e.preventDefault();
+        handleManualFollow();
+        return;
+      }
+      if (k === "L") {
+        e.preventDefault();
+        handleLockMainChannel();
+        return;
+      }
+      if (k === "A") {
+        e.preventDefault();
+        handleResumeAutoFollow();
+        return;
+      }
+      if (k === "B") {
+        e.preventDefault();
+        setIsEventDrawerOpen((v) => !v);
+        return;
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [
     channels,
-    dashboard?.focus.return_camera_id ?? null,
+    handleLockMainChannel,
+    handleManualFollow,
+    handlePromoteCamera,
+    handleResumeAutoFollow,
+  ]);
+
+  // ── Active-channel derived data ─────────────────────────
+  const activeChannel = findChannel(channels, activeCameraId);
+  const primaryMedia = findMedia(
+    dashboard?.media ?? [],
+    activeCameraId,
+    "primary",
   );
-  const activeHistoryHandoffUrl = activeChannel?.history_handoff_url ?? null;
-  const activeDemoDatasetChannel = findDemoDatasetChannel(
-    demoDatasetDiagnostics,
-    activeChannel?.camera_slug,
-  );
-  const activeReplaySourceLabel =
-    activeDemoDatasetChannel === null || demoDatasetDiagnostics === null
-      ? null
-      : `回放数据集 ${demoDatasetDiagnostics.dataset_slug}`;
-  const activeMediaFailureKey = getMediaFailureKey(
-    primaryMedia?.camera_id ?? activeCameraId,
-    primaryMedia?.profile ?? "tile",
-  );
-  const isActiveMediaDegraded =
-    activeMediaFailureKey !== null && mediaFailures[activeMediaFailureKey] === true;
-  const shouldShowReturnToManual =
-    returnChannel !== null &&
-    returnChannel.camera_id !== activeCameraId &&
-    !isManualLockActive(dashboard?.focus);
-  const showPersistentDetailStack = !isCompactViewport;
-  const activeOverlayWindowEndMs =
+  const activeOverlay =
     activeCameraId === null
       ? null
-      : overlayWindowEndMsByCameraRef.current[activeCameraId] ?? null;
-  const activeOverlayStatus: RealtimeOverlayStatus =
-    activeChannel?.overlay_status ?? "no_active_result_version";
-  const activeOverlayStatusReason =
-    activeChannel?.overlay_status_reason ??
-    "当前摄像头未绑定活跃的监控结果。";
-  const hasDemoOverlay = activeCameraId !== null && demoOverlaysByCameraId[activeCameraId] !== undefined;
-  const effectiveActiveOverlay = (activeOverlayStatus === "ready" || hasDemoOverlay) ? activeOverlay : null;
-  const effectiveLatestOverlayFrame = getOverlayFrameForPlayback(
-    effectiveActiveOverlay,
+      : overlaysByCameraId[activeCameraId] ?? null;
+  const activePlaybackState =
+    activeCameraId === null
+      ? null
+      : playbackStateByCameraId[activeCameraId] ?? null;
+
+  const activeOverlayError =
+    activeCameraId === null
+      ? null
+      : overlayErrorsByCameraId[activeCameraId] ?? null;
+  const activeOverlayStatus = activeChannel?.overlay_status ?? "no_active_result_version";
+  const hasDemoOverlay =
+    activeCameraId !== null &&
+    demoOverlaysByCameraId[activeCameraId] !== undefined;
+  const effectiveOverlay =
+    activeOverlayStatus === "ready" || hasDemoOverlay ? activeOverlay : null;
+  const effectiveFrame = pickOverlayFrame(
+    effectiveOverlay,
     activePlaybackState,
     primaryMedia,
   );
-  const effectiveLatestTrackCount = effectiveLatestOverlayFrame?.tracks.length ?? 0;
-  const effectiveLatestDetectionCount = effectiveLatestOverlayFrame?.detections.length ?? 0;
 
-  function handlePlaybackStateChange(cameraId: number, playbackState: HlsPlaybackState | null) {
-    setPlaybackStateByCameraId((currentState) => {
-      const existingState = currentState[cameraId] ?? null;
+  const effectiveTrackCount = effectiveFrame?.tracks.length ?? 0;
+  const effectiveDetectionCount = effectiveFrame?.detections.length ?? 0;
+  const eventCount = activeChannel?.latest_event_count ?? 0;
+  const alignmentWarnings = effectiveOverlay?.alignment_warning_count_total ?? 0;
 
-      if (
-        existingState?.currentTimeSeconds === playbackState?.currentTimeSeconds &&
-        existingState?.durationSeconds === playbackState?.durationSeconds
-      ) {
-        return currentState;
-      }
+  const activeKey =
+    activeMediaFailureKey(primaryMedia, activeCameraId) ?? "";
+  const isActiveMediaDegraded =
+    activeKey !== "" && mediaFailures[activeKey] === true;
 
-      return {
-        ...currentState,
-        [cameraId]: playbackState,
+  // Border tone of video surface
+  const borderTone = surfaceBorderTone({
+    isStale: isStaleSurfaceVisible,
+    isDegraded: isActiveMediaDegraded || activeChannel?.analysis_state === "video_only_degraded",
+    analysisState: activeChannel?.analysis_state ?? null,
+    alertCount: activeChannel?.alert_count ?? 0,
+  });
+
+  // ── Status tag (top-left of video) ──────────────────────
+  let statusTag: {
+    tone: "success" | "warning" | "danger" | "info" | "muted";
+    label: string;
+    tooltip: string;
+  } | null = null;
+  if (activeChannel) {
+    if (activeChannel.analysis_state === "video_only_degraded") {
+      statusTag = {
+        tone: "warning",
+        label: "仅视频",
+        tooltip: activeChannel.overlay_status_reason ?? "仅视频播放降级",
       };
-    });
+    } else if (activeChannel.analysis_state === "starting_analysis") {
+      statusTag = {
+        tone: "info",
+        label: "启动中",
+        tooltip: activeChannel.overlay_status_reason ?? "分析启动中",
+      };
+    } else if (isActiveMediaDegraded) {
+      statusTag = {
+        tone: "danger",
+        label: "播放降级",
+        tooltip: "当前通道播放降级，其他通道仍在直播",
+      };
+    } else if (activeOverlayError) {
+      statusTag = {
+        tone: "warning",
+        label: "叠加延迟",
+        tooltip: `刷新叠加层失败：${activeOverlayError}`,
+      };
+    } else if (activeOverlayStatus !== "ready" && !hasDemoOverlay) {
+      statusTag = {
+        tone: "muted",
+        label: "无叠加",
+        tooltip: activeChannel.overlay_status_reason ?? "当前没有叠加层数据",
+      };
+    }
   }
 
-  function renderDetailStack(
-    sectionId: string,
-    className?: string,
-    containerId?: string,
-  ) {
+  // ── Feed timeline option (24h event density by minute) ──
+  const events = dashboard?.events ?? [];
+  const timelineOption = useMemo(() => buildTimelineOption(events), [events]);
+
+  // ── Empty state ─────────────────────────────────────────
+  if (!isDashboardLoading && channels.length === 0) {
     return (
-      <section
-        id={containerId}
-        aria-labelledby={sectionId}
-        className={className ?? "realtime-dashboard__detail"}
-      >
-        <div className="realtime-section-header">
-          <div>
-            <p className="page__eyebrow">综合事件流</p>
-            <h3 className="realtime-section-title" id={sectionId}>
-              实时事件与详情面板
-            </h3>
-          </div>
-        </div>
-
-        <div className="detail-stack">
-          {focusNotice === null ? null : (
-            <p className="detail-stack__notice" role="status">
-              {focusNotice}
-            </p>
-          )}
-
-          <section className="detail-stack__panel">
-            <h4 className="detail-stack__title">实时事件流</h4>
-            <ol className="event-feed">
-              {(dashboard?.events ?? []).map((event) => {
-                const eventChannel = findChannel(channels, event.camera_id);
-
-                return (
-                  <li key={event.event_id}>
-                    {event.camera_id === null ? (
-                      <article className="event-feed__item">
-                        <div className="event-feed__heading">
-                          <span className="event-feed__severity">{event.severity}</span>
-                          <span className="event-feed__source">{event.source_kind}</span>
-                        </div>
-                        <p className="event-feed__title">{event.title}</p>
-                        {event.detail === null ? null : (
-                          <p className="event-feed__detail">{event.detail}</p>
-                        )}
-                        <p className="event-feed__meta">
-                          {formatTimestamp(event.occurred_at)}
-                        </p>
-                      </article>
-                    ) : (
-                      <button
-                        className="event-feed__button"
-                        disabled={isFocusUpdating}
-                        onClick={() => {
-                          handleEventFocus(event);
-                        }}
-                        type="button"
-                      >
-                        <article className="event-feed__item">
-                          <div className="event-feed__heading">
-                            <span className="event-feed__severity">{event.severity}</span>
-                            <span className="event-feed__source">{event.source_kind}</span>
-                            {event.focus_recommended ? (
-                              <span className="event-feed__focus-hint">
-                                聚焦建议
-                              </span>
-                            ) : null}
-                          </div>
-                          <p className="event-feed__title">{event.title}</p>
-                          {event.detail === null ? null : (
-                            <p className="event-feed__detail">{event.detail}</p>
-                          )}
-                          <p className="event-feed__meta">
-                            {eventChannel?.display_name ?? "通道不可用"} ·{" "}
-                            {formatTimestamp(event.occurred_at)}
-                          </p>
-                        </article>
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
-            </ol>
-          </section>
-
-          <section className="detail-stack__panel">
-            <div className="detail-stack__panel-header">
-              <h4 className="detail-stack__title">已选通道详情</h4>
-              {activeHistoryHandoffUrl === null ? null : (
-                <a
-                  className="session-button session-button--secondary detail-stack__history-link"
-                  href={activeHistoryHandoffUrl}
-                >
-                  查看历史
-                </a>
-              )}
-            </div>
-            <dl className="detail-stack__summary">
-              <div>
-                <dt>通道</dt>
-                <dd>{activeChannel?.display_name ?? "不可用"}</dd>
-              </div>
-              <div>
-                <dt>流</dt>
-                <dd>{formatStatusValue(activeChannel?.stream_status)}</dd>
-              </div>
-              <div>
-                <dt>录制</dt>
-                <dd>{formatStatusValue(activeChannel?.recording_health)}</dd>
-              </div>
-              <div>
-                <dt>新鲜度</dt>
-                <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
-              </div>
-              {activeReplaySourceLabel === null ? null : (
-                <div>
-                  <dt>结果来源</dt>
-                  <dd>{activeReplaySourceLabel}</dd>
-                </div>
-              )}
-              <div>
-                <dt>分析</dt>
-                <dd>{formatAnalysisStateLabel(activeChannel?.analysis_state)}</dd>
-              </div>
-              <div>
-                <dt>叠加层</dt>
-                <dd>{formatStatusValue(activeOverlayStatus)}</dd>
-              </div>
-              <div>
-                <dt>最新叠加帧</dt>
-                <dd>{formatTimestamp(effectiveLatestOverlayFrame?.absolute_timestamp)}</dd>
-              </div>
-              <div>
-                <dt>聚焦原因</dt>
-                <dd>{focusReasonText}</dd>
-              </div>
-            </dl>
-
-            {latestEventForActiveChannel === null ? null : (
-              <div className="detail-stack__incident">
-                <p className="detail-stack__incident-label">活跃事件</p>
-                <p className="detail-stack__incident-title">
-                  {latestEventForActiveChannel.title}
-                </p>
-                {latestEventForActiveChannel.detail === null ? null : (
-                  <p className="detail-stack__incident-copy">
-                    {latestEventForActiveChannel.detail}
-                  </p>
-                )}
-              </div>
-            )}
-          </section>
+      <section className={styles.page}>
+        <PageHeader
+          eyebrow="实时监控"
+          title="监控中心"
+          description="14 路实时分析"
+        />
+        <div className={styles.empty}>
+          <EmptyState
+            icon={<Video size={32} strokeWidth={1.5} />}
+            title="暂无可用通道"
+            hint="前往设备页启用摄像头后返回此处"
+          />
         </div>
       </section>
     );
   }
 
+  // ── Render ──────────────────────────────────────────────
   return (
-    <section className="page page--realtime">
-      <div className="page__lead">
-        <div>
-          <p className="page__eyebrow">实时监控仪表盘</p>
-          <h2 className="page__title">监控中心</h2>
+    <section className={styles.page}>
+      <PageHeader
+        eyebrow="实时监控"
+        title="监控中心"
+        actions={
+          <div style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
+            <PolicyShield policy={mapPolicy(publicationPolicy)} />
+            <StatusDot
+              tone={isSocketStale ? "warning" : "success"}
+              size="sm"
+              label={isSocketStale ? "连接过期" : "连接正常"}
+            />
+          </div>
+        }
+      />
+
+      {dashboardError ? (
+        <div className={styles.alertBanner} role="alert">
+          加载失败：{dashboardError}
         </div>
-        <div className="realtime-page__lead-actions">
-          <span className="realtime-badge">
-            {`发布策略：${formatPublicationPolicyLabel(publicationPolicy)}`}
-          </span>
-          {isCompactViewport ? (
-            <button
-              aria-controls="realtime-detail-drawer"
-              aria-expanded={isEventDrawerOpen}
-              className="session-button session-button--secondary"
-              onClick={() => {
-                setIsEventDrawerOpen((currentValue) => !currentValue);
-              }}
-              type="button"
-            >
-              {isEventDrawerOpen ? "关闭事件流" : "打开事件流"}
-            </button>
-          ) : null}
-          <code className="page__route">/realtime</code>
+      ) : null}
+      {socketError ? (
+        <div className={styles.alertBanner} role="alert">
+          实时连接已断开：{socketError}
         </div>
-      </div>
-
-      <p className="page__description">
-        主分析通道、操作员聚焦控制与实时事件流。
-      </p>
-
-      {dashboardError === null ? null : (
-        <p role="alert">加载监控中心快照失败：{dashboardError}</p>
-      )}
-
-      {focusError === null ? null : (
-        <p role="alert">更新聚焦控制失败：{focusError}</p>
-      )}
-
-      {socketError === null ? null : (
-        <p role="alert">实时连接已断开：{socketError}</p>
-      )}
-
-      {isDashboardLoading && dashboard === null ? (
-        <p>正在加载监控中心快照...</p>
+      ) : null}
+      {focusError ? (
+        <div className={styles.alertBanner} role="alert">
+          聚焦更新失败：{focusError}
+        </div>
       ) : null}
 
-      {!isDashboardLoading && channels.length === 0 ? (
-        <p>实时监控中心暂无可用通道。</p>
-      ) : null}
+      <div className={styles.grid}>
+        {/* ── Left: channel icon grid ── */}
+        <div
+          className={styles.icons}
+          role="region"
+          aria-label="Channel icon grid"
+        >
+          {channels.map((channel, index) => {
+            const hotkey = CHANNEL_HOTKEYS[index] ?? "";
+            const isActive = channel.camera_id === activeCameraId;
+            const tileMedia = findMedia(
+              dashboard?.media ?? [],
+              channel.camera_id,
+              "tile",
+            );
+            const primaryM = findMedia(
+              dashboard?.media ?? [],
+              channel.camera_id,
+              "primary",
+            );
+            const mediaDescriptor = isActive ? primaryM : tileMedia;
+            const channelOverlay =
+              overlaysByCameraId[channel.camera_id] ?? null;
+            const playback =
+              playbackStateByCameraId[channel.camera_id] ?? null;
+            return (
+              <ChannelIconCell
+                key={channel.camera_id}
+                channel={channel}
+                hotkey={hotkey}
+                isActive={isActive}
+                onSelect={handlePromoteCamera}
+                disabled={isFocusUpdating}
+                overlay={channelOverlay}
+                mediaDescriptor={mediaDescriptor}
+                onPlaybackStateChange={handlePlaybackStateChange}
+                playbackState={playback}
+              />
+            );
+          })}
+        </div>
 
-      {channels.length > 0 ? (
-        <div className="realtime-dashboard">
-          <section
-            aria-labelledby="device-state-rail-heading"
-            className="realtime-dashboard__rail"
-          >
-            <div className="realtime-section-header">
-              <div>
-                <p className="page__eyebrow">通道状态</p>
-                <h3 className="realtime-section-title" id="device-state-rail-heading">
-                  设备状态栏
-                </h3>
-              </div>
-              <span className="realtime-badge">
-                {isSocketStale ? "连接过期" : "连接正常"}
-              </span>
-            </div>
+        {/* ── Center: primary stage ── */}
+        <div
+          className={styles.stage}
+          role="region"
+          aria-label="Primary analysis stage"
+        >
+          {/* header */}
+          <div className={styles.stageHeader}>
+            <span className={styles.stageHeaderName}>
+              {activeChannel?.display_name ?? "—"}
+            </span>
+            <span className={styles.stageHeaderMid}>
+              <FocusModePill mode={mapFocusMode(dashboard?.focus)} compact />
+              <HealthTrafficLight
+                stream={mapStreamStateToSeg(activeChannel?.stream_status)}
+                recording={mapRecordingHealthToSeg(activeChannel?.recording_health)}
+                analysis={mapAnalysisStateToSeg(activeChannel?.analysis_state)}
+              />
+            </span>
 
-            <ul className="channel-rail" role="list">
-              {channels.map((channel) => {
-                const isActiveChannel = channel.camera_id === activeCameraId;
-
-                return (
-                  <li key={channel.camera_id}>
-                    <article
-                      className={
-                        isActiveChannel
-                          ? "channel-rail__item channel-rail__item--active"
-                          : "channel-rail__item"
-                      }
-                    >
-                      <div className="channel-rail__heading">
-                        <div>
-                          <p className="channel-rail__name">{channel.display_name}</p>
-                          <p className="channel-rail__meta">
-                            会话 {channel.active_stream_session_id ?? "offline"}
-                          </p>
-                        </div>
-                        <span className="channel-rail__alerts">
-                          {channel.alert_count} 告警
-                        </span>
-                      </div>
-
-                      <dl className="channel-rail__status-grid">
-                        <div>
-                          <dt>流</dt>
-                          <dd>{formatStatusValue(channel.stream_status)}</dd>
-                        </div>
-                        <div>
-                          <dt>录制</dt>
-                          <dd>{formatStatusValue(channel.recording_health)}</dd>
-                        </div>
-                        <div>
-                          <dt>新鲜度</dt>
-                          <dd>{formatStatusValue(channel.result_freshness)}</dd>
-                        </div>
-                      </dl>
-
-                      {channel.latest_error === null ? null : (
-                        <p className="channel-rail__error">{channel.latest_error}</p>
-                      )}
-
-                      {!isActiveChannel ? (
-                        <div className="channel-rail__actions">
-                          <button
-                            className="session-button session-button--secondary channel-rail__focus-button"
-                            disabled={isFocusUpdating}
-                            onClick={() => {
-                              handlePromoteCamera(channel.camera_id);
-                            }}
-                            type="button"
-                          >
-                            {`聚焦 ${channel.display_name}`}
-                          </button>
-                        </div>
-                      ) : null}
-                    </article>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-
-          <section
-            aria-labelledby="main-analysis-workspace-heading"
-            className="realtime-dashboard__workspace"
-          >
-            <div className="realtime-section-header">
-              <div>
-                <p className="page__eyebrow">操作员聚焦</p>
-                <h3
-                  className="realtime-section-title"
-                  id="main-analysis-workspace-heading"
+            {/* focus-mode trio (icon-only) */}
+            <span className={styles.iconBtnRow}>
+              <Tooltip label="手动锁定 (L)">
+                <button
+                  type="button"
+                  className={styles.iconBtn}
+                  data-active={dashboard?.focus.mode === "manual_locked"}
+                  onClick={handleLockMainChannel}
+                  disabled={activeCameraId === null || isFocusUpdating}
+                  aria-label="手动锁定"
                 >
-                  主分析工作区
-                </h3>
-              </div>
+                  <Lock size={14} strokeWidth={2} />
+                </button>
+              </Tooltip>
+              <Tooltip label="手动聚焦 · 自动跟随 (F)">
+                <button
+                  type="button"
+                  className={styles.iconBtn}
+                  data-active={
+                    dashboard?.focus.mode === "manual_with_auto_follow"
+                  }
+                  onClick={handleManualFollow}
+                  disabled={activeCameraId === null || isFocusUpdating}
+                  aria-label="手动跟随"
+                >
+                  <Target size={14} strokeWidth={2} />
+                </button>
+              </Tooltip>
+              <Tooltip label="自动跟随 (A)">
+                <button
+                  type="button"
+                  className={styles.iconBtn}
+                  data-active={dashboard?.focus.mode === "auto_follow"}
+                  onClick={handleResumeAutoFollow}
+                  disabled={activeCameraId === null || isFocusUpdating}
+                  aria-label="自动跟随"
+                >
+                  <Repeat size={14} strokeWidth={2} />
+                </button>
+              </Tooltip>
+            </span>
 
-              <div className="focus-controls">
-                <span className="focus-pill">{focusLabel}</span>
-                <span className="focus-reason">{focusReasonText}</span>
-                {shouldShowReturnToManual ? (
-                  <button
-                    className="session-button session-button--secondary"
-                    disabled={isFocusUpdating}
-                    onClick={handleReturnToManualCamera}
-                    type="button"
-                  >
-                    返回 {returnChannel.display_name}
-                  </button>
-                ) : null}
-                {isManualLockActive(dashboard?.focus) ? (
-                  <button
-                    className="session-button"
-                    disabled={isFocusUpdating}
-                    onClick={handleResumeAutoFollow}
-                    type="button"
-                  >
-                    恢复自动跟随
-                  </button>
-                ) : (
-                  <button
-                    className="session-button"
-                    disabled={activeCameraId === null || isFocusUpdating}
-                    onClick={handleLockMainChannel}
-                    type="button"
-                  >
-                    锁定主通道
-                  </button>
-                )}
-              </div>
-            </div>
+            {/* right: pause/debug/mute/fullscreen */}
+            <span className={styles.stageHeaderActions}>
+              <Tooltip label={isPaused ? "继续" : "暂停"}>
+                <button
+                  type="button"
+                  className={styles.iconBtn}
+                  onClick={() => setIsPaused((v) => !v)}
+                  aria-label={isPaused ? "继续播放" : "暂停播放"}
+                >
+                  {isPaused ? (
+                    <Play size={14} strokeWidth={2} />
+                  ) : (
+                    <Pause size={14} strokeWidth={2} />
+                  )}
+                </button>
+              </Tooltip>
+              <Tooltip label="叠加调试">
+                <button
+                  type="button"
+                  className={styles.iconBtn}
+                  data-active={showOverlayDebug}
+                  onClick={() => setShowOverlayDebug((v) => !v)}
+                  aria-label="叠加调试"
+                >
+                  <Square size={14} strokeWidth={2} />
+                </button>
+              </Tooltip>
+              <Tooltip label={isMuted ? "取消静音" : "静音"}>
+                <button
+                  type="button"
+                  className={styles.iconBtn}
+                  onClick={() => setIsMuted((v) => !v)}
+                  aria-label={isMuted ? "取消静音" : "静音"}
+                >
+                  {isMuted ? (
+                    <VolumeX size={14} strokeWidth={2} />
+                  ) : (
+                    <Volume2 size={14} strokeWidth={2} />
+                  )}
+                </button>
+              </Tooltip>
+              <Tooltip label="全屏">
+                <button
+                  type="button"
+                  className={styles.iconBtn}
+                  onClick={() => {
+                    const el = surfaceRef.current;
+                    if (el && document.fullscreenEnabled) {
+                      void el.requestFullscreen?.();
+                    }
+                  }}
+                  aria-label="全屏"
+                >
+                  <Expand size={14} strokeWidth={2} />
+                </button>
+              </Tooltip>
+            </span>
+          </div>
 
-            {isStaleSurfaceVisible && dashboard !== null ? (
-              <div className="realtime-stale-banner" role="status">
-                <p className="realtime-stale-banner__eyebrow">快照保持</p>
-                <p className="realtime-stale-banner__copy">
-                  实时数据流重新连接中，正在展示最近一次同步快照。
-                </p>
-              </div>
+          {/* video surface */}
+          <div
+            ref={surfaceRef}
+            className={styles.surface}
+            data-tone={borderTone}
+          >
+            {activeChannel?.video_url ? (
+              <DirectMp4Video
+                ariaLabel="Primary analysis video"
+                className={styles.video}
+                videoUrl={activeChannel.video_url}
+                muted={isMuted}
+                onPlaybackStateChange={(s) => {
+                  if (activeCameraId === null) return;
+                  handlePlaybackStateChange(activeCameraId, s);
+                }}
+              />
+            ) : (
+              <HlsVideo
+                aria-label="Primary analysis video"
+                autoPlay
+                className={styles.video}
+                media={primaryMedia}
+                muted={isMuted}
+                onPlaybackStateChange={(s) => {
+                  if (activeCameraId === null) return;
+                  handlePlaybackStateChange(activeCameraId, s);
+                }}
+                onError={() => {
+                  markMediaFailure(
+                    primaryMedia?.camera_id ?? activeCameraId,
+                    primaryMedia?.profile ?? "tile",
+                  );
+                }}
+                onLoadedData={() => {
+                  clearMediaFailure(
+                    primaryMedia?.camera_id ?? activeCameraId,
+                    primaryMedia?.profile ?? "tile",
+                  );
+                }}
+                playsInline
+              />
+            )}
+            {isOverlayVisible && effectiveOverlay ? (
+              <RealtimeOverlayLayer
+                ariaLabel="Primary overlay layer"
+                className={styles.overlay}
+                frameTimestampMs={
+                  effectiveFrame
+                    ? parseTimestampMs(effectiveFrame.absolute_timestamp)
+                    : null
+                }
+                frameWidth={
+                  effectiveOverlay.frame_width ??
+                  activePlaybackState?.videoWidth
+                }
+                frameHeight={
+                  effectiveOverlay.frame_height ??
+                  activePlaybackState?.videoHeight
+                }
+                overlay={effectiveOverlay}
+              />
             ) : null}
 
-            <article className="primary-stage">
-              <div className="primary-stage__header">
-                <div>
-                  <p className="primary-stage__eyebrow">主分析通道</p>
-                  <h4 className="primary-stage__title">
-                    {activeChannel?.display_name ?? "等待通道聚焦"}
-                  </h4>
-                </div>
+            {statusTag ? (
+              <Tooltip label={statusTag.tooltip}>
+                <span className={styles.surfaceStatusTag}>
+                  <StatusDot tone={statusTag.tone} size="sm" />
+                  {statusTag.label}
+                </span>
+              </Tooltip>
+            ) : null}
 
-                <dl className="primary-stage__metrics">
-                  <div>
-                    <dt>录制</dt>
-                    <dd>{formatStatusValue(activeChannel?.recording_health)}</dd>
-                  </div>
-                  <div>
-                    <dt>新鲜度</dt>
-                    <dd>{formatStatusValue(activeChannel?.result_freshness)}</dd>
-                  </div>
-                  <div>
-                    <dt>轨迹数</dt>
-                    <dd>{effectiveLatestTrackCount}</dd>
-                  </div>
-                </dl>
-              </div>
+            {activeChannel == null ? (
+              <div className={styles.surfaceEmpty}>等待通道聚焦</div>
+            ) : null}
+          </div>
 
-              <div className="primary-stage__surface">
-                {activeChannel?.video_url ? (
-                  <DirectMp4Video
-                    aria-label="Primary analysis video"
-                    className="primary-stage__video"
-                    videoUrl={activeChannel.video_url}
-                    onPlaybackStateChange={(playbackState) => {
-                      if (activeCameraId === null) {
-                        return;
-                      }
-                      handlePlaybackStateChange(activeCameraId, playbackState);
-                    }}
-                  />
-                ) : (
-                  <HlsVideo
-                    aria-label="Primary analysis video"
-                    autoPlay
-                    className="primary-stage__video"
-                    media={primaryMedia}
-                    muted
-                    onPlaybackStateChange={(playbackState) => {
-                      if (activeCameraId === null) {
-                        return;
-                      }
-                      handlePlaybackStateChange(activeCameraId, playbackState);
-                    }}
-                    onError={() => {
-                      markMediaFailure(
-                        primaryMedia?.camera_id ?? activeCameraId,
-                        primaryMedia?.profile ?? "tile",
-                      );
-                    }}
-                    onLoadedData={() => {
-                      clearMediaFailure(
-                        primaryMedia?.camera_id ?? activeCameraId,
-                        primaryMedia?.profile ?? "tile",
-                      );
-                    }}
-                    playsInline
-                  />
-                )}
-                {effectiveActiveOverlay === null ? null : (
-                  <RealtimeOverlayLayer
-                    ariaLabel="主叠加层"
-                    className="primary-stage__overlay"
-                    frameTimestampMs={getOverlayFrameTimestampMsForPlayback(
-                      effectiveActiveOverlay,
-                      activePlaybackState,
-                      primaryMedia,
-                    )}
-                    frameWidth={effectiveActiveOverlay.frame_width ?? activePlaybackState?.videoWidth}
-                    frameHeight={effectiveActiveOverlay.frame_height ?? activePlaybackState?.videoHeight}
-                    overlay={effectiveActiveOverlay}
-                  />
-                )}
+          {/* HUD */}
+          <div className={styles.hud}>
+            <Tooltip label="检测数">
+              <span className={styles.hudItem}>
+                <Donut
+                  size={24}
+                  thickness={3}
+                  value={Math.min(effectiveDetectionCount / 20, 1)}
+                />
+                <span className={styles.hudItemValue}>
+                  {effectiveDetectionCount}
+                </span>
+                <span>检</span>
+              </span>
+            </Tooltip>
+            <Tooltip label="轨迹数">
+              <span className={styles.hudItem}>
+                <Donut
+                  size={24}
+                  thickness={3}
+                  value={Math.min(effectiveTrackCount / 20, 1)}
+                  color="var(--c-chart-3)"
+                />
+                <span className={styles.hudItemValue}>
+                  {effectiveTrackCount}
+                </span>
+                <span>轨</span>
+              </span>
+            </Tooltip>
+            <Tooltip label="事件数">
+              <span className={styles.hudItem}>
+                <Donut
+                  size={24}
+                  thickness={3}
+                  value={Math.min(eventCount / 10, 1)}
+                  color="var(--c-chart-4)"
+                />
+                <span className={styles.hudItemValue}>{eventCount}</span>
+                <span>事</span>
+              </span>
+            </Tooltip>
+            <Tooltip label="对齐警告">
+              <span className={styles.hudItem}>
+                <Donut
+                  size={24}
+                  thickness={3}
+                  value={Math.min(alignmentWarnings / 10, 1)}
+                  color="var(--c-chart-5)"
+                />
+                <span className={styles.hudItemValue}>
+                  {alignmentWarnings}
+                </span>
+                <span>警</span>
+              </span>
+            </Tooltip>
+            <PhaseBar
+              overlay={effectiveOverlay}
+              playbackState={activePlaybackState}
+              media={primaryMedia}
+            />
+          </div>
 
-                <div className="primary-stage__hud">
-                  <div>
-                    <p className="primary-stage__hud-label">叠加窗口</p>
-                    <p className="primary-stage__hud-value">
-                      {dashboard === null
-                        ? "同步中"
-                        : formatTimestamp(
-                            new Date(
-                              activeOverlayWindowEndMs === null
-                                ? Date.now()
-                                : activeOverlayWindowEndMs,
-                            ).toISOString(),
-                          )}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="primary-stage__hud-label">检测数</p>
-                    <p className="primary-stage__hud-value">{effectiveLatestDetectionCount}</p>
-                  </div>
-                  <div>
-                    <p className="primary-stage__hud-label">轨迹数</p>
-                    <p className="primary-stage__hud-value">{effectiveLatestTrackCount}</p>
-                  </div>
-                  <div>
-                    <p className="primary-stage__hud-label">事件数</p>
-                    <p className="primary-stage__hud-value">{activeChannel?.latest_event_count ?? 0}</p>
-                  </div>
-                  <div>
-                    <p className="primary-stage__hud-label">对齐警告</p>
-                    <p className="primary-stage__hud-value">
-                      {effectiveActiveOverlay?.alignment_warning_count_total ?? 0}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {activeOverlayStatus !== "ready" ? (
-                <p
-                  className="primary-stage__status"
-                  role={activeOverlayStatus === "analysis_failed" ? "alert" : "status"}
-                >
-                  {activeOverlayStatusReason}
-                </p>
-              ) : null}
-
-              {activeOverlayError === null ? null : (
-                <p className="primary-stage__status" role="alert">
-                  刷新叠加层失败：{activeOverlayError}
-                </p>
-              )}
-
-              {isActiveMediaDegraded ? (
-                <p className="primary-stage__status" role="status">
-                  当前通道播放降级，其他通道仍在正常直播。
-                </p>
-              ) : null}
-
-              {isActiveOverlayLoading ? (
-                <p className="primary-stage__status">正在刷新叠加层摘要...</p>
-              ) : null}
-            </article>
-
-            <div className="secondary-strip">
-              {secondaryChannels.map((channel, secondaryIndex) => {
-                const secondaryMedia = findMedia(
+          {/* Secondary strip */}
+          <div className={styles.strip}>
+            {channels
+              .filter((c) => c.camera_id !== activeCameraId)
+              .map((channel) => {
+                const tileMedia = findMedia(
                   dashboard?.media ?? [],
                   channel.camera_id,
                   "tile",
                 );
-                const hasDirectVideo = !!channel.video_url;
-                const isSecondaryTileLive = hasDirectVideo || isPublishedMediaDescriptor(secondaryMedia);
-                const secondaryMediaStatusText = getSecondaryMediaStatusText(
-                  secondaryMedia,
-                  publicationPolicy,
-                );
-                const tileMediaFailureKey = getMediaFailureKey(channel.camera_id, "tile");
-                const isTileMediaDegraded =
-                  isSecondaryTileLive &&
-                  tileMediaFailureKey !== null &&
-                  mediaFailures[tileMediaFailureKey] === true;
-                const isSecondaryOverlayReady = channel.overlay_status === "ready";
-                const hasDemoSecondaryOverlay = demoOverlaysByCameraId[channel.camera_id] !== undefined;
-                const secondaryOverlay =
+                const hasDirect = !!channel.video_url;
+                const isTileLive = hasDirect || tileMedia?.status === "ready";
+                const tileKey = `${channel.camera_id}:tile`;
+                const isTileDegraded =
+                  isTileLive && mediaFailures[tileKey] === true;
+                const isReady = channel.overlay_status === "ready";
+                const hasDemo =
+                  demoOverlaysByCameraId[channel.camera_id] !== undefined;
+                const overlay =
                   overlaysByCameraId[channel.camera_id] ?? null;
-                const effectiveSecondaryOverlay =
-                  (isSecondaryOverlayReady || hasDemoSecondaryOverlay) ? secondaryOverlay : null;
-                const hasOverlayData = isSecondaryOverlayReady || hasDemoSecondaryOverlay;
-                const latestTrackSummary = formatSummaryCount(
-                  hasOverlayData ? channel.latest_track_count : 0,
-                  "轨迹",
-                  "轨迹",
+                const effOverlay = isReady || hasDemo ? overlay : null;
+                const effFrame = pickOverlayFrame(
+                  effOverlay,
+                  playbackStateByCameraId[channel.camera_id] ?? null,
+                  tileMedia,
                 );
-                const latestDetectionSummary = formatSummaryCount(
-                  hasOverlayData ? channel.latest_detection_count : 0,
-                  "检测",
-                  "检测",
-                );
-                const latestEventSummary = formatSummaryCount(
-                  channel.latest_event_count,
-                  "事件",
-                  "事件",
-                );
+
+                const streamTone = mapStreamStateToSeg(channel.stream_status);
+                const recTone = mapRecordingHealthToSeg(channel.recording_health);
+                const analTone = mapAnalysisStateToSeg(channel.analysis_state);
 
                 return (
                   <button
                     key={channel.camera_id}
-                    aria-label={`切换 ${channel.display_name} 为主分析通道`}
-                    className="secondary-tile"
-                    disabled={isFocusUpdating}
-                    onClick={() => {
-                      handlePromoteCamera(channel.camera_id);
-                    }}
                     type="button"
+                    aria-label={`Promote ${channel.display_name}`}
+                    className={styles.stripTile}
+                    disabled={isFocusUpdating}
+                    onClick={() => handlePromoteCamera(channel.camera_id)}
+                    data-tone={isTileDegraded ? "danger" : undefined}
                   >
-                    <div
-                      className="secondary-tile__media"
-                      style={{ position: "relative" }}
-                    >
-                      {channel.video_url ? (
-                        <DirectMp4Video
-                          aria-label={`Secondary channel video ${channel.display_name}`}
-                          className="secondary-tile__video"
-                          videoUrl={channel.video_url}
-                          onPlaybackStateChange={(playbackState) => {
-                            handlePlaybackStateChange(channel.camera_id, playbackState);
-                          }}
-                        />
-                      ) : (
-                        <HlsVideo
-                          aria-label={`Secondary channel video ${channel.display_name}`}
-                          autoPlay
-                          className="secondary-tile__video"
-                          enabled={isSecondaryTileLive}
-                          media={secondaryMedia}
-                          muted
-                          onPlaybackStateChange={(playbackState) => {
-                            handlePlaybackStateChange(channel.camera_id, playbackState);
-                          }}
-                          onError={() => {
-                            markMediaFailure(channel.camera_id, "tile");
-                          }}
-                          onLoadedData={() => {
-                            clearMediaFailure(channel.camera_id, "tile");
-                          }}
-                          playsInline
-                        />
-                      )}
-                      {effectiveSecondaryOverlay === null ? null : (
-                        <RealtimeOverlayLayer
-                          ariaLabel={`Secondary overlay layer ${channel.display_name}`}
-                          className="primary-stage__overlay"
-                          frameTimestampMs={getOverlayFrameTimestampMsForPlayback(
-                            effectiveSecondaryOverlay,
-                            playbackStateByCameraId[channel.camera_id] ?? null,
-                            secondaryMedia,
-                          )}
-                          frameWidth={effectiveSecondaryOverlay.frame_width ?? (playbackStateByCameraId[channel.camera_id] ?? null)?.videoWidth}
-                          frameHeight={effectiveSecondaryOverlay.frame_height ?? (playbackStateByCameraId[channel.camera_id] ?? null)?.videoHeight}
-                          overlay={effectiveSecondaryOverlay}
-                        />
-                      )}
-                    </div>
-                    <div className="secondary-tile__copy">
-                      <span className="secondary-tile__title">
-                        {channel.display_name}
+                    {channel.video_url ? (
+                      <DirectMp4Video
+                        ariaLabel={`Secondary channel video ${channel.display_name}`}
+                        className={styles.stripVideo}
+                        videoUrl={channel.video_url}
+                        onPlaybackStateChange={(s) =>
+                          handlePlaybackStateChange(channel.camera_id, s)
+                        }
+                      />
+                    ) : (
+                      <HlsVideo
+                        aria-label={`Secondary channel video ${channel.display_name}`}
+                        autoPlay
+                        className={styles.stripVideo}
+                        enabled={isTileLive}
+                        media={tileMedia}
+                        muted
+                        onPlaybackStateChange={(s) =>
+                          handlePlaybackStateChange(channel.camera_id, s)
+                        }
+                        onError={() =>
+                          markMediaFailure(channel.camera_id, "tile")
+                        }
+                        onLoadedData={() =>
+                          clearMediaFailure(channel.camera_id, "tile")
+                        }
+                        playsInline
+                      />
+                    )}
+                    {effOverlay && effFrame ? (
+                      <RealtimeOverlayLayer
+                        ariaLabel={`Secondary overlay layer ${channel.display_name}`}
+                        className={styles.stripOverlay}
+                        frameTimestampMs={parseTimestampMs(
+                          effFrame.absolute_timestamp,
+                        )}
+                        frameWidth={effOverlay.frame_width}
+                        frameHeight={effOverlay.frame_height}
+                        overlay={effOverlay}
+                      />
+                    ) : null}
+                    {channel.alert_count > 0 ? (
+                      <span className={styles.stripAlert}>
+                        {channel.alert_count}
                       </span>
-                      <span className="secondary-tile__meta">
-                        {formatStatusValue(channel.result_freshness)}
-                      </span>
-                      <div className="secondary-tile__summary">
-                        <span className="secondary-tile__summary-item">
-                          {latestTrackSummary}
-                        </span>
-                        <span className="secondary-tile__summary-item">
-                          {latestDetectionSummary}
-                        </span>
-                        <span className="secondary-tile__summary-item">
-                          {latestEventSummary}
-                        </span>
-                        {isSecondaryOverlayReady && channel.focus_recommended ? (
-                          <span className="secondary-tile__summary-hint">
-                            聚焦建议
-                          </span>
-                        ) : null}
-                      </div>
-                      {isTileMediaDegraded ? (
-                        <span className="secondary-tile__status">
-                          播放降级
-                        </span>
-                      ) : null}
-                      {secondaryMediaStatusText === null ? null : (
-                        <span className="secondary-tile__status">
-                          {secondaryMediaStatusText}
-                        </span>
-                      )}
-                      {channel.overlay_status !== "ready" ? (
-                        <span className="secondary-tile__status">
-                          {channel.overlay_status_reason}
-                        </span>
-                      ) : null}
-                    </div>
+                    ) : null}
+                    <span className={styles.stripHealth} aria-hidden>
+                      <span
+                        className={styles.iconHealthDot}
+                        data-tone={streamTone}
+                      />
+                      <span
+                        className={styles.iconHealthDot}
+                        data-tone={recTone}
+                      />
+                      <span
+                        className={styles.iconHealthDot}
+                        data-tone={analTone}
+                      />
+                    </span>
                   </button>
                 );
               })}
-            </div>
-          </section>
-
-          {showPersistentDetailStack
-            ? renderDetailStack("realtime-detail-stack-heading")
-            : null}
+          </div>
         </div>
-      ) : null}
 
-      {channels.length > 0 && isCompactViewport && isEventDrawerOpen
-        ? renderDetailStack(
-            "realtime-detail-stack-heading",
-            "realtime-dashboard__detail realtime-dashboard__detail--drawer",
-            "realtime-detail-drawer",
-          )
-        : null}
+        {/* ── Right: event feed ── */}
+        <aside
+          className={styles.feed}
+          role="region"
+          aria-label="Realtime event feed"
+        >
+          <div className={styles.feedHead}>
+            <span className={styles.feedHeadTitle}>事件流</span>
+            <span className={styles.feedKbd}>
+              <KbdHint>Space</KbdHint>
+              <KbdHint>F</KbdHint>
+              <KbdHint>L</KbdHint>
+              <KbdHint>A</KbdHint>
+              <KbdHint>B</KbdHint>
+            </span>
+          </div>
+
+          <EChart
+            option={timelineOption}
+            height={56}
+            className={styles.feedTimeline}
+          />
+
+          {focusNotice ? (
+            <p
+              className={styles.notice}
+              role="status"
+              onClick={() => setFocusNotice(null)}
+            >
+              {focusNotice}
+            </p>
+          ) : null}
+
+          <ol className={styles.feedList}>
+            {events.length === 0 ? (
+              <EmptyState
+                icon={<Video size={20} strokeWidth={1.5} />}
+                title="暂无事件"
+                hint="新事件将在此处实时显示"
+              />
+            ) : null}
+            {events.map((event) => {
+              const eventChannel = findChannel(channels, event.camera_id);
+              const chipColor =
+                eventChannel && event.camera_id != null
+                  ? TILE_CAMERA_DOT_PALETTE[
+                      channels.findIndex((c) => c.camera_id === event.camera_id) %
+                        TILE_CAMERA_DOT_PALETTE.length
+                    ]
+                  : "var(--c-neutral)";
+              const severityTone =
+                event.severity === "critical"
+                  ? "danger"
+                  : event.severity === "warning"
+                    ? "warning"
+                    : "info";
+              const isSelected = focusedEventId === event.event_id;
+
+              return (
+                <li key={event.event_id}>
+                  <button
+                    type="button"
+                    className={styles.feedItem}
+                    data-active={isSelected}
+                    disabled={isFocusUpdating || event.camera_id === null}
+                    onClick={() => {
+                      if (event.camera_id === null) return;
+                      if (isManualLockActive(dashboard?.focus)) {
+                        setFocusNotice(
+                          "手动锁定已激活，请先恢复自动跟随再从事件流中聚焦。",
+                        );
+                        return;
+                      }
+                      setFocusedEventId(event.event_id);
+                      setHighlightedTrackId(null);
+                      void submitFocusUpdate({
+                        auto_follow_enabled: true,
+                        camera_id: event.camera_id,
+                        mode: "manual_with_auto_follow",
+                      });
+                    }}
+                  >
+                    <EventTypeChip type={event.event_type} variant="icon-only" />
+                    <Badge
+                      tone={severityTone as BadgeTone}
+                      variant="soft"
+                      title={`severity ${event.severity}`}
+                    >
+                      {event.severity === "critical"
+                        ? "严重"
+                        : event.severity === "warning"
+                          ? "警告"
+                          : "提示"}
+                    </Badge>
+                    <span
+                      className={styles.camChip}
+                      style={{ backgroundColor: chipColor }}
+                      aria-hidden
+                    />
+                    <span className={styles.feedItemTitle}>
+                      <span className={styles.feedItemHeadline}>
+                        {event.title}
+                      </span>
+                      <span className={styles.feedItemMeta}>
+                        {eventChannel?.display_name ?? "平台"}
+                        {" · "}
+                        <RelativeTime value={event.occurred_at} />
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </aside>
+      </div>
+
+      {/* Small indicators for highlighted track / overlay debug are silent */}
+      <span className={styles.srOnly} aria-hidden>
+        {highlightedTrackId ? `track-${highlightedTrackId}` : null}
+        {showOverlayDebug ? " overlay-debug" : null}
+        {isPaused ? " paused" : null}
+        {isEventDrawerOpen ? " drawer-open" : null}
+      </span>
     </section>
   );
+}
+
+// ---------------------------------------------------------------
+// Helpers colocated after component for readability
+// ---------------------------------------------------------------
+type BadgeTone =
+  | "neutral"
+  | "primary"
+  | "success"
+  | "warning"
+  | "danger"
+  | "info";
+
+function activeMediaFailureKey(
+  primaryMedia: RealtimeMediaDescriptor | null,
+  activeCameraId: number | null,
+) {
+  if (primaryMedia) {
+    return `${primaryMedia.camera_id}:${primaryMedia.profile}`;
+  }
+  if (activeCameraId !== null) {
+    return `${activeCameraId}:tile`;
+  }
+  return null;
+}
+
+type PhaseBarProps = {
+  overlay: RealtimeOverlay | null;
+  playbackState: HlsPlaybackState | null | undefined;
+  media: RealtimeMediaDescriptor | null;
+};
+
+function PhaseBar({ overlay, playbackState, media }: PhaseBarProps): ReactNode {
+  // Offset = abs(video current time vs. nearest overlay frame source_timestamp_ms)
+  const frame = pickOverlayFrame(overlay, playbackState, media);
+  const cur = playbackState?.currentTimeSeconds ?? null;
+  let offsetMs = 0;
+  if (cur !== null && frame?.source_timestamp_ms != null) {
+    offsetMs = Math.abs(cur * 1_000 - frame.source_timestamp_ms);
+  } else if (cur !== null && frame) {
+    const latestEnd = parseTimestampMs(media?.latest_segment_end);
+    const frameMs = parseTimestampMs(frame.absolute_timestamp);
+    if (latestEnd !== null && frameMs !== null) {
+      offsetMs = Math.abs(latestEnd - frameMs);
+    }
+  }
+  // Bar width = 1 - min(offset/2000, 1): closer to 100% is better alignment
+  const alignment = 1 - Math.min(offsetMs / 2_000, 1);
+  const tone = offsetMs > 800 ? "warn" : undefined;
+
+  return (
+    <Tooltip label={`相位偏差 ${offsetMs.toFixed(0)}ms`}>
+      <span
+        className={styles.phaseBar}
+        aria-label="overlay phase alignment"
+      >
+        <span
+          className={styles.phaseFill}
+          data-tone={tone}
+          style={{ width: `${Math.round(alignment * 100)}%` }}
+        />
+      </span>
+    </Tooltip>
+  );
+}
+
+function buildTimelineOption(events: RealtimeEvent[]) {
+  // 24 buckets, one per hour
+  const now = Date.now();
+  const buckets = new Array<number>(24).fill(0);
+  const axis = new Array<string>(24);
+  for (let i = 0; i < 24; i++) {
+    const hourStart = new Date(now - (23 - i) * 3_600_000);
+    hourStart.setMinutes(0, 0, 0);
+    axis[i] = `${String(hourStart.getHours()).padStart(2, "0")}:00`;
+  }
+  const twentyFourHoursAgo = now - 24 * 3_600_000;
+  for (const evt of events) {
+    const ms = parseTimestampMs(evt.occurred_at);
+    if (ms === null || ms < twentyFourHoursAgo) continue;
+    const bucketIndex = Math.floor((ms - twentyFourHoursAgo) / 3_600_000);
+    if (bucketIndex >= 0 && bucketIndex < 24) buckets[bucketIndex] += 1;
+  }
+  return {
+    grid: { top: 4, right: 4, bottom: 16, left: 4 },
+    xAxis: {
+      type: "category",
+      data: axis,
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: {
+        fontSize: 9,
+        color: "var(--c-text-4)",
+        interval: 5,
+      },
+    },
+    yAxis: {
+      type: "value",
+      show: false,
+    },
+    series: [
+      {
+        type: "bar",
+        data: buckets,
+        barWidth: "70%",
+        itemStyle: { color: "var(--c-primary-soft)" },
+        emphasis: { itemStyle: { color: "var(--c-primary)" } },
+      },
+    ],
+    tooltip: {
+      trigger: "axis",
+      confine: true,
+      formatter: (params: unknown) => {
+        const list = params as Array<{ name: string; value: number }>;
+        const it = list[0];
+        return it ? `${it.name} · ${it.value} 事件` : "";
+      },
+    },
+  };
 }

@@ -1,0 +1,125 @@
+/* ================================================================
+   HistoryTimeline — multi-band coverage stripes with anchor marker
+   ================================================================ */
+
+.timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.label {
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  color: var(--c-text-2);
+}
+
+.ticksRow {
+  position: relative;
+  height: 12px;
+}
+
+.tick {
+  position: absolute;
+  top: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--c-text-4);
+  transform: translateX(-50%);
+  user-select: none;
+  pointer-events: none;
+}
+
+.tickMajor {
+  color: var(--c-text-3);
+  font-weight: var(--fw-medium);
+}
+
+.tickMinor {
+  color: var(--c-text-4);
+  opacity: 0.7;
+}
+
+.band {
+  position: relative;
+  height: 18px;
+  border-radius: var(--rd-sm);
+  background: var(--c-bg-inset);
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.band:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: 1px;
+}
+
+.segment {
+  position: absolute;
+  top: 0;
+  bottom: 8px;
+  border-radius: 2px;
+}
+
+.segmentRec {
+  background: var(--c-success);
+}
+
+.segmentGap {
+  background: var(--c-border-strong);
+  opacity: 0.55;
+}
+
+.segmentDegraded {
+  background: var(--c-warning);
+}
+
+.overlay {
+  position: absolute;
+  bottom: 0;
+  height: 6px;
+  border-radius: 2px;
+}
+
+.overlayResult {
+  background: var(--c-info);
+}
+
+.overlayGap {
+  background: var(--c-border);
+  opacity: 0.6;
+}
+
+.anchorLine {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  background: var(--c-primary);
+  border-radius: 1px;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(79, 70, 229, 0.15);
+}
+
+.legend {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  font-size: 10px;
+  color: var(--c-text-3);
+  margin-top: 2px;
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}

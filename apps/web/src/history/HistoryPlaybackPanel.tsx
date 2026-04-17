@@ -1,11 +1,18 @@
 import { useState } from "react";
+import { Star } from "lucide-react";
 
 import { HlsVideo } from "../realtime/HlsVideo";
 import type { HlsPlaybackState } from "../realtime/HlsVideo";
 import { RealtimeOverlayLayer } from "../realtime/RealtimeOverlayLayer";
 import type { RealtimeMediaDescriptor } from "../realtime/types";
+import { Alert, Badge, IconButton } from "../ui";
 
-import type { HistoryMediaDescriptor, HistoryOverlay, HistoryWorkspaceChannel } from "./types";
+import styles from "./HistoryPlaybackPanel.module.css";
+import type {
+  HistoryMediaDescriptor,
+  HistoryOverlay,
+  HistoryWorkspaceChannel,
+} from "./types";
 
 type HistoryPlaybackPanelProps = {
   anchorAt: string;
@@ -25,7 +32,9 @@ type HistoryPlaybackCardProps = {
   videoClassName: string;
 };
 
-function toRealtimeMediaDescriptor(media: HistoryMediaDescriptor): RealtimeMediaDescriptor {
+function toRealtimeMediaDescriptor(
+  media: HistoryMediaDescriptor,
+): RealtimeMediaDescriptor {
   return {
     ...media,
     latency_class: "history",
@@ -50,36 +59,38 @@ function shouldRenderOverlay(
   );
 }
 
-function getChannelStatuses(
+type StatusAlert = { tone: "warning" | "danger" | "neutral"; text: string };
+
+function getChannelAlerts(
   channel: HistoryWorkspaceChannel,
   overlay: HistoryOverlay | null,
-) {
-  const statuses: string[] = [];
+): StatusAlert[] {
+  const alerts: StatusAlert[] = [];
   const latestFrame = getLatestOverlayFrame(overlay);
 
   if (channel.recording_state === "gap") {
-    statuses.push("当前时间点无录像数据。");
+    alerts.push({ tone: "danger", text: "当前时间点无录像" });
   }
   if (channel.recording_state === "degraded") {
-    statuses.push("当前时间点录像质量异常。");
+    alerts.push({ tone: "warning", text: "录像质量异常" });
   }
-  if (channel.overlay_state === "no_overlay") {
-    statuses.push("当前时间点无分析数据可叠加。");
-  }
-  if (channel.overlay_state === "ready" && latestFrame === null) {
-    statuses.push("当前时间点无分析数据可叠加。");
+  if (
+    channel.overlay_state === "no_overlay" ||
+    (channel.overlay_state === "ready" && latestFrame === null)
+  ) {
+    alerts.push({ tone: "neutral", text: "无分析数据" });
   }
   if (
     channel.overlay_state === "unaligned" ||
     latestFrame?.alignment_status === "unaligned"
   ) {
-    statuses.push("分析数据与录像时间未对齐，检测框暂不显示。");
+    alerts.push({ tone: "warning", text: "分析与录像未对齐" });
   }
   if (channel.overlay_state === "degraded") {
-    statuses.push("当前时间点分析数据质量异常。");
+    alerts.push({ tone: "warning", text: "分析数据质量异常" });
   }
 
-  return statuses;
+  return alerts;
 }
 
 function getHistoryOverlayFrameTimestampMs(
@@ -97,14 +108,19 @@ function getHistoryOverlayFrameTimestampMs(
 
   const currentTimeSeconds = playbackState.currentTimeSeconds;
 
-  // For history overlays with source_timestamp_ms, match against video position
-  const firstFrame = overlay.frames[0] as { source_timestamp_ms?: number | null };
-  if (firstFrame.source_timestamp_ms !== null && firstFrame.source_timestamp_ms !== undefined) {
+  const firstFrame = overlay.frames[0] as {
+    source_timestamp_ms?: number | null;
+  };
+  if (
+    firstFrame.source_timestamp_ms !== null &&
+    firstFrame.source_timestamp_ms !== undefined
+  ) {
     const targetSourceMs = currentTimeSeconds * 1_000;
     let nearestFrame = overlay.frames[0];
     let nearestDistance = Number.POSITIVE_INFINITY;
     for (const frame of overlay.frames) {
-      const sourceMs = (frame as { source_timestamp_ms?: number | null }).source_timestamp_ms;
+      const sourceMs = (frame as { source_timestamp_ms?: number | null })
+        .source_timestamp_ms;
       if (sourceMs === null || sourceMs === undefined) continue;
       const distance = Math.abs(sourceMs - targetSourceMs);
       if (distance < nearestDistance) {
@@ -116,20 +132,32 @@ function getHistoryOverlayFrameTimestampMs(
     return Number.isNaN(parsed) ? null : parsed;
   }
 
-  // Fallback: interpolate between first and last frame absolute timestamps
   if (overlay.frames.length >= 2) {
     const firstTimestampMs = Date.parse(overlay.frames[0].absolute_timestamp);
-    const lastTimestampMs = Date.parse(overlay.frames[overlay.frames.length - 1].absolute_timestamp);
+    const lastTimestampMs = Date.parse(
+      overlay.frames[overlay.frames.length - 1].absolute_timestamp,
+    );
     if (!Number.isNaN(firstTimestampMs) && !Number.isNaN(lastTimestampMs)) {
       const durationSeconds = playbackState.durationSeconds;
       if (durationSeconds !== null && durationSeconds > 0) {
-        const progress = Math.min(Math.max(currentTimeSeconds / durationSeconds, 0), 1);
-        return firstTimestampMs + progress * (lastTimestampMs - firstTimestampMs);
+        const progress = Math.min(
+          Math.max(currentTimeSeconds / durationSeconds, 0),
+          1,
+        );
+        return (
+          firstTimestampMs + progress * (lastTimestampMs - firstTimestampMs)
+        );
       }
     }
   }
 
   return null;
+}
+
+function formatClock(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}:${String(d.getUTCSeconds()).padStart(2, "0")}`;
 }
 
 export function HistoryPlaybackCard({
@@ -143,41 +171,53 @@ export function HistoryPlaybackCard({
   promoteLabel,
   videoClassName,
 }: HistoryPlaybackCardProps) {
-  const statuses = getChannelStatuses(channel, overlay);
-  const [playbackState, setPlaybackState] = useState<HlsPlaybackState | null>(null);
+  const alerts = getChannelAlerts(channel, overlay);
+  const [playbackState, setPlaybackState] = useState<HlsPlaybackState | null>(
+    null,
+  );
 
-  const frameTimestampMs = getHistoryOverlayFrameTimestampMs(overlay, playbackState);
+  const frameTimestampMs = getHistoryOverlayFrameTimestampMs(
+    overlay,
+    playbackState,
+  );
+  const ready = channel.channel_state === "ready";
 
   return (
-    <article className="history-playback__card" data-testid={playbackTestId}>
-      <div className="history-playback__card-header">
-        <div>
-          <h3 className="history-playback__card-title">{channel.display_name}</h3>
-          <p
-            className="history-playback__card-anchor"
+    <article className={styles.card} data-testid={playbackTestId}>
+      <div className={styles.cardHead}>
+        <div className={styles.cardHeadMeta}>
+          <h3 className={styles.cardTitle}>{channel.display_name}</h3>
+          <span
+            className={styles.cardClock}
             data-testid={`history-channel-anchor-${channel.camera_id}`}
           >
-            {anchorAt}
-          </p>
+            {formatClock(anchorAt)}
+          </span>
+          <Badge
+            tone={ready ? "success" : "neutral"}
+            variant="soft"
+          >
+            {channel.anchor_label}
+          </Badge>
         </div>
 
         {onPromote && promoteLabel ? (
-          <button
-            className="session-button session-button--secondary"
+          <IconButton
+            icon={<Star size={14} strokeWidth={2} />}
+            label={promoteLabel}
+            variant="ghost"
+            size="sm"
             disabled={promoteDisabled}
             onClick={onPromote}
-            type="button"
-          >
-            {promoteLabel}
-          </button>
+          />
         ) : null}
       </div>
 
-      <div className="history-playback__surface">
+      <div className={styles.surface}>
         <HlsVideo
           aria-label={mediaLabel}
           autoPlay
-          className={videoClassName}
+          className={[styles.videoPrimary, videoClassName].filter(Boolean).join(" ")}
           controls
           media={toRealtimeMediaDescriptor(channel.media)}
           muted
@@ -192,7 +232,7 @@ export function HistoryPlaybackCard({
                 ? "主历史叠加层"
                 : `历史叠加层 ${channel.display_name}`
             }
-            className="history-playback__overlay"
+            className={styles.overlay}
             frameTimestampMs={frameTimestampMs}
             frameWidth={overlay?.frame_width ?? playbackState?.videoWidth}
             frameHeight={overlay?.frame_height ?? playbackState?.videoHeight}
@@ -201,16 +241,18 @@ export function HistoryPlaybackCard({
         ) : null}
       </div>
 
-      <div className="history-playback__copy">
-        <p className="history-playback__anchor-label">{channel.anchor_label}</p>
-        {statuses.length === 0 ? null : (
-          statuses.map((status) => (
-            <p key={`${channel.camera_id}-${status}`} className="history-playback__status">
-              {status}
-            </p>
-          ))
-        )}
-      </div>
+      {alerts.length > 0 ? (
+        <div className={styles.alertStack}>
+          {alerts.map((alert) => (
+            <Alert
+              key={`${channel.camera_id}-${alert.text}`}
+              tone={alert.tone === "neutral" ? "info" : alert.tone}
+            >
+              {alert.text}
+            </Alert>
+          ))}
+        </div>
+      ) : null}
     </article>
   );
 }
@@ -221,20 +263,14 @@ export function HistoryPlaybackPanel({
   primaryChannel,
 }: HistoryPlaybackPanelProps) {
   return (
-    <section className="history-playback" data-testid="history-main-region">
-      <div className="history-playback__lead">
-        <div>
-          <h2 className="history-playback__title">视频回放</h2>
-        </div>
-      </div>
-
+    <section className={styles.root} data-testid="history-main-region">
       <HistoryPlaybackCard
         anchorAt={anchorAt}
         channel={primaryChannel}
         mediaLabel="历史回放视频"
         overlay={overlay}
         playbackTestId="history-primary-playback"
-        videoClassName="history-playback__video history-playback__video--primary"
+        videoClassName={styles.videoPrimary}
       />
     </section>
   );

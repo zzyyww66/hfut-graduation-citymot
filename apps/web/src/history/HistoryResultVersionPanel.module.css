@@ -1,0 +1,105 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: var(--sp-2);
+  position: relative;
+}
+
+.itemSelected .card {
+  border-color: var(--c-primary);
+  background: var(--c-primary-soft);
+}
+
+.rail {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 8px;
+}
+
+.railLine {
+  position: absolute;
+  top: 14px;
+  bottom: -12px;
+  left: 50%;
+  width: 1px;
+  background: var(--c-border);
+  transform: translateX(-50%);
+}
+
+.item:last-child .railLine {
+  display: none;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--c-border-soft);
+  border-radius: var(--rd-md);
+  background: var(--c-bg-elev-1);
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  transition:
+    border-color var(--mo-fast) var(--mo-ease),
+    background var(--mo-fast) var(--mo-ease);
+  min-width: 0;
+}
+
+.card:hover:not(:disabled) {
+  border-color: var(--c-border-strong);
+}
+
+.card:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.cardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.title {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  color: var(--c-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cardMeta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.slug {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--c-text-3);
+}
