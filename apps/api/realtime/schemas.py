@@ -33,6 +33,8 @@ class RealtimeChannelSummaryRead(BaseModel):
     alert_count: int
     latest_detection_count: int = 0
     latest_track_count: int = 0
+    latest_event_count: int = 0
+    latest_event_breakdown: dict[str, int] | None = None
     focus_recommended: bool = False
     latest_error: str | None = None
     analysis_state: AnalysisState

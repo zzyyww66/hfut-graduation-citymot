@@ -58,25 +58,25 @@ function getChannelStatuses(
   const latestFrame = getLatestOverlayFrame(overlay);
 
   if (channel.recording_state === "gap") {
-    statuses.push("共享锚点处存在录制间隙。");
+    statuses.push("当前时间点无录像数据。");
   }
   if (channel.recording_state === "degraded") {
-    statuses.push("共享锚点处录制已降级。");
+    statuses.push("当前时间点录像质量异常。");
   }
   if (channel.overlay_state === "no_overlay") {
-    statuses.push("共享锚点处叠加层不可用。");
+    statuses.push("当前时间点无分析数据可叠加。");
   }
   if (channel.overlay_state === "ready" && latestFrame === null) {
-    statuses.push("共享锚点处叠加层不可用。");
+    statuses.push("当前时间点无分析数据可叠加。");
   }
   if (
     channel.overlay_state === "unaligned" ||
     latestFrame?.alignment_status === "unaligned"
   ) {
-    statuses.push("叠加层存在但在共享锚点处未对齐。");
+    statuses.push("分析数据与录像时间未对齐，检测框暂不显示。");
   }
   if (channel.overlay_state === "degraded") {
-    statuses.push("共享锚点处叠加层已降级。");
+    statuses.push("当前时间点分析数据质量异常。");
   }
 
   return statuses;
@@ -178,6 +178,7 @@ export function HistoryPlaybackCard({
           aria-label={mediaLabel}
           autoPlay
           className={videoClassName}
+          controls
           media={toRealtimeMediaDescriptor(channel.media)}
           muted
           onPlaybackStateChange={setPlaybackState}
@@ -202,11 +203,7 @@ export function HistoryPlaybackCard({
 
       <div className="history-playback__copy">
         <p className="history-playback__anchor-label">{channel.anchor_label}</p>
-        {statuses.length === 0 ? (
-          <p className="history-playback__status history-playback__status--ready">
-            叠加层和录制已与共享锚点对齐。
-          </p>
-        ) : (
+        {statuses.length === 0 ? null : (
           statuses.map((status) => (
             <p key={`${channel.camera_id}-${status}`} className="history-playback__status">
               {status}
@@ -227,15 +224,14 @@ export function HistoryPlaybackPanel({
     <section className="history-playback" data-testid="history-main-region">
       <div className="history-playback__lead">
         <div>
-          <p className="page__eyebrow">回放工作区</p>
-          <h2 className="history-playback__title">主回放</h2>
+          <h2 className="history-playback__title">视频回放</h2>
         </div>
       </div>
 
       <HistoryPlaybackCard
         anchorAt={anchorAt}
         channel={primaryChannel}
-        mediaLabel="主历史视频"
+        mediaLabel="历史回放视频"
         overlay={overlay}
         playbackTestId="history-primary-playback"
         videoClassName="history-playback__video history-playback__video--primary"

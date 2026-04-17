@@ -260,6 +260,16 @@ def publish_media_status_changed(
     get_realtime_event_hub().publish(media_status_changed_message(media), user_id=user_id)
 
 
+def track_event_created_message(event_data: dict[str, object]) -> RealtimeHubMessage:
+    return {"type": "track_event.created", "track_event": event_data}
+
+
+def publish_track_events(events: list[dict[str, object]]) -> None:
+    hub = get_realtime_event_hub()
+    for event in events:
+        hub.publish(track_event_created_message(event))
+
+
 __all__ = [
     "REALTIME_EVENT_SUBSCRIPTION_QUEUE_SIZE",
     "RealtimeEventHub",
@@ -278,5 +288,7 @@ __all__ = [
     "publish_media_status_changed",
     "publish_overlay_updated",
     "publish_result_events",
+    "publish_track_events",
     "reset_realtime_event_hub",
+    "track_event_created_message",
 ]

@@ -64,12 +64,54 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def _resolve_frozen_tracker_config_path() -> Path:
-    tracker_config = str(PHASE_ONE_TRACKING_BASELINE["tracker_config"])
-    config_path = (_repo_root() / tracker_config).resolve()
+AVAILABLE_TRACKERS: dict[str, dict[str, str]] = {
+    "bytetrack": {
+        "label": "ByteTrack",
+        "tracker": "bytetrack",
+        "config": "boxmot/configs/trackers/bytetrack_dual_tuned.yaml",
+    },
+    "botsort": {
+        "label": "BoT-SORT",
+        "tracker": "botsort",
+        "config": "boxmot/configs/trackers/botsort.yaml",
+    },
+    "ocsort": {
+        "label": "OC-SORT",
+        "tracker": "ocsort",
+        "config": "boxmot/configs/trackers/ocsort.yaml",
+    },
+    "deepocsort": {
+        "label": "Deep OC-SORT",
+        "tracker": "deepocsort",
+        "config": "boxmot/configs/trackers/deepocsort.yaml",
+    },
+    "strongsort": {
+        "label": "StrongSORT",
+        "tracker": "strongsort",
+        "config": "boxmot/configs/trackers/strongsort.yaml",
+    },
+    "hybridsort": {
+        "label": "HybridSORT",
+        "tracker": "hybridsort",
+        "config": "boxmot/configs/trackers/hybridsort.yaml",
+    },
+    "boosttrack": {
+        "label": "BoostTrack",
+        "tracker": "boosttrack",
+        "config": "boxmot/configs/trackers/boosttrack.yaml",
+    },
+}
+
+
+def _resolve_tracker_config_path(tracker_type: str | None = None) -> tuple[str, Path]:
+    tracker_key = tracker_type or "bytetrack"
+    tracker_info = AVAILABLE_TRACKERS.get(tracker_key)
+    if tracker_info is None:
+        raise RunnerPreparationError(f"Unknown tracker type: {tracker_key}")
+    config_path = (_repo_root() / tracker_info["config"]).resolve()
     if not config_path.exists():
-        raise RunnerPreparationError(f"Frozen tracker_config does not exist: {config_path}")
-    return config_path
+        raise RunnerPreparationError(f"Tracker config does not exist: {config_path}")
+    return tracker_info["tracker"], config_path
 
 
 def _probe_frame_timestamps_ms(*, playlist_path: Path) -> list[int]:
@@ -351,6 +393,7 @@ def _run_boxmot_tracking(
     *,
     camera_id: int,
     frames_root: Path,
+    tracker_name: str,
     tracker_config_path: Path,
 ) -> dict[int, list[dict[str, object]]]:
     baseline = dict(PHASE_ONE_TRACKING_BASELINE)
@@ -366,7 +409,7 @@ def _run_boxmot_tracking(
                     "track",
                     str(baseline["detector"]),
                     str(baseline["reid"]),
-                    str(baseline["tracker"]),
+                    tracker_name,
                     "--source",
                     str(frames_root),
                     "--project",
@@ -403,8 +446,9 @@ def _frames_from_playlist(
     target_result_version_id: int,
     analysis_job_run_id: int | None,
     frame_timestamps_ms: list[int],
+    tracker_type: str | None = None,
 ) -> list[ReanalysisFrameRecord]:
-    tracker_config_path = _resolve_frozen_tracker_config_path()
+    tracker_name, tracker_config_path = _resolve_tracker_config_path(tracker_type)
     analysis_root = _analysis_workspace_root(
         target_result_version_id=target_result_version_id,
         camera_id=camera_id,
@@ -440,6 +484,7 @@ def _frames_from_playlist(
         tracks_by_frame = _run_boxmot_tracking(
             camera_id=camera_id,
             frames_root=frames_root,
+            tracker_name=tracker_name,
             tracker_config_path=tracker_config_path,
         )
     finally:
@@ -478,6 +523,7 @@ def run_offline_reanalysis_job(
     window_end: datetime,
     target_result_version_id: int,
     analysis_job_run_id: int | None = None,
+    tracker_type: str | None = None,
 ) -> list[ReanalysisBatch]:
     provider = get_history_media_provider()
     materialization_stream_session_id = stream_session_id
@@ -548,6 +594,7 @@ def run_offline_reanalysis_job(
         target_result_version_id=target_result_version_id,
         analysis_job_run_id=analysis_job_run_id,
         frame_timestamps_ms=frame_timestamps_ms,
+        tracker_type=tracker_type,
     )
 
     return [

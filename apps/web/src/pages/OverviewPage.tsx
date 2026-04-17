@@ -88,6 +88,20 @@ export function OverviewPage({ accessToken }: OverviewPageProps) {
             <span className="overview-nav__link-desc">回放、重分析与轨迹搜索</span>
           </div>
         </Link>
+        <Link to="/events" className="overview-nav__link">
+          <span className="overview-nav__icon">&#9888;</span>
+          <div>
+            <span className="overview-nav__link-title">事件查询</span>
+            <span className="overview-nav__link-desc">事件规则管理与事件查询</span>
+          </div>
+        </Link>
+        <Link to="/statistics" className="overview-nav__link">
+          <span className="overview-nav__icon">&#128200;</span>
+          <div>
+            <span className="overview-nav__link-title">统计分析</span>
+            <span className="overview-nav__link-desc">交通统计与趋势分析</span>
+          </div>
+        </Link>
         <Link to="/devices" className="overview-nav__link">
           <span className="overview-nav__icon">&#128247;</span>
           <div>

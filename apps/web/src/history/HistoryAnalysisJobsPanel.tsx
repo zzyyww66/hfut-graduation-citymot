@@ -1,46 +1,88 @@
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
+import type { TrackerOption } from "./historyApi";
+import { getAvailableTrackers } from "./historyApi";
 import type { HistoryAnalysisJobSummary } from "./types";
 
 type HistoryAnalysisJobsPanelProps = {
+  accessToken: string;
   controlsDisabled?: boolean;
   jobs: HistoryAnalysisJobSummary[];
   message?: string | null;
-  onRun: () => void;
+  onRun: (trackerType: string) => void;
 };
 
 export function HistoryAnalysisJobsPanel({
+  accessToken,
   controlsDisabled = false,
   jobs,
   message = null,
   onRun,
 }: HistoryAnalysisJobsPanelProps) {
+  const [trackers, setTrackers] = useState<TrackerOption[]>([]);
+  const [selectedTracker, setSelectedTracker] = useState("bytetrack");
+
+  useEffect(() => {
+    let cancelled = false;
+    getAvailableTrackers(accessToken)
+      .then((list) => {
+        if (!cancelled) {
+          setTrackers(list);
+          if (list.length > 0 && !list.some((t) => t.key === selectedTracker)) {
+            setSelectedTracker(list[0].key);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [accessToken]);
+
   return (
     <section className="history-detail history-phase8-panel" data-testid="history-analysis-jobs-panel">
       <div className="history-detail__lead">
-        <div>
-          <p className="page__eyebrow">离线重分析</p>
-          <h3 className="history-detail__title">平台管理任务</h3>
-        </div>
+        <h3 className="history-detail__title">重新分析</h3>
+      </div>
+
+      <div className="history-phase8-panel__form">
+        <label className="history-phase8-panel__field">
+          <span className="history-detail__notes-label">跟踪算法</span>
+          <select
+            className="history-phase8-panel__select"
+            disabled={controlsDisabled}
+            onChange={(event) => {
+              setSelectedTracker(event.target.value);
+            }}
+            value={selectedTracker}
+          >
+            {trackers.map((t) => (
+              <option key={t.key} value={t.key}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
 
       <div className="history-detail__notes">
         <button
           className="session-button"
           disabled={controlsDisabled}
-          onClick={onRun}
+          onClick={() => {
+            onRun(selectedTracker);
+          }}
           type="button"
         >
-          运行离线重分析
+          重新分析此片段
         </button>
         <p aria-live="polite" className="history-detail__note">
-          {message ?? "基于当前选择排队执行基线离线重分析。"}
+          {message ?? "使用所选算法对当前时间范围的录像重新运行检测与跟踪。"}
         </p>
       </div>
 
       {jobs.length === 0 ? (
         <div className="history-detail__notes">
-          <p className="history-detail__note">暂无最近的离线重分析任务。</p>
+          <p className="history-detail__note">暂无分析任务。</p>
         </div>
       ) : (
         <ul className="history-phase8-panel__list">

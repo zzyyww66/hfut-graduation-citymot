@@ -20,8 +20,14 @@ from apps.api.db.models.results import (
     TrackObservation,
     TrackPoint,
 )
+from apps.api.events.evaluator import TrackPointData
+from apps.api.events.service import (
+    clear_evaluator_cache as _clear_evaluator_cache,
+    generate_and_persist_events_for_frame as _generate_events,
+    get_or_create_evaluator as _get_evaluator,
+)
 from apps.api.realtime import REALTIME_EVENT_SEVERITIES
-from apps.api.realtime.event_hub import publish_overlay_updated, publish_result_events
+from apps.api.realtime.event_hub import publish_overlay_updated, publish_result_events, publish_track_events
 from apps.api.realtime.schemas import RealtimeEventRead
 from apps.api.results.schemas import (
     AnalysisResultVersionRead,
@@ -893,6 +899,35 @@ def ingest_result_batch(db: Session, payload: ResultIngestBatchCreate) -> Result
                             absolute_timestamp=absolute_timestamp,
                             points=frame.track_points,
                         )
+
+                        try:
+                            evaluator = _get_evaluator(
+                                payload.camera_id,
+                                payload.stream_session_id,
+                                version.id,
+                                db,
+                            )
+                            tp_data = [
+                                TrackPointData.from_pixel(track_id=pt.track_id, pixel_x=pt.anchor_x, pixel_y=pt.anchor_y)
+                                for pt in frame.track_points
+                            ]
+                            _generate_events(
+                                db,
+                                evaluator=evaluator,
+                                camera_id=payload.camera_id,
+                                analysis_result_version_id=version.id,
+                                stream_session_id=payload.stream_session_id,
+                                track_points=tp_data,
+                                frame_timestamp=absolute_timestamp,
+                            )
+                        except Exception:
+                            LOGGER.debug(
+                                "Event generation failed for camera %s frame %s",
+                                payload.camera_id,
+                                frame.frame_index,
+                                exc_info=True,
+                            )
+
                         latest_frame = frame_row
 
                     if duplicate_response is None:

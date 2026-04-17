@@ -7,6 +7,8 @@ SECTION_PERMISSION_MAP = {
     "overview": "overview:view",
     "realtime": "realtime:view",
     "history": "history:view",
+    "events": "events:view",
+    "statistics": "events:view",
     "devices": "devices:view",
     "system": "system:view",
 }

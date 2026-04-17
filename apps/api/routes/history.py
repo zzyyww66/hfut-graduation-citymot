@@ -378,6 +378,18 @@ def get_analysis_job_route(
         raise _not_found(error) from error
 
 
+@router.get("/trackers")
+def get_available_trackers(
+    user: User = Depends(require_permission("history:view")),
+) -> list[dict[str, str]]:
+    from apps.api.analysis.runner import AVAILABLE_TRACKERS
+
+    return [
+        {"key": key, "label": info["label"]}
+        for key, info in AVAILABLE_TRACKERS.items()
+    ]
+
+
 @router.get("/exports/{export_job_id}", response_model=HistoryExportJobRead)
 def get_history_export(
     export_job_id: int,

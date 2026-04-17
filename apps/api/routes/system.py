@@ -123,6 +123,31 @@ def get_demo_overlay(
     for tr in track_rows:
         tracks_by_frame.setdefault(int(tr.frame_result_id), []).append(tr)
 
+    # Query track events for event labels on overlay tracks
+    from apps.api.db.models.events import TrackEvent as _TrackEvent
+    from sqlalchemy import func as _func
+
+    frame_timestamps = [fr.absolute_timestamp for fr in frame_rows]
+    _event_labels_by_track: dict[int, str] = {}
+    if frame_timestamps:
+        _t_min = min(frame_timestamps)
+        _t_max = max(frame_timestamps)
+        _event_rows = db.execute(
+            select(
+                _TrackEvent.track_id,
+                _TrackEvent.event_type,
+                _func.max(_TrackEvent.occurred_at),
+            )
+            .where(
+                _TrackEvent.camera_id == camera_id,
+                _TrackEvent.occurred_at >= _t_min,
+                _TrackEvent.occurred_at <= _t_max,
+            )
+            .group_by(_TrackEvent.track_id, _TrackEvent.event_type)
+        ).all()
+        for _tid, _etype, _ in _event_rows:
+            _event_labels_by_track[int(_tid)] = str(_etype)
+
     frames = []
     for fr in frame_rows:
         trs = tracks_by_frame.get(int(fr.id), [])
@@ -137,6 +162,7 @@ def get_demo_overlay(
                     track_id=t.track_id,
                     bbox=[t.bbox_x1, t.bbox_y1, t.bbox_x2, t.bbox_y2],
                     score=t.score, class_id=t.class_id,
+                    event_label=_event_labels_by_track.get(t.track_id),
                 ) for t in trs
             ],
         ))

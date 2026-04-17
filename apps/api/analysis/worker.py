@@ -9,6 +9,8 @@ import threading
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from apps.api.events.service import clear_evaluator_cache as _clear_event_evaluator_cache
+
 from apps.api.analysis import runner as analysis_runner
 from apps.api.analysis.binding_service import (
     resolve_stream_analysis_binding,
@@ -310,6 +312,14 @@ def _refresh_processing_job_lease(*, lease: AnalysisJobLease) -> bool:
 
 def _analysis_lease_heartbeat_interval_seconds() -> float:
     return max(get_settings().analysis_job_lease_seconds / 3.0, 1.0)
+
+
+def _parse_tracker_type(job: AnalysisJob) -> str | None:
+    requested_note = (job.requested_note or "").strip()
+    prefix = "tracker:"
+    if not requested_note.startswith(prefix):
+        return None
+    return requested_note[len(prefix) :].strip() or None
 
 
 def _auto_startup_stream_session_id(job: AnalysisJob) -> int | None:
@@ -689,6 +699,7 @@ def run_analysis_queue_once(*, worker_id: str) -> int:
                             window_end=window_end,
                             target_result_version_id=target_result_version_id,
                             analysis_job_run_id=lease.run_id,
+                            tracker_type=_parse_tracker_type(job),
                         )
                 for batch in batches:
                     _ingest_reanalysis_batch(
@@ -699,6 +710,11 @@ def run_analysis_queue_once(*, worker_id: str) -> int:
                         camera_slug=camera_slug,
                         batch=batch,
                     )
+                _clear_event_evaluator_cache(
+                    camera_id=camera_id,
+                    stream_session_id=resolved_stream_session_id,
+                    version_id=target_result_version_id,
+                )
                 if not _update_job_progress(
                     lease=lease,
                     progress_percent=int(index / total_cameras * 100),

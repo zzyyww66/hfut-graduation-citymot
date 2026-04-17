@@ -80,6 +80,12 @@ export function createAnalysisJob(
   });
 }
 
+export type TrackerOption = { key: string; label: string };
+
+export function getAvailableTrackers(accessToken: string) {
+  return apiRequest<TrackerOption[]>("/history/trackers", { accessToken });
+}
+
 export function getAnalysisJob(accessToken: string, jobId: number) {
   return apiRequest<HistoryAnalysisJob>(`/history/analysis-jobs/${jobId}`, {
     accessToken,

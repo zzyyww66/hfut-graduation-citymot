@@ -577,7 +577,7 @@ export function useHistoryWorkspace(accessToken: string) {
     [updateWorkspaceSearchParams, workspace],
   );
 
-  const handleRunOfflineReanalysis = useCallback(async () => {
+  const handleRunOfflineReanalysis = useCallback(async (trackerType?: string) => {
     if (workspace === null || !workspace.analysis_job_capabilities.create) {
       return;
     }
@@ -585,7 +585,7 @@ export function useHistoryWorkspace(accessToken: string) {
     const requestId = analysisJobSequenceRef.current + 1;
 
     analysisJobSequenceRef.current = requestId;
-    setAnalysisJobMessage("Queueing offline re-analysis...");
+    setAnalysisJobMessage("正在排队分析任务...");
     setIsAnalysisJobBusy(true);
 
     try {
@@ -599,6 +599,7 @@ export function useHistoryWorkspace(accessToken: string) {
         primary_camera_id: workspace.selection.primary_camera_id,
         window_end: workspace.selection.window_end,
         window_start: workspace.selection.window_start,
+        requested_note: trackerType ? `tracker:${trackerType}` : null,
       });
 
       if (analysisJobSequenceRef.current !== requestId) {

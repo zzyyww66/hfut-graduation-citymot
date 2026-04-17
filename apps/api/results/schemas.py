@@ -88,6 +88,7 @@ class ResultOverlayTrackRead(BaseModel):
     bbox: list[float]
     score: float
     class_id: int
+    event_label: str | None = None
 
 
 class ResultOverlayFrameRead(BaseModel):

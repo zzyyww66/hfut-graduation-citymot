@@ -1145,6 +1145,10 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     <p className="primary-stage__hud-value">{effectiveLatestTrackCount}</p>
                   </div>
                   <div>
+                    <p className="primary-stage__hud-label">事件数</p>
+                    <p className="primary-stage__hud-value">{activeChannel?.latest_event_count ?? 0}</p>
+                  </div>
+                  <div>
                     <p className="primary-stage__hud-label">对齐警告</p>
                     <p className="primary-stage__hud-value">
                       {effectiveActiveOverlay?.alignment_warning_count_total ?? 0}
@@ -1203,15 +1207,21 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                   overlaysByCameraId[channel.camera_id] ?? null;
                 const effectiveSecondaryOverlay =
                   (isSecondaryOverlayReady || hasDemoSecondaryOverlay) ? secondaryOverlay : null;
+                const hasOverlayData = isSecondaryOverlayReady || hasDemoSecondaryOverlay;
                 const latestTrackSummary = formatSummaryCount(
-                  isSecondaryOverlayReady ? channel.latest_track_count : 0,
+                  hasOverlayData ? channel.latest_track_count : 0,
                   "轨迹",
                   "轨迹",
                 );
                 const latestDetectionSummary = formatSummaryCount(
-                  isSecondaryOverlayReady ? channel.latest_detection_count : 0,
+                  hasOverlayData ? channel.latest_detection_count : 0,
                   "检测",
                   "检测",
+                );
+                const latestEventSummary = formatSummaryCount(
+                  channel.latest_event_count,
+                  "事件",
+                  "事件",
                 );
 
                 return (
@@ -1286,6 +1296,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                         </span>
                         <span className="secondary-tile__summary-item">
                           {latestDetectionSummary}
+                        </span>
+                        <span className="secondary-tile__summary-item">
+                          {latestEventSummary}
                         </span>
                         {isSecondaryOverlayReady && channel.focus_recommended ? (
                           <span className="secondary-tile__summary-hint">

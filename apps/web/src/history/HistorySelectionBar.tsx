@@ -1,3 +1,5 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
 import { HistoryTimeline } from "./HistoryTimeline";
 import type {
   HistoryAvailableCamera,
@@ -26,6 +28,11 @@ function formatIsoTimestamp(timestampMs: number) {
   return new Date(timestampMs).toISOString().replace(".000Z", "Z");
 }
 
+function formatTime(timestampMs: number) {
+  const d = new Date(timestampMs);
+  return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}:${String(d.getUTCSeconds()).padStart(2, "0")}`;
+}
+
 function getSecondsOffset(
   anchorAt: string,
   windowStart: string,
@@ -48,6 +55,15 @@ function buildAnchorFromOffset(windowStart: string, offsetSeconds: number) {
   return formatIsoTimestamp(Date.parse(windowStart) + offsetSeconds * 1000);
 }
 
+function buildTickMarks(durationSeconds: number) {
+  const ticks: { offset: number; label: string }[] = [];
+  const step = durationSeconds <= 30 ? 5 : durationSeconds <= 120 ? 15 : 30;
+  for (let s = step; s < durationSeconds; s += step) {
+    ticks.push({ offset: s, label: `+${s}s` });
+  }
+  return ticks;
+}
+
 export function HistorySelectionBar({
   anchorAt,
   availableCameras,
@@ -66,13 +82,46 @@ export function HistorySelectionBar({
 }: HistorySelectionBarProps) {
   const durationSeconds = getDurationSeconds(windowStart, windowEnd);
   const anchorOffsetSeconds = getSecondsOffset(anchorAt, windowStart, windowEnd);
+  const [localOffset, setLocalOffset] = useState(anchorOffsetSeconds);
+  const [isDragging, setIsDragging] = useState(false);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!isDragging) {
+      setLocalOffset(anchorOffsetSeconds);
+    }
+  }, [anchorOffsetSeconds, isDragging]);
+
+  const commitAnchor = useCallback(
+    (offset: number) => {
+      onAnchorChange(buildAnchorFromOffset(windowStart, offset));
+    },
+    [onAnchorChange, windowStart],
+  );
+
+  const debouncedCommit = useCallback(
+    (offset: number) => {
+      if (debounceRef.current !== null) {
+        clearTimeout(debounceRef.current);
+      }
+      debounceRef.current = setTimeout(() => {
+        commitAnchor(offset);
+        debounceRef.current = null;
+      }, 400);
+    },
+    [commitAnchor],
+  );
+
+  const windowStartMs = Date.parse(windowStart);
+  const currentTimeLabel = formatTime(windowStartMs + localOffset * 1000);
+  const ticks = buildTickMarks(durationSeconds);
 
   return (
     <section className="history-selection" data-testid="history-selection-region">
       <div className="history-selection__lead">
         <div>
-          <p className="page__eyebrow">选择与时间轴</p>
-          <h3 className="history-selection__title">共享回放锚点</h3>
+          <p className="page__eyebrow">时间选择</p>
+          <h3 className="history-selection__title">回放起始点</h3>
         </div>
         <p
           className="history-selection__anchor"
@@ -95,7 +144,7 @@ export function HistorySelectionBar({
               }}
               type="radio"
             />
-            <span>单摄像头回放</span>
+            <span>单路回放</span>
           </label>
           <label className="history-selection__choice">
             <input
@@ -107,12 +156,12 @@ export function HistorySelectionBar({
               }}
               type="radio"
             />
-            <span>同步回放</span>
+            <span>多路同步</span>
           </label>
         </fieldset>
 
         <fieldset className="history-selection__fieldset">
-          <legend className="history-selection__legend">主回放摄像头</legend>
+          <legend className="history-selection__legend">主摄像头</legend>
           {availableCameras.map((camera) => (
             <label key={`primary-${camera.camera_id}`} className="history-selection__choice">
               <input
@@ -124,13 +173,13 @@ export function HistorySelectionBar({
                 }}
                 type="radio"
               />
-              <span>{`回放摄像头 ${camera.display_name}`}</span>
+              <span>{camera.display_name}</span>
             </label>
           ))}
         </fieldset>
 
         <fieldset className="history-selection__fieldset">
-          <legend className="history-selection__legend">同步通道</legend>
+          <legend className="history-selection__legend">同步摄像头</legend>
           {availableCameras.map((camera) => {
             const isPrimary = camera.camera_id === primaryCameraId;
             const isIncluded = selectedCameraIds.includes(camera.camera_id);
@@ -145,7 +194,7 @@ export function HistorySelectionBar({
                   }}
                   type="checkbox"
                 />
-                <span>{`包含摄像头 ${camera.display_name}`}</span>
+                <span>{camera.display_name}</span>
               </label>
             );
           })}
@@ -154,32 +203,66 @@ export function HistorySelectionBar({
 
       <div className="history-selection__controls">
         <label className="history-selection__slider-label" htmlFor="history-anchor-slider">
-          共享回放锚点
+          回放起始点
         </label>
-        <input
-          aria-label="共享回放锚点"
-          className="history-selection__slider"
-          disabled={controlsDisabled}
-          id="history-anchor-slider"
-          max={durationSeconds}
-          min={0}
-          onChange={(event) => {
-            onAnchorChange(
-              buildAnchorFromOffset(windowStart, Number.parseInt(event.target.value, 10)),
-            );
-          }}
-          step={1}
-          type="range"
-          value={anchorOffsetSeconds}
-        />
+
+        <div className="history-slider-wrap">
+          {isDragging && (
+            <div
+              className="history-slider-tooltip"
+              style={{ left: `${(localOffset / durationSeconds) * 100}%` }}
+            >
+              {currentTimeLabel}
+            </div>
+          )}
+          <input
+            aria-label="回放起始点"
+            className="history-selection__slider"
+            id="history-anchor-slider"
+            max={durationSeconds}
+            min={0}
+            onInput={(event) => {
+              const v = Number.parseInt((event.target as HTMLInputElement).value, 10);
+              setLocalOffset(v);
+            }}
+            onPointerDown={() => {
+              setIsDragging(true);
+            }}
+            onPointerUp={(event) => {
+              setIsDragging(false);
+              commitAnchor(Number.parseInt((event.target as HTMLInputElement).value, 10));
+            }}
+            onChange={(event) => {
+              const v = Number.parseInt(event.target.value, 10);
+              setLocalOffset(v);
+              debouncedCommit(v);
+            }}
+            step={1}
+            type="range"
+            value={localOffset}
+          />
+          <div className="history-slider-ticks">
+            {ticks.map((tick) => (
+              <span
+                key={tick.offset}
+                className="history-slider-tick"
+                style={{ left: `${(tick.offset / durationSeconds) * 100}%` }}
+              >
+                {tick.label}
+              </span>
+            ))}
+          </div>
+        </div>
+
         <div className="history-selection__meta">
-          <span>{windowStart}</span>
-          <span>{windowEnd}</span>
+          <span>{formatTime(Date.parse(windowStart))}</span>
+          <span className="history-selection__meta-current">{currentTimeLabel}</span>
+          <span>{formatTime(Date.parse(windowEnd))}</span>
         </div>
       </div>
 
       {isRefreshing ? (
-        <p className="history-selection__status">正在刷新回放工作区...</p>
+        <p className="history-selection__status">加载中...</p>
       ) : null}
 
       <div className="history-selection__timelines">

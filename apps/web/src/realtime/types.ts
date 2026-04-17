@@ -54,6 +54,8 @@ export type RealtimeChannelSummary = {
   alert_count: number;
   latest_detection_count: number;
   latest_track_count: number;
+  latest_event_count: number;
+  latest_event_breakdown: Record<string, number> | null;
   focus_recommended: boolean;
   latest_error: string | null;
   history_handoff_url: string;
@@ -165,6 +167,7 @@ export type RealtimeOverlayTrack = {
   bbox: RealtimeOverlayBox;
   score: number;
   class_id: number;
+  event_label?: string | null;
 };
 
 export type RealtimeOverlayFrame = {

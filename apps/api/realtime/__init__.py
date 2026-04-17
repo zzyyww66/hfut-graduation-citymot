@@ -11,6 +11,7 @@ REALTIME_WS_EVENT_TYPES = (
     "event.created",
     "overlay.updated",
     "media.status.changed",
+    "track_event.created",
 )
 
 DEFAULT_REALTIME_EVENT_LIMIT = 25

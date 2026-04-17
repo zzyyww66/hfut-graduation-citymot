@@ -223,4 +223,35 @@ def stream_session_to_read(db: Session, stream_session: StreamSession) -> Stream
 
 
 def stream_sessions_to_read(db: Session, stream_sessions: list[StreamSession]) -> list[StreamSessionRead]:
-    return [stream_session_to_read(db, stream_session) for stream_session in stream_sessions]
+    from apps.api.analysis.binding_service import resolve_stream_analysis_bindings
+
+    bindings = resolve_stream_analysis_bindings(db, stream_sessions=stream_sessions)
+    result: list[StreamSessionRead] = []
+    for stream_session in stream_sessions:
+        analysis_binding = bindings.get(int(stream_session.id))
+        if analysis_binding is None:
+            analysis_binding = resolve_stream_analysis_binding(db, stream_session=stream_session)
+        result.append(
+            StreamSessionRead.model_validate(
+                {
+                    "id": stream_session.id,
+                    "camera_id": stream_session.camera_id,
+                    "status": stream_session.status,
+                    "health_state": stream_session.health_state,
+                    "reconnect_attempts": stream_session.reconnect_attempts,
+                    "reconnect_backoff_seconds": stream_session.reconnect_backoff_seconds,
+                    "normalized_source": stream_session.normalized_source,
+                    "last_error": stream_session.last_error,
+                    "analysis_state": analysis_binding.analysis_state,
+                    "analysis_origin": analysis_binding.analysis_origin,
+                    "active_result_version_id": analysis_binding.active_result_version_id,
+                    "active_analysis_job_id": analysis_binding.active_analysis_job_id,
+                    "analysis_failure_stage": analysis_binding.analysis_failure_stage,
+                    "analysis_failure_reason": analysis_binding.analysis_failure_reason,
+                    "started_at": stream_session.started_at,
+                    "last_heartbeat_at": stream_session.last_heartbeat_at,
+                    "stopped_at": stream_session.stopped_at,
+                }
+            )
+        )
+    return result

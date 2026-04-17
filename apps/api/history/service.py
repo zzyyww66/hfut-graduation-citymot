@@ -93,23 +93,27 @@ def _default_anchor_at(
     camera_id: int,
     result_version_id: int | None = None,
 ) -> datetime:
+    # Pick an anchor where the forward window has recording + result coverage.
+    # Use the start of the latest recording segment so the 30-second forward
+    # window overlaps with actual video data.
+    latest_segment = db.scalar(
+        select(RecordingSegment)
+        .where(
+            RecordingSegment.camera_id == camera_id,
+            RecordingSegment.status == "finalized",
+        )
+        .order_by(desc(RecordingSegment.start_timestamp), desc(RecordingSegment.id))
+    )
+    if latest_segment is not None:
+        return _normalize_utc(latest_segment.start_timestamp)
+
+    # No recordings at all — fall back to latest result frame
     frame_statement = select(FrameResult).where(FrameResult.camera_id == camera_id)
     if result_version_id is not None:
         frame_statement = frame_statement.where(FrameResult.analysis_result_version_id == result_version_id)
     latest_frame = db.scalar(frame_statement.order_by(desc(FrameResult.absolute_timestamp), desc(FrameResult.id)))
     if latest_frame is not None:
         return _normalize_utc(latest_frame.absolute_timestamp)
-
-    latest_segment = db.scalar(
-        select(RecordingSegment)
-        .where(RecordingSegment.camera_id == camera_id, RecordingSegment.status != "expired")
-        .order_by(desc(RecordingSegment.end_timestamp), desc(RecordingSegment.id))
-    )
-    if latest_segment is not None:
-        segment_end = _normalize_utc(latest_segment.end_timestamp)
-        step_seconds = 1.0 / max(float(latest_segment.fps), 1.0)
-        candidate = segment_end - timedelta(seconds=step_seconds)
-        return max(candidate, _normalize_utc(latest_segment.start_timestamp))
 
     return datetime.now(UTC)
 
@@ -405,9 +409,8 @@ def build_history_workspace(
         else _normalize_utc(anchor_at)
     )
     window_seconds = min(settings.history_default_window_seconds, settings.history_max_window_seconds)
-    half_window = timedelta(seconds=window_seconds / 2)
-    window_start = resolved_anchor_at - half_window
-    window_end = resolved_anchor_at + half_window
+    window_start = resolved_anchor_at
+    window_end = resolved_anchor_at + timedelta(seconds=window_seconds)
 
     timelines: list[HistoryTimelineRead] = []
     overlays: list[ResultOverlayRead] = []

@@ -71,11 +71,13 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
     );
   }
 
+  const hasSyncChannels =
+    replayMode === "synchronized" && workspace.secondary_channels.length > 0;
+
   return (
     <section className="page history-page">
       <div className="history-page__lead">
         <div>
-          <p className="page__eyebrow">历史分析工作区</p>
           <h2 className="page__title">历史分析</h2>
         </div>
         <p className="history-page__anchor" data-testid="history-anchor">
@@ -100,95 +102,100 @@ export function HistoryPage({ accessToken }: HistoryPageProps) {
         windowStart={workspace.selection.window_start}
       />
 
-      <div className="history-page__workspace">
+      {/* Video area: primary + optional secondary side by side */}
+      <div
+        className={
+          hasSyncChannels
+            ? "history-page__videos history-page__videos--sync"
+            : "history-page__videos"
+        }
+      >
         <HistoryPlaybackPanel
           anchorAt={workspace.selection.anchor_at}
           overlay={getOverlayByCameraId(workspace, workspace.primary_channel.camera_id)}
           primaryChannel={workspace.primary_channel}
         />
 
-        <aside
-          className="history-secondary-detail"
-          data-testid="history-secondary-detail-region"
-        >
-          {replayMode === "synchronized" && workspace.secondary_channels.length > 0 ? (
-            <section className="history-secondary-detail__channels">
-              <div className="history-secondary-detail__lead">
-                <div>
-                  <p className="page__eyebrow">同步通道</p>
-                  <h2 className="history-secondary-detail__title">辅助回放</h2>
-                </div>
-              </div>
+        {hasSyncChannels ? (
+          <section
+            className="history-page__secondary-videos"
+            data-testid="history-secondary-detail-region"
+          >
+            <div>
+              <h3 className="history-page__secondary-title">副摄像头</h3>
+            </div>
+            <div className="history-page__secondary-list">
+              {workspace.secondary_channels.map((channel) => (
+                <HistoryPlaybackCard
+                  key={channel.camera_id}
+                  anchorAt={workspace.selection.anchor_at}
+                  channel={channel}
+                  mediaLabel={`历史视频 ${channel.display_name}`}
+                  onPromote={() => {
+                    handlePromote(channel.camera_id);
+                  }}
+                  overlay={getOverlayByCameraId(workspace, channel.camera_id)}
+                  playbackTestId={`history-secondary-playback-${channel.camera_id}`}
+                  promoteDisabled={isRefreshing}
+                  promoteLabel="设为主画面"
+                  videoClassName="history-playback__video history-playback__video--secondary"
+                />
+              ))}
+            </div>
+          </section>
+        ) : null}
+      </div>
 
-              <div className="history-secondary-detail__list">
-                {workspace.secondary_channels.map((channel) => (
-                  <HistoryPlaybackCard
-                    key={channel.camera_id}
-                    anchorAt={workspace.selection.anchor_at}
-                    channel={channel}
-                    mediaLabel={`历史视频 ${channel.display_name}`}
-                    onPromote={() => {
-                      handlePromote(channel.camera_id);
-                    }}
-                    overlay={getOverlayByCameraId(workspace, channel.camera_id)}
-                    playbackTestId={`history-secondary-playback-${channel.camera_id}`}
-                    promoteDisabled={isRefreshing}
-                    promoteLabel={`切换为主回放`}
-                    videoClassName="history-playback__video history-playback__video--secondary"
-                  />
-                ))}
-              </div>
-            </section>
-          ) : null}
-
-          <HistoryDetailSummary
-            detailSummary={workspace.detail_summary}
-            exportCapabilities={workspace.export_capabilities}
-            serverTime={workspace.server_time}
-          />
-          <HistoryResultVersionPanel
-            disabled={isRefreshing}
-            onChange={handleResultVersionChange}
-            options={workspace.available_result_versions}
-            selectedResultVersionId={workspace.selected_result_version?.id ?? null}
-          />
-          <HistoryAnalysisJobsPanel
-            controlsDisabled={
-              isRefreshing ||
-              isAnalysisJobBusy ||
-              !workspace.analysis_job_capabilities.create
-            }
-            jobs={analysisJobs}
-            message={analysisJobMessage}
-            onRun={handleRunOfflineReanalysis}
-          />
-          <HistoryTrackSearchPanel
-            controlsDisabled={
-              isRefreshing ||
-              !workspace.track_search_capabilities.search ||
-              workspace.selected_result_version === null
-            }
-            coverageState={trackSearchCoverageState}
-            error={trackSearchError}
-            hasSearched={hasTrackSearchRun}
-            isSearching={isTrackSearchBusy}
-            minDurationSeconds={trackSearchMinDurationSeconds}
-            onMinDurationSecondsChange={setTrackSearchMinDurationSeconds}
-            onSearch={handleTrackSearch}
-            onSummaryStateChange={setTrackSearchSummaryState}
-            results={trackSearchResults}
-            summaryState={trackSearchSummaryState}
-            total={trackSearchTotal}
-          />
-          <HistoryExportPanel
-            controlsDisabled={isRefreshing}
-            exportCapabilities={workspace.export_capabilities}
-            exportStates={exportStates}
-            onExport={handleExport}
-            primaryCameraId={workspace.selection.primary_camera_id}
-            primaryCameraName={workspace.detail_summary.primary_camera_name}
-          />
-        </aside>
+      {/* Detail cards below videos */}
+      <div className="history-page__detail-cards">
+        <HistoryDetailSummary
+          detailSummary={workspace.detail_summary}
+          exportCapabilities={workspace.export_capabilities}
+          serverTime={workspace.server_time}
+        />
+        <HistoryResultVersionPanel
+          disabled={isRefreshing}
+          onChange={handleResultVersionChange}
+          options={workspace.available_result_versions}
+          selectedResultVersionId={workspace.selected_result_version?.id ?? null}
+        />
+        <HistoryAnalysisJobsPanel
+          accessToken={accessToken}
+          controlsDisabled={
+            isRefreshing ||
+            isAnalysisJobBusy ||
+            !workspace.analysis_job_capabilities.create
+          }
+          jobs={analysisJobs}
+          message={analysisJobMessage}
+          onRun={handleRunOfflineReanalysis}
+        />
+        <HistoryTrackSearchPanel
+          controlsDisabled={
+            isRefreshing ||
+            !workspace.track_search_capabilities.search ||
+            workspace.selected_result_version === null
+          }
+          coverageState={trackSearchCoverageState}
+          error={trackSearchError}
+          hasSearched={hasTrackSearchRun}
+          isSearching={isTrackSearchBusy}
+          minDurationSeconds={trackSearchMinDurationSeconds}
+          onMinDurationSecondsChange={setTrackSearchMinDurationSeconds}
+          onSearch={handleTrackSearch}
+          onSummaryStateChange={setTrackSearchSummaryState}
+          results={trackSearchResults}
+          summaryState={trackSearchSummaryState}
+          total={trackSearchTotal}
+        />
+        <HistoryExportPanel
+          controlsDisabled={isRefreshing}
+          exportCapabilities={workspace.export_capabilities}
+          exportStates={exportStates}
+          onExport={handleExport}
+          primaryCameraId={workspace.selection.primary_camera_id}
+          primaryCameraName={workspace.detail_summary.primary_camera_name}
+        />
       </div>
     </section>
   );

@@ -667,6 +667,30 @@ def build_channel_summaries(
         for event in recent_events
         if event.camera_id is not None and event.focus_recommended
     }
+
+    # Phase 9: batch query event counts per camera
+    from apps.api.db.models.events import TrackEvent as _TrackEvent
+
+    camera_ids = [camera.id for camera in cameras]
+    event_counts_by_camera: dict[int, tuple[int, dict[str, int] | None]] = {
+        cid: (0, None) for cid in camera_ids
+    }
+    if camera_ids:
+        _event_rows = db.execute(
+            select(
+                _TrackEvent.camera_id,
+                _TrackEvent.event_type,
+                func.count(_TrackEvent.id),
+            )
+            .where(_TrackEvent.camera_id.in_(camera_ids))
+            .group_by(_TrackEvent.camera_id, _TrackEvent.event_type)
+        ).all()
+        _breakdown_by_camera: dict[int, dict[str, int]] = {}
+        for _cam_id, _evt_type, _count in _event_rows:
+            _breakdown_by_camera.setdefault(int(_cam_id), {})[str(_evt_type)] = int(_count)
+        for _cam_id, _breakdown in _breakdown_by_camera.items():
+            event_counts_by_camera[_cam_id] = (sum(_breakdown.values()), _breakdown)
+
     summaries: list[RealtimeChannelSummaryRead] = []
     for camera in cameras:
         active_session = active_sessions_by_camera.get(camera.id)
@@ -714,6 +738,8 @@ def build_channel_summaries(
                 alert_count=0 if active_alert_counts is None else active_alert_counts.get(camera.id, 0),
                 latest_detection_count=int(latest_frame_summary["latest_detection_count"]),
                 latest_track_count=int(latest_frame_summary["latest_track_count"]),
+                latest_event_count=event_counts_by_camera.get(camera.id, (0, None))[0],
+                latest_event_breakdown=event_counts_by_camera.get(camera.id, (0, None))[1],
                 focus_recommended=camera.id in focus_recommended_cameras,
                 latest_error=latest_error,
                 analysis_state=analysis_state,
@@ -764,30 +790,35 @@ def build_media_descriptors(
         status = "unavailable"
         latest_segment_end = None
         if channel.active_stream_session_id is not None:
-            should_materialize = channel.camera_id in published_camera_ids
-            if not should_materialize:
-                status = "standby"
+            # Skip expensive HLS materialization when the frontend uses direct MP4 video_url
+            if channel.video_url:
+                status = "ready"
+                latest_segment_end = now
             else:
-                try:
-                    media_state = _describe_realtime_media_state(
-                        media_provider,
-                        db,
-                        camera_id=channel.camera_id,
-                        camera_slug=channel.camera_slug,
-                        stream_session_id=channel.active_stream_session_id,
-                        profile=profile,
-                    )
-                except Exception as exc:
-                    LOGGER.exception(
-                        "Failed to refresh realtime media for camera %s stream session %s: %s",
-                        channel.camera_id,
-                        channel.active_stream_session_id,
-                        exc,
-                    )
-                    status = "degraded"
+                should_materialize = channel.camera_id in published_camera_ids
+                if not should_materialize:
+                    status = "standby"
                 else:
-                    status = media_state.profiles[profile].status
-                    latest_segment_end = media_state.latest_segment_end
+                    try:
+                        media_state = _describe_realtime_media_state(
+                            media_provider,
+                            db,
+                            camera_id=channel.camera_id,
+                            camera_slug=channel.camera_slug,
+                            stream_session_id=channel.active_stream_session_id,
+                            profile=profile,
+                        )
+                    except Exception as exc:
+                        LOGGER.exception(
+                            "Failed to refresh realtime media for camera %s stream session %s: %s",
+                            channel.camera_id,
+                            channel.active_stream_session_id,
+                            exc,
+                        )
+                        status = "degraded"
+                    else:
+                        status = media_state.profiles[profile].status
+                        latest_segment_end = media_state.latest_segment_end
         descriptors.append(
             RealtimeMediaDescriptorRead(
                 camera_id=channel.camera_id,
