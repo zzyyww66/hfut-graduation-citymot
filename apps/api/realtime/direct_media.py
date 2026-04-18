@@ -72,6 +72,13 @@ class SourceDirectPrimaryHlsProvider:
         # successful pregen populates `_pregen_cache` so subsequent callers
         # bypass the lock entirely.
         self._pregen_key_locks: dict[str, Lock] = {}
+        # Probe results (fps / frame count / duration) for a given source file
+        # never change for static demo assets, so cache them keyed by
+        # (absolute path, mtime). Re-opening a 30-second MP4 just to read its
+        # metadata costs ~100-500ms via cv2.VideoCapture; on a dashboard call
+        # that fans out to 14 cameras the probes dominated the whole handler.
+        self._probe_cache: dict[str, tuple[float, _SourceVideoProbe]] = {}
+        self._probe_lock = Lock()
 
     # ------------------------------------------------------------------
     # Public API
@@ -420,6 +427,17 @@ class SourceDirectPrimaryHlsProvider:
         return source_path
 
     def _probe_source_video(self, source_path: Path) -> _SourceVideoProbe:
+        cache_key = str(source_path)
+        try:
+            mtime = source_path.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+
+        with self._probe_lock:
+            cached = self._probe_cache.get(cache_key)
+            if cached is not None and cached[0] == mtime:
+                return cached[1]
+
         capture = cv2.VideoCapture(str(source_path))
         try:
             if not capture.isOpened():
@@ -438,12 +456,15 @@ class SourceDirectPrimaryHlsProvider:
         if not math.isfinite(duration_seconds) or duration_seconds <= 0:
             raise OSError(f"Direct primary media could not probe duration for source video: {source_path}")
 
-        return _SourceVideoProbe(
+        probe = _SourceVideoProbe(
             path=source_path,
             fps=fps,
             frame_count=frame_count,
             duration_seconds=duration_seconds,
         )
+        with self._probe_lock:
+            self._probe_cache[cache_key] = (mtime, probe)
+        return probe
 
     def _playlist_asset_names(self, playlist_path: Path) -> tuple[str, ...]:
         lines = [line.strip() for line in playlist_path.read_text(encoding="utf-8").splitlines() if line.strip()]
