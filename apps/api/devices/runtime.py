@@ -7,10 +7,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Lock, Thread
 
-from sqlalchemy.orm import sessionmaker
 
 from apps.api.db.models.devices import Camera, StreamSession
-from apps.api.db.session import build_engine
+from apps.api.db.session import SessionLocal, get_default_engine
 from apps.api.devices.adapters import NormalizedSource, SourceAdapter, SourceProbe
 from apps.api.recordings.recorder import RecorderDescriptor, SegmentRecorder
 from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
@@ -69,13 +68,10 @@ class _SessionWorker:
         self._result_thread: Thread | None = None
         self._reconnect_attempts = 0
         self._last_error: str | None = None
-        self._engine = build_engine(descriptor.database_url)
-        self._session_factory = sessionmaker(
-            bind=self._engine,
-            autoflush=False,
-            autocommit=False,
-            future=True,
-        )
+        # Share the process-wide engine; per-worker engines would multiply
+        # connection pool usage by N cameras and exhaust pg_stat_activity.
+        self._engine = get_default_engine()
+        self._session_factory = SessionLocal
         self._recording_snapshot = RecordingRuntimeSnapshot(
             camera_id=descriptor.camera_id,
             writer_active=False,
@@ -571,7 +567,7 @@ class _SessionWorker:
                 self._result_replayer.close()
             if self._result_publisher is not None:
                 self._result_publisher.close()
-            self._engine.dispose()
+            # Engine is shared across workers; do not dispose.
 
 
 class IngestionRuntimeManager:

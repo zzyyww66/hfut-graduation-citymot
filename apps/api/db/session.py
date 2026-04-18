@@ -24,8 +24,8 @@ def build_engine(database_url: str) -> Engine:
         }
         engine_kwargs["poolclass"] = NullPool
     else:
-        # PostgreSQL: use default QueuePool with generous limits for 14-camera workload.
-        engine_kwargs["pool_size"] = 10
+        # PostgreSQL: pool sized for 14 camera workers + request handlers + reconciler.
+        engine_kwargs["pool_size"] = 20
         engine_kwargs["max_overflow"] = 20
         engine_kwargs["pool_pre_ping"] = True
     engine = create_engine(database_url, **engine_kwargs)
@@ -41,6 +41,21 @@ def get_engine() -> Engine:
 SessionLocal = sessionmaker(bind=get_engine(), autoflush=False, autocommit=False, future=True)
 
 
+def get_default_engine() -> Engine:
+    """Return the process-wide :class:`Engine` currently bound to ``SessionLocal``.
+
+    All runtime components (ingestion workers, recordings service, history
+    media helpers) must use this engine instead of building a fresh one, so
+    the connection pool is shared and ``pg_stat_activity`` stays within the
+    configured limits even with 14 demo cameras running concurrently.
+    """
+
+    bound = SessionLocal.kw.get("bind")
+    if bound is None:
+        raise RuntimeError("SessionLocal is not bound to an engine")
+    return bound
+
+
 def configure_session_local(database_url: str | None = None) -> Engine:
     """Rebind the global session factory to an explicit database URL."""
 
@@ -49,4 +64,10 @@ def configure_session_local(database_url: str | None = None) -> Engine:
     return engine
 
 
-__all__ = ["SessionLocal", "build_engine", "configure_session_local", "get_engine"]
+__all__ = [
+    "SessionLocal",
+    "build_engine",
+    "configure_session_local",
+    "get_default_engine",
+    "get_engine",
+]

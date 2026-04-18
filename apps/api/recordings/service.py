@@ -2,12 +2,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import desc, func, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
 from apps.api.db.models.devices import Camera
 from apps.api.db.models.recordings import RecordingSegment
-from apps.api.db.session import build_engine
+from apps.api.db.session import SessionLocal
 from apps.api.settings import get_settings
+
+# The ``database_url`` argument on the helpers below is retained for backwards
+# compatibility with call sites (the recorder thread still passes its
+# descriptor's URL). Each helper now uses the process-wide ``SessionLocal``
+# instead of spinning up a throwaway engine per call, so 14 concurrent
+# recorders no longer open 14 private connection pools.
 
 
 def _normalize_utc(timestamp: datetime) -> datetime:
@@ -65,25 +71,21 @@ def _apply_reconciled_terminal_state(
 
 
 def create_recording_segment(database_url: str, **kwargs) -> int:
-    engine = build_engine(database_url)
-    try:
-        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
-        with session_local() as session:
-            segment = RecordingSegment(
-                end_timestamp=kwargs["start_timestamp"],
-                fps=0.0,
-                frame_count=0,
-                duration_seconds=0.0,
-                status="writing",
-                integrity_flag="ok",
-                **kwargs,
-            )
-            session.add(segment)
-            session.commit()
-            session.refresh(segment)
-            return segment.id
-    finally:
-        engine.dispose()
+    del database_url  # kept for API compatibility; see module docstring
+    with SessionLocal() as session:
+        segment = RecordingSegment(
+            end_timestamp=kwargs["start_timestamp"],
+            fps=0.0,
+            frame_count=0,
+            duration_seconds=0.0,
+            status="writing",
+            integrity_flag="ok",
+            **kwargs,
+        )
+        session.add(segment)
+        session.commit()
+        session.refresh(segment)
+        return segment.id
 
 
 def get_next_recording_segment_index(
@@ -92,47 +94,39 @@ def get_next_recording_segment_index(
     camera_id: int,
     stream_session_id: int,
 ) -> int:
-    engine = build_engine(database_url)
-    try:
-        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
-        with session_local() as session:
-            last_index = session.scalar(
-                select(func.max(RecordingSegment.segment_index)).where(
-                    RecordingSegment.camera_id == camera_id,
-                    RecordingSegment.stream_session_id == stream_session_id,
-                )
+    del database_url
+    with SessionLocal() as session:
+        last_index = session.scalar(
+            select(func.max(RecordingSegment.segment_index)).where(
+                RecordingSegment.camera_id == camera_id,
+                RecordingSegment.stream_session_id == stream_session_id,
             )
-            return 0 if last_index is None else int(last_index) + 1
-    finally:
-        engine.dispose()
+        )
+        return 0 if last_index is None else int(last_index) + 1
 
 
 def finalize_recording_segment(database_url: str, segment_id: int, **kwargs) -> None:
-    engine = build_engine(database_url)
-    try:
-        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
-        with session_local() as session:
-            segment = session.get(RecordingSegment, segment_id)
-            if segment is None:
-                return
+    del database_url
+    with SessionLocal() as session:
+        segment = session.get(RecordingSegment, segment_id)
+        if segment is None:
+            return
 
-            start_timestamp = _normalize_utc(segment.start_timestamp)
-            end_timestamp = _normalize_utc(kwargs["end_timestamp"])
+        start_timestamp = _normalize_utc(segment.start_timestamp)
+        end_timestamp = _normalize_utc(kwargs["end_timestamp"])
 
-            segment.end_timestamp = end_timestamp
-            segment.status = kwargs["status"]
-            segment.integrity_flag = kwargs["integrity_flag"]
-            segment.frame_count = kwargs["frame_count"]
-            segment.duration_seconds = max(
-                (end_timestamp - start_timestamp).total_seconds(),
-                0.0,
-            )
-            segment.fps = segment.frame_count / max(segment.duration_seconds, 1e-6)
-            segment.last_error = kwargs.get("last_error")
-            session.add(segment)
-            session.commit()
-    finally:
-        engine.dispose()
+        segment.end_timestamp = end_timestamp
+        segment.status = kwargs["status"]
+        segment.integrity_flag = kwargs["integrity_flag"]
+        segment.frame_count = kwargs["frame_count"]
+        segment.duration_seconds = max(
+            (end_timestamp - start_timestamp).total_seconds(),
+            0.0,
+        )
+        segment.fps = segment.frame_count / max(segment.duration_seconds, 1e-6)
+        segment.last_error = kwargs.get("last_error")
+        session.add(segment)
+        session.commit()
 
 
 def touch_recording_segment(
@@ -142,24 +136,20 @@ def touch_recording_segment(
     end_timestamp: datetime,
     frame_count: int,
 ) -> None:
-    engine = build_engine(database_url)
-    try:
-        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
-        with session_local() as session:
-            segment = session.get(RecordingSegment, segment_id)
-            if segment is None or segment.status != "writing":
-                return
+    del database_url
+    with SessionLocal() as session:
+        segment = session.get(RecordingSegment, segment_id)
+        if segment is None or segment.status != "writing":
+            return
 
-            start_timestamp = _normalize_utc(segment.start_timestamp)
-            touched_at = _normalize_utc(end_timestamp)
-            segment.end_timestamp = touched_at
-            segment.frame_count = frame_count
-            segment.duration_seconds = max((touched_at - start_timestamp).total_seconds(), 0.0)
-            segment.fps = segment.frame_count / max(segment.duration_seconds, 1e-6)
-            session.add(segment)
-            session.commit()
-    finally:
-        engine.dispose()
+        start_timestamp = _normalize_utc(segment.start_timestamp)
+        touched_at = _normalize_utc(end_timestamp)
+        segment.end_timestamp = touched_at
+        segment.frame_count = frame_count
+        segment.duration_seconds = max((touched_at - start_timestamp).total_seconds(), 0.0)
+        segment.fps = segment.frame_count / max(segment.duration_seconds, 1e-6)
+        session.add(segment)
+        session.commit()
 
 
 def reconcile_recording_segment(
@@ -169,23 +159,19 @@ def reconcile_recording_segment(
     end_timestamp: datetime,
     last_error: str | None,
 ) -> None:
-    engine = build_engine(database_url)
-    try:
-        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
-        with session_local() as session:
-            segment = session.get(RecordingSegment, segment_id)
-            if segment is None:
-                return
+    del database_url
+    with SessionLocal() as session:
+        segment = session.get(RecordingSegment, segment_id)
+        if segment is None:
+            return
 
-            _apply_reconciled_terminal_state(
-                segment,
-                end_timestamp=end_timestamp,
-                last_error=last_error,
-            )
-            session.add(segment)
-            session.commit()
-    finally:
-        engine.dispose()
+        _apply_reconciled_terminal_state(
+            segment,
+            end_timestamp=end_timestamp,
+            last_error=last_error,
+        )
+        session.add(segment)
+        session.commit()
 
 
 def reconcile_stale_recording_segments(
@@ -196,34 +182,30 @@ def reconcile_stale_recording_segments(
     end_timestamp: datetime | None = None,
     last_error: str | None = None,
 ) -> None:
-    engine = build_engine(database_url)
-    try:
-        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
-        with session_local() as session:
-            stale_segments = session.scalars(
-                select(RecordingSegment)
-                .where(
-                    RecordingSegment.camera_id == camera_id,
-                    RecordingSegment.stream_session_id == stream_session_id,
-                    RecordingSegment.status == "writing",
-                )
-                .order_by(RecordingSegment.segment_index, RecordingSegment.id)
-            ).all()
-            if not stale_segments:
-                return
+    del database_url
+    with SessionLocal() as session:
+        stale_segments = session.scalars(
+            select(RecordingSegment)
+            .where(
+                RecordingSegment.camera_id == camera_id,
+                RecordingSegment.stream_session_id == stream_session_id,
+                RecordingSegment.status == "writing",
+            )
+            .order_by(RecordingSegment.segment_index, RecordingSegment.id)
+        ).all()
+        if not stale_segments:
+            return
 
-            reconciled_at = end_timestamp or datetime.now(UTC)
-            for segment in stale_segments:
-                _apply_reconciled_terminal_state(
-                    segment,
-                    end_timestamp=reconciled_at,
-                    last_error=last_error,
-                )
-                session.add(segment)
+        reconciled_at = end_timestamp or datetime.now(UTC)
+        for segment in stale_segments:
+            _apply_reconciled_terminal_state(
+                segment,
+                end_timestamp=reconciled_at,
+                last_error=last_error,
+            )
+            session.add(segment)
 
-            session.commit()
-    finally:
-        engine.dispose()
+        session.commit()
 
 
 def mark_recording_segment_failed(
@@ -234,31 +216,27 @@ def mark_recording_segment_failed(
     frame_count: int,
     last_error: str | None,
 ) -> None:
-    engine = build_engine(database_url)
-    try:
-        session_local = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
-        with session_local() as session:
-            segment = session.get(RecordingSegment, segment_id)
-            if segment is None:
-                return
+    del database_url
+    with SessionLocal() as session:
+        segment = session.get(RecordingSegment, segment_id)
+        if segment is None:
+            return
 
-            start_timestamp = _normalize_utc(segment.start_timestamp)
-            failed_at = _normalize_utc(end_timestamp)
+        start_timestamp = _normalize_utc(segment.start_timestamp)
+        failed_at = _normalize_utc(end_timestamp)
 
-            segment.end_timestamp = failed_at
-            segment.status = "failed"
-            segment.integrity_flag = "corrupt"
-            segment.frame_count = frame_count
-            segment.duration_seconds = max(
-                (failed_at - start_timestamp).total_seconds(),
-                0.0,
-            )
-            segment.fps = segment.frame_count / max(segment.duration_seconds, 1e-6)
-            segment.last_error = last_error
-            session.add(segment)
-            session.commit()
-    finally:
-        engine.dispose()
+        segment.end_timestamp = failed_at
+        segment.status = "failed"
+        segment.integrity_flag = "corrupt"
+        segment.frame_count = frame_count
+        segment.duration_seconds = max(
+            (failed_at - start_timestamp).total_seconds(),
+            0.0,
+        )
+        segment.fps = segment.frame_count / max(segment.duration_seconds, 1e-6)
+        segment.last_error = last_error
+        session.add(segment)
+        session.commit()
 
 
 def list_recording_segments(
