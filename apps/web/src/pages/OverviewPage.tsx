@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { Activity, AlertTriangle, Clock, Cpu, Timer, Users, Video } from "lucide-react";
 
+import { buildApiUrl } from "../lib/api";
 import { listCameras, listEdgeNodes, listStreamSessions } from "../devices/deviceApi";
 import type { Camera, EdgeNode, SessionStatus, StreamSession } from "../devices/types";
 import { getCameraStatisticsSummary, getTrafficTrend, queryTrackEvents } from "../events/eventsApi";
@@ -277,7 +278,12 @@ export function OverviewPage({ accessToken }: OverviewPageProps) {
           ) : (
             <div className={styles.grid}>
               {cameras.map((cam) => (
-                <CameraTile key={cam.id} camera={cam} session={latestSessionFor(cam, sessions)} />
+                <CameraTile
+                  key={cam.id}
+                  camera={cam}
+                  session={latestSessionFor(cam, sessions)}
+                  accessToken={accessToken}
+                />
               ))}
             </div>
           )}
@@ -321,15 +327,68 @@ function LegendItem({ tone, label, value }: { tone: StatusTone; label: string; v
   );
 }
 
-function CameraTile({ camera, session }: { camera: Camera; session: StreamSession | null }) {
+function CameraTile({
+  camera,
+  session,
+  accessToken,
+}: {
+  camera: Camera;
+  session: StreamSession | null;
+  accessToken: string;
+}) {
   const stream = session ? sessionTone(session.status) : "off";
   const analysis = session ? analysisTone(session.analysis_state) : "off";
   const badge = STATUS_BADGE[session?.status ?? "idle"];
+  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!accessToken) {
+      return;
+    }
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    (async () => {
+      try {
+        const url = await buildApiUrl(`/devices/cameras/${camera.id}/thumbnail.jpg`);
+        const res = await fetch(url, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (cancelled || !res.ok) {
+          return;
+        }
+        const blob = await res.blob();
+        if (cancelled) {
+          return;
+        }
+        objectUrl = URL.createObjectURL(blob);
+        setThumbUrl(objectUrl);
+      } catch {
+        // Leave the icon placeholder in place.
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (objectUrl !== null) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [accessToken, camera.id]);
+
   return (
     <Link to="/realtime" className={styles.cameraLink} aria-label={`打开 ${camera.name} 实时监控`}>
       <article className={styles.cameraCard}>
         <div className={styles.thumb}>
-          <div className={styles.thumbIcon}><Video size={22} strokeWidth={1.5} /></div>
+          {thumbUrl === null ? (
+            <div className={styles.thumbIcon}><Video size={22} strokeWidth={1.5} /></div>
+          ) : (
+            <img
+              src={thumbUrl}
+              alt={`${camera.name} 首帧缩略图`}
+              className={styles.thumbImg}
+              loading="lazy"
+              decoding="async"
+            />
+          )}
           <div className={styles.thumbBadge}>
             <StatusDot tone={badge.tone} size="sm" />
             <span>{badge.label}</span>
