@@ -66,6 +66,12 @@ class SourceDirectPrimaryHlsProvider:
         # Cache of pre-generated segments per (camera_slug, session_id).
         self._pregen_cache: dict[str, _PregenResult] = {}
         self._pregen_lock = Lock()
+        # Per-key locks serialize pregen for the same camera/session so that
+        # concurrent callers don't race to spawn duplicate ffmpeg pipelines;
+        # different keys still run in parallel. Entries are short-lived: a
+        # successful pregen populates `_pregen_cache` so subsequent callers
+        # bypass the lock entirely.
+        self._pregen_key_locks: dict[str, Lock] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -236,14 +242,25 @@ class SourceDirectPrimaryHlsProvider:
                 seg0 = cached.profile_root / "segment-000000.ts"
                 if seg0.exists():
                     return cached
+            key_lock = self._pregen_key_locks.setdefault(cache_key, Lock())
 
-        # Pre-generate outside the lock (ffmpeg is slow).
-        profile_root = self._profile_root(camera_slug, stream_session_id)
-        result = self._run_full_segmentation(profile_root=profile_root, probe=probe)
+        # Serialize concurrent pregen for the same key while keeping other keys
+        # parallel. The ffmpeg run stays inside this per-key lock so two threads
+        # never race to produce the same segment set.
+        with key_lock:
+            with self._pregen_lock:
+                cached = self._pregen_cache.get(cache_key)
+                if cached is not None:
+                    seg0 = cached.profile_root / "segment-000000.ts"
+                    if seg0.exists():
+                        return cached
 
-        with self._pregen_lock:
-            self._pregen_cache[cache_key] = result
-        return result
+            profile_root = self._profile_root(camera_slug, stream_session_id)
+            result = self._run_full_segmentation(profile_root=profile_root, probe=probe)
+
+            with self._pregen_lock:
+                self._pregen_cache[cache_key] = result
+            return result
 
     def _run_full_segmentation(
         self,
