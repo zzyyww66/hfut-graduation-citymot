@@ -56,12 +56,40 @@ _VIDEO_RESOLUTION_CACHE: dict[int, tuple[int | None, int | None]] = {}
 
 
 def _probe_video_resolution_for_camera(camera_id: int) -> tuple[int | None, int | None]:
-    """Return (width, height) for a camera's source video, cached in-process."""
+    """Return (width, height) for a camera's source video.
+
+    Lookup order:
+    1. Process-local cache
+    2. cameras.frame_width / frame_height persisted by
+       apps/api/bootstrap/camera_resolutions.py at startup
+    3. ffprobe fallback (only on cache + DB misses); the observed
+       dimensions are written back to the DB so subsequent request-path
+       calls skip the subprocess entirely.
+    """
     if camera_id in _VIDEO_RESOLUTION_CACHE:
         return _VIDEO_RESOLUTION_CACHE[camera_id]
 
     width: int | None = None
     height: int | None = None
+
+    camera_slug: str | None = None
+    try:
+        with SessionLocal() as session:
+            row = session.execute(
+                select(Camera.slug, Camera.frame_width, Camera.frame_height).where(
+                    Camera.id == camera_id
+                )
+            ).one_or_none()
+            if row is not None:
+                camera_slug = str(row.slug) if row.slug is not None else None
+                stored_width = row.frame_width
+                stored_height = row.frame_height
+                if stored_width is not None and stored_height is not None:
+                    _VIDEO_RESOLUTION_CACHE[camera_id] = (int(stored_width), int(stored_height))
+                    return int(stored_width), int(stored_height)
+    except Exception:
+        LOGGER.debug("Failed to read persisted frame size for camera %d", camera_id, exc_info=True)
+
     try:
         from apps.api.platform.subprocess import run_bounded
         from apps.api.settings import get_settings
@@ -70,12 +98,8 @@ def _probe_video_resolution_for_camera(camera_id: int) -> tuple[int | None, int 
         settings = get_settings()
         manifest = load_replay_dataset_manifest(settings.result_manifest_path)
         camera = None
-        with SessionLocal() as session:
-            camera_row = session.execute(
-                select(Camera.slug).where(Camera.id == camera_id)
-            ).scalar_one_or_none()
-        if camera_row is not None:
-            camera = manifest.channels_by_camera_slug.get(str(camera_row))
+        if camera_slug is not None:
+            camera = manifest.channels_by_camera_slug.get(camera_slug)
         if camera is not None and camera.video_path.is_file():
             result = run_bounded(
                 [
@@ -95,8 +119,30 @@ def _probe_video_resolution_for_camera(camera_id: int) -> tuple[int | None, int 
     except Exception:
         LOGGER.debug("Failed to probe video resolution for camera %d", camera_id, exc_info=True)
 
+    if width is not None and height is not None:
+        try:
+            with SessionLocal() as session:
+                session.execute(
+                    sa_update_camera_frame_dimensions(camera_id=camera_id, width=width, height=height)
+                )
+                session.commit()
+        except Exception:
+            LOGGER.debug("Failed to persist frame size for camera %d", camera_id, exc_info=True)
+
     _VIDEO_RESOLUTION_CACHE[camera_id] = (width, height)
     return width, height
+
+
+def sa_update_camera_frame_dimensions(*, camera_id: int, width: int, height: int):
+    """Return the UPDATE statement that persists a probed camera resolution."""
+
+    from sqlalchemy import update
+
+    return (
+        update(Camera)
+        .where(Camera.id == camera_id)
+        .values(frame_width=width, frame_height=height)
+    )
 
 
 def _result_version_slug(source_type: str, result_version_slug: str | None = None) -> str:

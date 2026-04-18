@@ -6,6 +6,7 @@ import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from apps.api.bootstrap.camera_resolutions import preload_camera_frame_dimensions
 from apps.api.bootstrap.hls_preheat import preheat_demo_primary_hls
 from apps.api.db.session import SessionLocal
 from apps.api.analysis.runtime import get_analysis_runtime_manager
@@ -45,6 +46,14 @@ def _launch_hls_preheat() -> None:
         return
 
     def _target() -> None:
+        try:
+            # Populate cameras.frame_width/height so request-path overlays
+            # never need to shell out to ffprobe. Runs before HLS preheat
+            # because the dimensions feed overlay rendering that piggybacks
+            # on the same daemon.
+            preload_camera_frame_dimensions()
+        except Exception:
+            LOGGER.exception("camera frame dimension preload terminated unexpectedly")
         try:
             preheat_demo_primary_hls(concurrency=settings.hls_preheat_concurrency)
         except Exception:
