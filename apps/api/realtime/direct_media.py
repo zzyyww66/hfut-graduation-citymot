@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import math
-import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,6 +11,7 @@ import cv2
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import StreamSession
+from apps.api.platform.subprocess import run_bounded
 from apps.api.realtime.media import RealtimeHlsProfileState, RealtimeHlsSessionState
 from apps.api.settings import get_settings
 
@@ -297,12 +297,7 @@ class SourceDirectPrimaryHlsProvider:
             "-hls_segment_filename", str(profile_root / "segment-%06d.ts"),
             str(profile_root / "_full_playlist.m3u8"),
         ]
-        completed = subprocess.run(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        completed = run_bounded(command, kind="ffmpeg")
         if completed.returncode != 0:
             raise RuntimeError(
                 completed.stderr.strip()

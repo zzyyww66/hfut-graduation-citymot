@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import math
 from pathlib import Path
 import shutil
-import subprocess
+import subprocess  # noqa: F401  # for CalledProcessError caught below
 import tempfile
 from uuid import uuid4
 
@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from apps.api.db.models import RecordingSegment
 from apps.api.history.provider import get_history_media_provider
 from apps.api.media.live_session_provider import get_live_session_media_provider
+from apps.api.platform.subprocess import run_bounded
 from apps.api.platform_contract import PHASE_ONE_TRACKING_BASELINE
 from apps.api.settings import get_settings
 
@@ -116,7 +117,7 @@ def _resolve_tracker_config_path(tracker_type: str | None = None) -> tuple[str, 
 
 def _probe_frame_timestamps_ms(*, playlist_path: Path) -> list[int]:
     try:
-        completed = subprocess.run(
+        completed = run_bounded(
             [
                 "ffprobe",
                 "-v",
@@ -129,9 +130,8 @@ def _probe_frame_timestamps_ms(*, playlist_path: Path) -> list[int]:
                 "default=noprint_wrappers=1:nokey=1",
                 str(playlist_path),
             ],
+            kind="ffprobe",
             check=True,
-            capture_output=True,
-            text=True,
         )
     except subprocess.CalledProcessError as error:
         raise RunnerPreparationError(_format_subprocess_failure("ffprobe", error)) from error
@@ -399,7 +399,7 @@ def _run_boxmot_tracking(
     baseline = dict(PHASE_ONE_TRACKING_BASELINE)
     with tempfile.TemporaryDirectory(prefix=f"phase8-offline-reanalysis-{camera_id}-") as run_root:
         try:
-            subprocess.run(
+            run_bounded(
                 [
                     "uv",
                     "run",
@@ -423,9 +423,8 @@ def _run_boxmot_tracking(
                     "--tracker-config",
                     str(tracker_config_path),
                 ],
+                kind="boxmot",
                 check=True,
-                capture_output=True,
-                text=True,
             )
         except subprocess.CalledProcessError as error:
             raise TrackerExecutionError(_format_subprocess_failure("BoxMOT tracking", error)) from error
@@ -458,7 +457,7 @@ def _frames_from_playlist(
     frames_root.mkdir(parents=True, exist_ok=False)
     try:
         try:
-            subprocess.run(
+            run_bounded(
                 [
                     "ffmpeg",
                     "-y",
@@ -468,9 +467,9 @@ def _frames_from_playlist(
                     str(playlist_path),
                     str(frames_root / "%06d.jpg"),
                 ],
+                kind="ffmpeg",
+                timeout=120.0,
                 check=True,
-                capture_output=True,
-                text=True,
             )
         except subprocess.CalledProcessError as error:
             raise RunnerPreparationError(_format_subprocess_failure("ffmpeg extraction", error)) from error

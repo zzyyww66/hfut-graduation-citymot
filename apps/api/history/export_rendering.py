@@ -5,12 +5,12 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 import shutil
-import subprocess
 
 import cv2
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import HistoryExportAsset, HistoryExportJob
+from apps.api.platform.subprocess import run_bounded
 from apps.api.recordings.service import build_recording_gaps, list_recording_segments
 from apps.api.results.schemas import ResultOverlayFrameRead
 from apps.api.results.service import query_camera_result_overlay
@@ -378,7 +378,7 @@ def materialize_clip_export(
             "yuv420p",
             str(asset_path),
         ]
-        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        completed = run_bounded(command, kind="ffmpeg", timeout=120.0)
         if completed.returncode != 0:
             raise HistoryExportRenderError(
                 completed.stderr.strip() or completed.stdout.strip() or "ffmpeg failed while building the clip export."

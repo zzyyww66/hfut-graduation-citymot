@@ -63,29 +63,29 @@ def _probe_video_resolution_for_camera(camera_id: int) -> tuple[int | None, int 
     width: int | None = None
     height: int | None = None
     try:
-        import subprocess
+        from apps.api.platform.subprocess import run_bounded
         from apps.api.settings import get_settings
         from apps.api.results.package import load_replay_dataset_manifest
 
         settings = get_settings()
         manifest = load_replay_dataset_manifest(settings.result_manifest_path)
         camera = None
-        camera_row = SessionLocal().execute(
-            select(Camera.slug).where(Camera.id == camera_id)
-        ).scalar_one_or_none()
+        with SessionLocal() as session:
+            camera_row = session.execute(
+                select(Camera.slug).where(Camera.id == camera_id)
+            ).scalar_one_or_none()
         if camera_row is not None:
             camera = manifest.channels_by_camera_slug.get(str(camera_row))
         if camera is not None and camera.video_path.is_file():
-            result = subprocess.run(
+            result = run_bounded(
                 [
                     "ffprobe", "-v", "quiet",
                     "-show_entries", "stream=width,height",
                     "-of", "csv=p=0",
                     str(camera.video_path),
                 ],
-                capture_output=True,
-                text=True,
-                timeout=5,
+                kind="ffprobe",
+                timeout=5.0,
             )
             if result.returncode == 0:
                 parts = result.stdout.strip().split(",")

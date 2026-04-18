@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import RecordingSegment
+from apps.api.platform.subprocess import run_bounded
 from apps.api.realtime import HLS_MEDIA_PROFILES
 from apps.api.settings import get_settings
 
@@ -544,12 +544,7 @@ class RecordingSegmentHlsProvider:
             "mpegts",
             str(output_path),
         ]
-        completed = subprocess.run(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        completed = run_bounded(command, kind="ffmpeg", timeout=30.0)
         if completed.returncode != 0:
             raise RuntimeError(
                 f"ffmpeg failed for {source_segment.directory}: {completed.stderr.strip() or completed.stdout.strip()}"

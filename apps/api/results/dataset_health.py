@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import math
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import cv2
 
+from apps.api.platform.subprocess import SubprocessTimeoutError, run_bounded
 from apps.api.results.package import (
     ReplayChannelManifest,
     ReplayDatasetManifestError,
@@ -20,7 +20,7 @@ def probe_replay_video_codec_metadata(video_path: Path) -> dict[str, str | None]
     """Return codec-level metadata when ffprobe is available for the source video."""
 
     try:
-        completed = subprocess.run(
+        completed = run_bounded(
             [
                 "ffprobe",
                 "-v",
@@ -33,11 +33,9 @@ def probe_replay_video_codec_metadata(video_path: Path) -> dict[str, str | None]
                 "json",
                 str(video_path),
             ],
-            capture_output=True,
-            text=True,
-            check=False,
+            kind="ffprobe",
         )
-    except OSError:
+    except (OSError, SubprocessTimeoutError):
         return None
 
     if completed.returncode != 0:
