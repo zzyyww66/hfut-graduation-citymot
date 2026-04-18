@@ -1,5 +1,5 @@
 /* =========================================================
-   RealtimePage · three-column control surface
+   RealtimePage · two-column control surface (stage + feed)
    ========================================================= */
 
 .page {
@@ -8,10 +8,10 @@
   padding-bottom: var(--sp-8);
 }
 
-/* ── Three column grid ─────────────────────────────────── */
+/* ── Two column grid: stage left, feed right ──────────── */
 .grid {
   display: grid;
-  grid-template-columns: 240px minmax(0, 1fr) 360px;
+  grid-template-columns: minmax(0, 1fr) 360px;
   gap: var(--sp-4);
   align-items: stretch;
   min-height: 0;
@@ -19,7 +19,7 @@
 
 @media (max-width: 1280px) {
   .grid {
-    grid-template-columns: 200px minmax(0, 1fr) 320px;
+    grid-template-columns: minmax(0, 1fr) 320px;
   }
 }
 
@@ -27,70 +27,11 @@
   .grid {
     grid-template-columns: 1fr;
   }
-  .feed { order: 3; }
+  .feed { order: 2; }
   .stage { order: 1; }
-  .icons { order: 2; }
 }
 
-/* ── Channel icon grid (left) ──────────────────────────── */
-.icons {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: var(--sp-2);
-  align-content: start;
-  padding: var(--sp-3);
-  background: var(--c-bg-elev-1);
-  border: 1px solid var(--c-border);
-  border-radius: var(--rd-lg);
-  min-height: 0;
-}
-
-.iconCell {
-  position: relative;
-  padding: 0;
-  border: 1px solid var(--c-border);
-  background: var(--c-bg-inset);
-  border-radius: var(--rd-md);
-  overflow: hidden;
-  cursor: pointer;
-  aspect-ratio: 16 / 9;
-  transition: border-color var(--mo-fast) var(--mo-ease);
-}
-
-.iconCell:hover {
-  border-color: var(--c-border-strong);
-}
-
-.iconCell:focus-visible {
-  outline: none;
-  box-shadow: var(--sh-focus);
-}
-
-.iconCell[data-active="true"] {
-  border-color: var(--c-primary);
-  box-shadow: 0 0 0 1px var(--c-primary);
-}
-
-.iconThumb {
-  width: 100%;
-  height: 100%;
-  display: block;
-  object-fit: cover;
-  background: #0b0f16;
-}
-
-.iconHealthCluster {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  display: inline-flex;
-  gap: 3px;
-  padding: 2px 4px;
-  border-radius: var(--rd-pill);
-  background: rgba(15, 23, 42, 0.55);
-  backdrop-filter: blur(4px);
-}
-
+/* ── Health indicator dots (reused by strip tiles) ─────── */
 .iconHealthDot {
   width: 6px;
   height: 6px;
@@ -101,50 +42,6 @@
 .iconHealthDot[data-tone="on"]   { background: var(--c-success); }
 .iconHealthDot[data-tone="warn"] { background: var(--c-warning); }
 .iconHealthDot[data-tone="error"]{ background: var(--c-danger); }
-
-.iconAlertBadge {
-  position: absolute;
-  bottom: 4px;
-  left: 4px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 16px;
-  padding: 0 5px;
-  border-radius: var(--rd-pill);
-  background: var(--c-danger);
-  color: var(--c-text-inverse);
-  font-size: 10px;
-  font-weight: var(--fw-semibold);
-  letter-spacing: 0.02em;
-}
-
-.iconName {
-  position: absolute;
-  bottom: 4px;
-  right: 6px;
-  max-width: calc(100% - 32px);
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font-size: 11px;
-  color: var(--c-text-inverse);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
-}
-
-.iconKbd {
-  position: absolute;
-  top: 4px;
-  left: 4px;
-  padding: 1px 5px;
-  border-radius: var(--rd-xs);
-  background: rgba(15, 23, 42, 0.6);
-  color: var(--c-text-inverse);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  letter-spacing: 0.02em;
-}
 
 /* ── Primary stage (center) ────────────────────────────── */
 .stage {
