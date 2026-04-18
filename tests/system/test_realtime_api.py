@@ -789,6 +789,12 @@ def test_realtime_dashboard_snapshot_dedupes_runtime_platform_event_rows_across_
         session.add_all([offline_session, offline_camera])
         session.commit()
 
+    # A2: GETs no longer mutate PlatformRuntimeEventState. Drive the
+    # reconciler synchronously before each GET so subsequent reads and
+    # dedupe assertions observe the reconciled rows.
+    with SessionLocal() as session:
+        realtime_service.reconcile_platform_runtime_events(session)
+
     first_response = client.get("/api/v1/realtime/dashboard", headers=headers)
     second_response = client.get("/api/v1/realtime/dashboard", headers=headers)
 
@@ -837,6 +843,12 @@ def test_realtime_dashboard_reactivated_platform_condition_preserves_history_wit
         session.add_all([offline_session, offline_camera])
         session.commit()
 
+    # A2: state changes no longer mutate PlatformRuntimeEventState during the
+    # GET handler. Reconcile synchronously after every transition so the next
+    # dashboard GET reflects the updated state and event IDs.
+    with SessionLocal() as session:
+        realtime_service.reconcile_platform_runtime_events(session)
+
     first_response = client.get("/api/v1/realtime/dashboard", headers=headers)
     assert first_response.status_code == 200
 
@@ -854,6 +866,9 @@ def test_realtime_dashboard_reactivated_platform_condition_preserves_history_wit
         session.add_all([recovered_session, recovered_camera])
         session.commit()
 
+    with SessionLocal() as session:
+        realtime_service.reconcile_platform_runtime_events(session)
+
     recovered_response = client.get("/api/v1/realtime/dashboard", headers=headers)
     assert recovered_response.status_code == 200
 
@@ -870,6 +885,9 @@ def test_realtime_dashboard_reactivated_platform_condition_preserves_history_wit
         reactivated_camera.last_error = "Heartbeat lost from edge device"
         session.add_all([reactivated_session, reactivated_camera])
         session.commit()
+
+    with SessionLocal() as session:
+        realtime_service.reconcile_platform_runtime_events(session)
 
     reactivated_response = client.get("/api/v1/realtime/dashboard", headers=headers)
     assert reactivated_response.status_code == 200
@@ -929,6 +947,11 @@ def test_realtime_dashboard_clears_platform_active_state_when_condition_resolves
         session.add_all([offline_session, offline_camera])
         session.commit()
 
+    # A2: state changes now flow through the reconciler. Drive it synchronously
+    # before each GET/DB inspection so the test observes deterministic state.
+    with SessionLocal() as session:
+        realtime_service.reconcile_platform_runtime_events(session)
+
     first_response = client.get("/api/v1/realtime/dashboard", headers=headers)
     assert first_response.status_code == 200
 
@@ -956,6 +979,9 @@ def test_realtime_dashboard_clears_platform_active_state_when_condition_resolves
         recovered_camera.last_error = None
         session.add_all([recovered_session, recovered_camera])
         session.commit()
+
+    with SessionLocal() as session:
+        realtime_service.reconcile_platform_runtime_events(session)
 
     recovered_response = client.get("/api/v1/realtime/dashboard", headers=headers)
     assert recovered_response.status_code == 200
