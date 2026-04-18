@@ -43,6 +43,7 @@ class RuntimeSessionDescriptor:
     adapter: SourceAdapter
     reconnect_backoff_seconds: int
     health_poll_interval_seconds: float
+    heartbeat_persist_interval_seconds: float
     recordings_root: str
     recording_enabled: bool
     recording_segment_duration_seconds: int
@@ -227,8 +228,13 @@ class _SessionWorker:
             self._initial_state_ready.set()
 
     def _running_heartbeat_interval(self) -> timedelta:
-        # Keep hot frame loops from monopolizing lightweight databases with heartbeat writes.
-        return timedelta(seconds=max(self.descriptor.health_poll_interval_seconds, 0.05))
+        # Persist "running" heartbeats at most once every N seconds so 14
+        # cameras do not generate ~28 UPDATE statements per second against
+        # stream_sessions + cameras. Status / health / error transitions bypass
+        # this throttle (they flow through _persist_runtime_state immediately).
+        return timedelta(
+            seconds=max(self.descriptor.heartbeat_persist_interval_seconds, 0.05)
+        )
 
     def _should_persist_running_heartbeat(self, heartbeat_at: datetime) -> bool:
         if self._last_running_heartbeat_at is None:

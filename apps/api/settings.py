@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     rtsp_connect_timeout_seconds: int = Field(default=10, gt=0)
     stream_reconnect_backoff_seconds: int = Field(default=5, gt=0)
     stream_health_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    stream_heartbeat_persist_interval_seconds: float = Field(default=5.0, gt=0)
     recording_enabled: bool = False
     recording_segment_duration_seconds: int = Field(default=15, gt=0)
     recording_retention_days: int = Field(default=7, gt=0)
