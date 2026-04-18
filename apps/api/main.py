@@ -1,10 +1,12 @@
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from apps.api.bootstrap.hls_preheat import preheat_demo_primary_hls
 from apps.api.db.session import SessionLocal
 from apps.api.analysis.runtime import get_analysis_runtime_manager
 from apps.api.devices.runtime import get_ingestion_runtime_manager
@@ -28,6 +30,34 @@ LOGGER = logging.getLogger(__name__)
 ANYIO_WORKER_THREAD_LIMIT = 128
 
 
+def _launch_hls_preheat() -> None:
+    """Start a detached daemon that pre-generates demo HLS segments.
+
+    Runs outside the lifespan await path so FastAPI can begin serving requests
+    immediately. ffmpeg concurrency is capped inside the preheat helper; the
+    request-path fallback (A6 ``run_bounded``) still handles any camera that
+    the preheat thread hasn't finished yet.
+    """
+
+    settings = get_settings()
+    if not settings.hls_preheat_enabled:
+        LOGGER.info("HLS preheat disabled via CITYMOT_HLS_PREHEAT_ENABLED=false")
+        return
+
+    def _target() -> None:
+        try:
+            preheat_demo_primary_hls(concurrency=settings.hls_preheat_concurrency)
+        except Exception:
+            LOGGER.exception("HLS preheat daemon terminated unexpectedly")
+
+    thread = threading.Thread(
+        target=_target,
+        name="citymot-hls-preheat",
+        daemon=True,
+    )
+    thread.start()
+
+
 @asynccontextmanager
 async def app_lifespan(_: FastAPI):
     # Starlette schedules sync request handlers, Depends(get_db) generators,
@@ -45,6 +75,7 @@ async def app_lifespan(_: FastAPI):
     get_analysis_runtime_manager().start()
     reconciler = get_event_state_reconciler()
     reconciler.start()
+    _launch_hls_preheat()
     try:
         yield
     finally:

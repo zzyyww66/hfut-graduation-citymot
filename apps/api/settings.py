@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     subprocess_ffmpeg_timeout_seconds: float = Field(default=60.0, gt=0)
     subprocess_ffprobe_timeout_seconds: float = Field(default=10.0, gt=0)
     subprocess_boxmot_timeout_seconds: float = Field(default=900.0, gt=0)
+    hls_preheat_enabled: bool = True
+    hls_preheat_concurrency: int = Field(default=4, gt=0, le=16)
 
     @field_validator("demo_cache_camera_ids")
     @classmethod
