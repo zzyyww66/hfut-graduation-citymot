@@ -12,13 +12,19 @@ export type HlsPlaybackState = {
   videoHeight: number | null;
 };
 
+export type HlsUnavailableReason = "not_found" | "service_unavailable";
+
 type HlsVideoProps = Omit<VideoHTMLAttributes<HTMLVideoElement>, "src"> & {
   enabled?: boolean;
   media: RealtimeMediaDescriptor | null;
   onPlaybackStateChange?: (state: HlsPlaybackState | null) => void;
+  onTicketExpired?: () => void;
+  onUnavailable?: (reason: HlsUnavailableReason) => void;
 };
 
 const HLS_MIME_TYPE = "application/vnd.apple.mpegurl";
+const SERVICE_UNAVAILABLE_BACKOFF_MS = 2000;
+const SERVICE_UNAVAILABLE_MAX_ATTEMPTS = 3;
 
 function canUseNativeHls(video: HTMLVideoElement) {
   return video.canPlayType(HLS_MIME_TYPE) === "probably";
@@ -30,28 +36,54 @@ function resetVideoElement(video: HTMLVideoElement) {
   video.load();
 }
 
+type HlsErrorResponse = { code?: number } | undefined;
+
+function extractStatusCode(data: { response?: HlsErrorResponse }): number | undefined {
+  return data.response?.code;
+}
+
 export function HlsVideo({
   enabled = true,
   media,
   onPlaybackStateChange,
+  onTicketExpired,
+  onUnavailable,
   ...videoProps
 }: HlsVideoProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const playbackStateChangeRef = useRef(onPlaybackStateChange);
+  const ticketExpiredRef = useRef(onTicketExpired);
+  const unavailableRef = useRef(onUnavailable);
   const mediaStatus = media?.status ?? null;
   const playlistUrl = media?.playlist_url ?? null;
 
   playbackStateChangeRef.current = onPlaybackStateChange;
+  ticketExpiredRef.current = onTicketExpired;
+  unavailableRef.current = onUnavailable;
 
   useEffect(() => {
     const video = videoRef.current;
     const src = enabled && mediaStatus === "ready" ? playlistUrl : null;
     let isCurrent = true;
     let hls: Hls | null = null;
+    let backoffTimer: ReturnType<typeof setTimeout> | null = null;
+    let backoffAttempts = 0;
 
     if (video === null) {
       return;
     }
+
+    const clearBackoff = () => {
+      if (backoffTimer !== null) {
+        clearTimeout(backoffTimer);
+        backoffTimer = null;
+      }
+    };
+
+    const destroyHls = () => {
+      hls?.destroy();
+      hls = null;
+    };
 
     const emitPlaybackState = () => {
       const playbackStateChange = playbackStateChangeRef.current;
@@ -82,8 +114,8 @@ export function HlsVideo({
 
     const cleanup = () => {
       isCurrent = false;
-      hls?.destroy();
-      hls = null;
+      clearBackoff();
+      destroyHls();
       video.removeEventListener("durationchange", emitPlaybackState);
       video.removeEventListener("emptied", handlePlaybackReset);
       video.removeEventListener("loadedmetadata", emitPlaybackState);
@@ -113,7 +145,16 @@ export function HlsVideo({
 
         const attachHls = () => {
           if (!isCurrent) return;
-          hls = new Hls();
+          backoffAttempts = 0;
+          hls = new Hls({
+            xhrSetup: (xhr, _url) => {
+              // Enable cookie/session forwarding so future ticket refresh flows
+              // can authenticate via credentials. Playlist URLs currently carry
+              // ticket query params, but this leaves room for cookie-based
+              // tickets without another roundtrip through this component.
+              xhr.withCredentials = true;
+            },
+          });
           hls.loadSource(resolvedSrc);
           hls.attachMedia(video);
 
@@ -127,6 +168,37 @@ export function HlsVideo({
             if (!data.fatal) return;
 
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              const status = extractStatusCode(data);
+              if (status === 403) {
+                backoffAttempts = 0;
+                clearBackoff();
+                ticketExpiredRef.current?.();
+                return;
+              }
+              if (status === 404) {
+                backoffAttempts = 0;
+                clearBackoff();
+                destroyHls();
+                unavailableRef.current?.("not_found");
+                return;
+              }
+              if (status === 503) {
+                backoffAttempts += 1;
+                if (backoffAttempts > SERVICE_UNAVAILABLE_MAX_ATTEMPTS) {
+                  backoffAttempts = 0;
+                  clearBackoff();
+                  destroyHls();
+                  unavailableRef.current?.("service_unavailable");
+                  return;
+                }
+                clearBackoff();
+                backoffTimer = setTimeout(() => {
+                  backoffTimer = null;
+                  if (!isCurrent) return;
+                  hls?.startLoad();
+                }, SERVICE_UNAVAILABLE_BACKOFF_MS);
+                return;
+              }
               hls?.startLoad();
             } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
               if (mediaRecoveryAttempts < 2) {
@@ -134,13 +206,11 @@ export function HlsVideo({
                 hls?.recoverMediaError();
               } else {
                 mediaRecoveryAttempts = 0;
-                hls?.destroy();
-                hls = null;
+                destroyHls();
                 attachHls();
               }
             } else {
-              hls?.destroy();
-              hls = null;
+              destroyHls();
             }
           });
         };
