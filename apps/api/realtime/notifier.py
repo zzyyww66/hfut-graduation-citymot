@@ -9,6 +9,7 @@ from apps.api.realtime.event_hub import (
     publish_dashboard_snapshot_refreshed,
     publish_media_status_changed,
 )
+from apps.api.realtime.event_state_reconciler import get_event_state_reconciler
 from apps.api.realtime.projection_revision import advance_realtime_projection_revision
 
 LOGGER = logging.getLogger(__name__)
@@ -18,6 +19,10 @@ def publish_realtime_dashboard_refreshes(camera_id: int) -> None:
     """Push websocket increments for subscribed users after a dashboard-visible camera change."""
 
     advance_realtime_projection_revision()
+    # Ask the reconciler to flush ``PlatformRuntimeEventState`` so the next
+    # snapshot (either here or the follow-up REST GET) sees stable event ids
+    # instead of ``platform-pending-*`` placeholders.
+    get_event_state_reconciler().request()
     user_ids = get_realtime_event_hub().subscribed_user_ids()
     if not user_ids:
         return

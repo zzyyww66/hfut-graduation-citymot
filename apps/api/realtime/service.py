@@ -1231,19 +1231,18 @@ def _activate_platform_runtime_event_candidate(
     return state_row, True
 
 
-def build_platform_runtime_events(
+def _collect_platform_runtime_event_candidates(
     *,
-    db: Session,
     cameras: list[Camera],
     channels: list[RealtimeChannelSummaryRead],
     result_statuses: dict[int, CameraResultStatusRead],
     recording_statuses: dict[int, dict[str, object]],
     active_sessions_by_camera: dict[int, StreamSession],
-    media: list[RealtimeMediaDescriptorRead],
-    now: datetime,
-) -> list[RealtimeEventRead]:
+    media: list[RealtimeMediaDescriptorRead] | None,
+) -> list[_PlatformRuntimeEventCandidate]:
+    """Pure helper: collect & dedupe candidates from dashboard context."""
+
     channels_by_camera = {channel.camera_id: channel for channel in channels}
-    camera_ids = [camera.id for camera in cameras]
     candidates: list[_PlatformRuntimeEventCandidate] = []
     for camera in cameras:
         channel = channels_by_camera.get(camera.id)
@@ -1273,42 +1272,161 @@ def build_platform_runtime_events(
             )
         )
 
-    candidates.extend(
-        _build_media_runtime_event_candidates(
-            channels=channels,
-            media=media,
+    if media is not None:
+        candidates.extend(
+            _build_media_runtime_event_candidates(
+                channels=channels,
+                media=media,
+            )
         )
-    )
 
-    deduped_candidates: list[_PlatformRuntimeEventCandidate] = []
-    seen_signatures: set[str] = set()
+    deduped: list[_PlatformRuntimeEventCandidate] = []
+    seen: set[str] = set()
     for candidate in candidates:
         signature = _platform_candidate_signature(candidate)
-        if signature in seen_signatures:
+        if signature in seen:
             continue
-        seen_signatures.add(signature)
-        deduped_candidates.append(candidate)
+        seen.add(signature)
+        deduped.append(candidate)
+    return deduped
 
-    states_by_signature = _load_relevant_platform_runtime_states(db, camera_ids=camera_ids)
-    active_states_by_signature: dict[str, PlatformRuntimeEventState] = {}
-    states_changed = False
-    for candidate in deduped_candidates:
+
+def _pending_event_id(signature_key: str) -> str:
+    """Stable transient event id used before the reconciler persists a row."""
+
+    return f"platform-pending-{signature_key[:16]}"
+
+
+def _candidate_to_pending_realtime_event(
+    candidate: _PlatformRuntimeEventCandidate,
+    *,
+    occurred_at: datetime,
+) -> RealtimeEventRead:
+    signature_key = _platform_candidate_signature(candidate)
+    return RealtimeEventRead(
+        event_id=_pending_event_id(signature_key),
+        camera_id=candidate.camera_id,
+        event_type=candidate.event_type,
+        source_kind="platform",
+        severity=candidate.severity,
+        occurred_at=_normalize_utc(occurred_at),
+        title=candidate.title,
+        detail=candidate.detail,
+        focus_recommended=candidate.focus_recommended,
+        focus_reason=candidate.focus_reason,
+    )
+
+
+def build_platform_runtime_events(
+    *,
+    db: Session,
+    cameras: list[Camera],
+    channels: list[RealtimeChannelSummaryRead],
+    result_statuses: dict[int, CameraResultStatusRead],
+    recording_statuses: dict[int, dict[str, object]],
+    active_sessions_by_camera: dict[int, StreamSession],
+    media: list[RealtimeMediaDescriptorRead],
+    now: datetime,
+) -> list[RealtimeEventRead]:
+    """Pure-read view: emit realtime events from persisted state + pending rows.
+
+    This function is read-only. Persistence (INSERT / UPDATE / DELETE of
+    ``PlatformRuntimeEventState`` rows) lives in
+    :func:`reconcile_platform_runtime_events` and is driven by the dedicated
+    reconciler thread. New candidates not yet persisted are emitted with a
+    transient ``platform-pending-<signature>`` event id; they flip to a stable
+    ``platform-<id>`` on the next reconciler tick (typically within ~200ms via
+    :meth:`PlatformEventStateReconciler.request`).
+    """
+
+    deduped = _collect_platform_runtime_event_candidates(
+        cameras=cameras,
+        channels=channels,
+        result_statuses=result_statuses,
+        recording_statuses=recording_statuses,
+        active_sessions_by_camera=active_sessions_by_camera,
+        media=media,
+    )
+    camera_ids = [camera.id for camera in cameras]
+    states_by_signature = _load_relevant_platform_runtime_states(
+        db, camera_ids=camera_ids
+    )
+    events: list[RealtimeEventRead] = []
+    for candidate in deduped:
         signature = _platform_candidate_signature(candidate)
-        existing_state = states_by_signature.get(signature)
-        if existing_state is not None:
+        state_row = states_by_signature.get(signature)
+        if state_row is not None:
+            events.append(_platform_state_to_realtime_event(state_row))
+        else:
+            events.append(
+                _candidate_to_pending_realtime_event(candidate, occurred_at=now)
+            )
+    return events
+
+
+def reconcile_platform_runtime_events(db: Session) -> None:
+    """Write path: INSERT / UPDATE / DELETE ``PlatformRuntimeEventState`` rows.
+
+    Invoked by the :class:`PlatformEventStateReconciler` background thread.
+    The reconciler is self-contained: it loads its own dashboard context and
+    computes candidates (excluding media-unavailable events, which are
+    transient-only in the view path to avoid running the per-user media
+    provider off the request path).
+    """
+
+    now = datetime.now(UTC)
+    (
+        cameras,
+        result_statuses,
+        active_sessions_by_camera,
+        _analysis_bindings_by_session_id,
+        recording_statuses,
+        _result_events,
+        _platform_events,
+    ) = _load_dashboard_context(db)
+    channels = build_channel_summaries(
+        db,
+        cameras=cameras,
+        result_statuses=result_statuses,
+        recording_statuses=recording_statuses,
+        active_sessions_by_camera=active_sessions_by_camera,
+        analysis_bindings_by_session_id=_analysis_bindings_by_session_id,
+        focus_camera_id=None,
+        recent_events=[],
+        active_alert_counts={},
+        now=now,
+    )
+    candidates = _collect_platform_runtime_event_candidates(
+        cameras=cameras,
+        channels=channels,
+        result_statuses=result_statuses,
+        recording_statuses=recording_statuses,
+        active_sessions_by_camera=active_sessions_by_camera,
+        media=None,  # media-unavailable remains view-transient (no state row)
+    )
+    camera_ids = [camera.id for camera in cameras]
+    states_by_signature = _load_relevant_platform_runtime_states(
+        db, camera_ids=camera_ids
+    )
+    active_by_signature: dict[str, PlatformRuntimeEventState] = {}
+    states_changed = False
+    for candidate in candidates:
+        signature = _platform_candidate_signature(candidate)
+        existing = states_by_signature.get(signature)
+        if existing is not None:
             if (
-                existing_state.severity != candidate.severity
-                or existing_state.focus_recommended != candidate.focus_recommended
-                or existing_state.focus_reason != candidate.focus_reason
-                or existing_state.last_observed_at != now
+                existing.severity != candidate.severity
+                or existing.focus_recommended != candidate.focus_recommended
+                or existing.focus_reason != candidate.focus_reason
+                or existing.last_observed_at != now
             ):
-                existing_state.severity = candidate.severity
-                existing_state.focus_recommended = candidate.focus_recommended
-                existing_state.focus_reason = candidate.focus_reason
-                existing_state.last_observed_at = now
-                db.add(existing_state)
+                existing.severity = candidate.severity
+                existing.focus_recommended = candidate.focus_recommended
+                existing.focus_reason = candidate.focus_reason
+                existing.last_observed_at = now
+                db.add(existing)
                 states_changed = True
-            active_states_by_signature[signature] = existing_state
+            active_by_signature[signature] = existing
             continue
 
         state_row, was_added = _activate_platform_runtime_event_candidate(
@@ -1319,22 +1437,22 @@ def build_platform_runtime_events(
         if not was_added and state_row.last_observed_at != now:
             state_row.last_observed_at = now
             db.add(state_row)
-        active_states_by_signature[signature] = state_row
+        active_by_signature[signature] = state_row
         states_changed = True
 
     for signature, state_row in states_by_signature.items():
-        if signature in active_states_by_signature:
+        if signature in active_by_signature:
+            continue
+        # Only delete rows for event types we manage here. Media-unavailable
+        # state rows may have been written by legacy (pre-A2) code paths; do
+        # not remove them unless we know the type is managed.
+        if state_row.event_type == "realtime_media_unavailable":
             continue
         db.delete(state_row)
         states_changed = True
 
     if states_changed:
         db.commit()
-
-    return [
-        _platform_state_to_realtime_event(active_states_by_signature[_platform_candidate_signature(candidate)])
-        for candidate in deduped_candidates
-    ]
 
 
 def merge_realtime_events(*event_groups: list[RealtimeEventRead]) -> list[RealtimeEventRead]:
@@ -1559,6 +1677,11 @@ def update_focus_preference(
     db.commit()
 
     advance_realtime_projection_revision()
+    # Nudge the reconciler so stable event ids are materialized before the
+    # follow-up snapshot build sees platform-pending-* placeholders.
+    from apps.api.realtime.event_state_reconciler import get_event_state_reconciler
+
+    get_event_state_reconciler().request()
     snapshot = build_dashboard_snapshot(db, user_id)
     focus_state = snapshot.focus
     try:

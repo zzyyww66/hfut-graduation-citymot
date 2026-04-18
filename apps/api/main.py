@@ -8,6 +8,7 @@ from apps.api.db.session import SessionLocal
 from apps.api.analysis.runtime import get_analysis_runtime_manager
 from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.devices.session_service import recover_interrupted_stream_sessions
+from apps.api.realtime.event_state_reconciler import get_event_state_reconciler
 from apps.api.routes.auth import router as auth_router
 from apps.api.routes.devices import router as devices_router
 from apps.api.routes.events import router as events_router
@@ -32,9 +33,12 @@ async def app_lifespan(_: FastAPI):
     except Exception:
         LOGGER.exception("Failed to recover interrupted stream sessions at startup")
     get_analysis_runtime_manager().start()
+    reconciler = get_event_state_reconciler()
+    reconciler.start()
     try:
         yield
     finally:
+        reconciler.stop(timeout=5.0)
         get_analysis_runtime_manager().stop()
         get_ingestion_runtime_manager().stop_all()
 
