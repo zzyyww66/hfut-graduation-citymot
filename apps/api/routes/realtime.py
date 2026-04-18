@@ -147,27 +147,32 @@ async def realtime_websocket(websocket: WebSocket, ticket: str | None = None) ->
 
 
 @router.get("/dashboard", response_model=RealtimeDashboardSnapshotRead)
-def get_dashboard(
+async def get_dashboard(
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("realtime:view")),
 ) -> RealtimeDashboardSnapshotRead:
-    return build_dashboard_snapshot(db, user.id)
+    return await asyncio.to_thread(build_dashboard_snapshot, db, user.id)
 
 
 @router.patch("/focus", response_model=RealtimeFocusStateRead)
-def patch_focus(
+async def patch_focus(
     payload: RealtimeFocusUpdate,
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("realtime:view")),
 ) -> RealtimeFocusStateRead:
     try:
-        return update_focus_preference(db, user_id=user.id, payload=payload)
+        return await asyncio.to_thread(
+            update_focus_preference,
+            db,
+            user_id=user.id,
+            payload=payload,
+        )
     except ValueError as error:
         raise _not_found(error) from error
 
 
 @router.get("/cameras/{camera_id}/overlay", response_model=ResultOverlayRead)
-def get_realtime_overlay(
+async def get_realtime_overlay(
     camera_id: int,
     start: datetime,
     end: datetime,
@@ -177,13 +182,19 @@ def get_realtime_overlay(
     if start >= end:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="start must be before end")
     try:
-        return query_realtime_overlay(db, camera_id=camera_id, start=start, end=end)
+        return await asyncio.to_thread(
+            query_realtime_overlay,
+            db,
+            camera_id=camera_id,
+            start=start,
+            end=end,
+        )
     except ValueError as error:
         raise _not_found(error) from error
 
 
 @router.get("/media/cameras/{camera_id}/{profile}/index.m3u8")
-def get_realtime_media_playlist(
+async def get_realtime_media_playlist(
     camera_id: int,
     profile: str,
     ticket: str | None = None,
@@ -191,7 +202,8 @@ def get_realtime_media_playlist(
 ) -> Response:
     payload = _validate_media_ticket_scope(ticket=ticket, camera_id=camera_id, profile=profile)
     try:
-        profile_state = materialize_realtime_media_profile(
+        profile_state = await asyncio.to_thread(
+            materialize_realtime_media_profile,
             db,
             camera_id=camera_id,
             profile=profile,
@@ -203,7 +215,9 @@ def get_realtime_media_playlist(
     except (OSError, RuntimeError) as error:
         raise _media_service_unavailable(str(error)) from error
     try:
-        playlist_body = profile_state.playlist_path.read_text(encoding="utf-8")
+        playlist_body = await asyncio.to_thread(
+            profile_state.playlist_path.read_text, encoding="utf-8"
+        )
     except OSError as error:
         raise _media_service_unavailable(str(error)) from error
     asset_ticket = issue_media_ticket(
@@ -220,7 +234,7 @@ def get_realtime_media_playlist(
 
 
 @router.get("/media/cameras/{camera_id}/{profile}/{asset_name}")
-def get_realtime_media_asset(
+async def get_realtime_media_asset(
     camera_id: int,
     profile: str,
     asset_name: str,
@@ -229,7 +243,8 @@ def get_realtime_media_asset(
 ) -> FileResponse:
     payload = _validate_media_ticket_scope(ticket=ticket, camera_id=camera_id, profile=profile)
     try:
-        asset_path = resolve_realtime_media_asset(
+        asset_path = await asyncio.to_thread(
+            resolve_realtime_media_asset,
             db,
             camera_id=camera_id,
             profile=profile,

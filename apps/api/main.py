@@ -1,6 +1,7 @@
 import logging
 from contextlib import asynccontextmanager
 
+import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -24,8 +25,17 @@ LOGGER = logging.getLogger(__name__)
 
 
 
+ANYIO_WORKER_THREAD_LIMIT = 128
+
+
 @asynccontextmanager
 async def app_lifespan(_: FastAPI):
+    # Starlette schedules sync request handlers, Depends(get_db) generators,
+    # FileResponse reads and asyncio.to_thread calls on anyio's default
+    # worker threadpool (40 slots). With 14 demo cameras streaming HLS +
+    # dashboard writes + reconciler + heartbeat persistence, 40 is not
+    # enough to avoid starving some routes; bump it to 128 during lifespan.
+    anyio.to_thread.current_default_thread_limiter().total_tokens = ANYIO_WORKER_THREAD_LIMIT
     get_ingestion_runtime_manager()
     try:
         with SessionLocal() as session:

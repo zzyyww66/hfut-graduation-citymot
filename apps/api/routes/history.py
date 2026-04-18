@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -125,7 +126,7 @@ def _validate_media_ticket_scope(
 
 
 @router.get("/workspace", response_model=HistoryWorkspaceSnapshotRead)
-def get_history_workspace(
+async def get_history_workspace(
     camera_ids: list[int] | None = Query(default=None),
     anchor_at: datetime | None = Query(default=None),
     primary_camera_id: int | None = Query(default=None),
@@ -135,7 +136,8 @@ def get_history_workspace(
 ) -> HistoryWorkspaceSnapshotRead:
     _require_result_version_exists(db, result_version_id)
     try:
-        return build_history_workspace(
+        return await asyncio.to_thread(
+            build_history_workspace,
             db,
             user_id=user.id,
             camera_ids=camera_ids,
@@ -176,7 +178,7 @@ def get_history_timeline(
 
 
 @router.get("/cameras/{camera_id}/overlay", response_model=ResultOverlayRead)
-def get_history_overlay(
+async def get_history_overlay(
     camera_id: int,
     start: datetime,
     end: datetime,
@@ -193,7 +195,8 @@ def get_history_overlay(
         ensure_camera_exists(db, camera_id)
     except ValueError as error:
         raise _not_found(error) from error
-    return query_camera_result_overlay(
+    return await asyncio.to_thread(
+        query_camera_result_overlay,
         db,
         camera_id,
         start=start,
@@ -280,7 +283,7 @@ def get_history_track_preview(
 
 
 @router.get("/media/cameras/{camera_id}/{profile}/index.m3u8")
-def get_history_media_playlist(
+async def get_history_media_playlist(
     camera_id: int,
     profile: str,
     ticket: str | None = None,
@@ -288,7 +291,8 @@ def get_history_media_playlist(
 ) -> Response:
     payload = _validate_media_ticket_scope(ticket=ticket, camera_id=camera_id, profile=profile)
     try:
-        asset_path = resolve_history_media_asset(
+        asset_path = await asyncio.to_thread(
+            resolve_history_media_asset,
             db,
             camera_id=camera_id,
             profile=profile,
@@ -302,7 +306,7 @@ def get_history_media_playlist(
         raise _media_service_unavailable(str(error)) from error
 
     try:
-        playlist_body = asset_path.read_text(encoding="utf-8")
+        playlist_body = await asyncio.to_thread(asset_path.read_text, encoding="utf-8")
     except OSError as error:
         raise _media_service_unavailable(str(error)) from error
 
@@ -313,7 +317,7 @@ def get_history_media_playlist(
 
 
 @router.get("/media/cameras/{camera_id}/{profile}/{asset_name}")
-def get_history_media_asset(
+async def get_history_media_asset(
     camera_id: int,
     profile: str,
     asset_name: str,
@@ -322,7 +326,8 @@ def get_history_media_asset(
 ) -> FileResponse:
     payload = _validate_media_ticket_scope(ticket=ticket, camera_id=camera_id, profile=profile)
     try:
-        asset_path = resolve_history_media_asset(
+        asset_path = await asyncio.to_thread(
+            resolve_history_media_asset,
             db,
             camera_id=camera_id,
             profile=profile,
@@ -400,10 +405,15 @@ def get_history_export(
 
 
 @router.get("/exports/{export_job_id}/asset")
-def get_history_export_asset(
+async def get_history_export_asset(
     export_job_id: int,
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("history:view")),
 ) -> FileResponse:
-    asset_path, content_type = resolve_history_export_asset(db, export_job_id=export_job_id, user_id=user.id)
+    asset_path, content_type = await asyncio.to_thread(
+        resolve_history_export_asset,
+        db,
+        export_job_id=export_job_id,
+        user_id=user.id,
+    )
     return FileResponse(asset_path, media_type=content_type)

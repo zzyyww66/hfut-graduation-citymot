@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import datetime
 
@@ -98,7 +99,7 @@ def get_result_statuses(
 
 
 @router.get("/cameras/{camera_id}/overlay")
-def get_camera_overlay(
+async def get_camera_overlay(
     camera_id: int,
     start: datetime,
     end: datetime,
@@ -108,7 +109,8 @@ def get_camera_overlay(
 ) -> ResultOverlayRead:
     _require_cameras_exist(db, [camera_id])
     _require_result_version_exists(db, result_version_id)
-    result = query_camera_result_overlay(
+    result = await asyncio.to_thread(
+        query_camera_result_overlay,
         db,
         camera_id,
         start=start,
@@ -119,7 +121,7 @@ def get_camera_overlay(
 
 
 @router.get("/cameras/{camera_id}/coverage", response_model=ResultCoverageRead)
-def get_camera_coverage(
+async def get_camera_coverage(
     camera_id: int,
     start: datetime,
     end: datetime,
@@ -129,7 +131,8 @@ def get_camera_coverage(
 ) -> ResultCoverageRead:
     _require_cameras_exist(db, [camera_id])
     _require_result_version_exists(db, result_version_id)
-    return query_camera_result_coverage(
+    return await asyncio.to_thread(
+        query_camera_result_coverage,
         db,
         camera_id,
         start=start,

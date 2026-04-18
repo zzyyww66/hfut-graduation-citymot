@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -42,11 +43,27 @@ def healthz() -> dict[str, str]:
 
 
 @system_router.get("/demo/cameras/{camera_id}/overlay")
-def get_demo_overlay(
+async def get_demo_overlay(
     camera_id: int,
     source_ms_start: int = Query(default=0),
     source_ms_end: int = Query(default=999_999),
     db: DbSession = Depends(get_db),
+) -> JSONResponse:
+    return await asyncio.to_thread(
+        _compute_demo_overlay,
+        camera_id=camera_id,
+        source_ms_start=source_ms_start,
+        source_ms_end=source_ms_end,
+        db=db,
+    )
+
+
+def _compute_demo_overlay(
+    *,
+    camera_id: int,
+    source_ms_start: int,
+    source_ms_end: int,
+    db: DbSession,
 ) -> JSONResponse:
     """Return overlay frames by source_timestamp_ms, no session required."""
     camera = db.get(Camera, camera_id)
@@ -210,7 +227,7 @@ def runtime_config(request: Request) -> dict[str, str]:
 
 
 @system_router.get("/demo/videos/{camera_slug}.mp4")
-def get_demo_video(
+async def get_demo_video(
     camera_slug: str,
 ) -> FileResponse:
     """Serve a demo camera MP4 directly for lightweight playback."""
