@@ -509,6 +509,14 @@ class RecordingSegmentHlsProvider:
             if output_path.stat().st_mtime >= self._source_mtime(source_segment):
                 return
 
+        # A10 fast path: the recording post-processor may have already produced
+        # a full-segment transport file at the canonical precompute location.
+        # That only helps when the requested window covers the entire segment
+        # and the profile dimensions match, but those are the common cases for
+        # history replay.
+        if self._try_link_precomputed(output_segment, output_path, width=width, height=height):
+            return
+
         frame_pattern = source_segment.directory / "frame-%06d.jpg"
         if not any(source_segment.directory.glob("frame-*.jpg")):
             raise RuntimeError(f"Recording segment {source_segment.directory} has no frame files")
@@ -549,6 +557,37 @@ class RecordingSegmentHlsProvider:
             raise RuntimeError(
                 f"ffmpeg failed for {source_segment.directory}: {completed.stderr.strip() or completed.stdout.strip()}"
             )
+
+    def _try_link_precomputed(
+        self,
+        output_segment: _OutputSegment,
+        output_path: Path,
+        *,
+        width: int,
+        height: int,
+    ) -> bool:
+        """Reuse a post-processor artefact when the requested range matches."""
+
+        source_segment = output_segment.source_segment
+        row = source_segment.row
+        if getattr(row, "hls_precomputed_at", None) is None:
+            return False
+        if source_segment.status != "finalized":
+            return False
+        if output_segment.start_frame != 0:
+            return False
+        if output_segment.frame_count != source_segment.frame_count:
+            return False
+
+        from apps.api.recordings.post_processor import (
+            link_precomputed_transport,
+            precomputed_transport_path,
+        )
+
+        candidate = precomputed_transport_path(
+            source_segment.directory, width=width, height=height
+        )
+        return link_precomputed_transport(source=candidate, target=output_path)
 
     def _write_playlist(
         self,
