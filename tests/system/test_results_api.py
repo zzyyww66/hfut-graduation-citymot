@@ -372,10 +372,19 @@ def test_result_query_routes_require_realtime_view_permission_and_return_version
     assert latest_offline_statuses.json()[0]["latest_batch_sequence"] == 2
 
 
-def test_result_ingest_route_rejects_stopped_stream_sessions(
+def test_result_ingest_route_accepts_stopped_stream_sessions_for_demo_replay(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Realtime and offline_reanalysis batches stay acceptable when the session is stopped.
+
+    Demo datasets cycle through EOF/reconnect pairs: a simulated edge source
+    briefly transitions to ``stopped`` between loops, and edge devices can
+    still have in-flight batches during that window. Rejecting them would
+    drop frames during every demo cycle, so both valid source types are
+    exempt from the active-session check in ``results/service.py``.
+    """
+
     monkeypatch.setenv("CITYMOT_EDGE_INGEST_TOKEN", "phase5-edge-token")
     client, _ = create_system_admin_client(monkeypatch, tmp_path)
     camera_id, stream_session_id = seed_result_targets()
@@ -392,8 +401,7 @@ def test_result_ingest_route_rejects_stopped_stream_sessions(
         json=build_ingest_payload(camera_id, stream_session_id),
     )
 
-    assert response.status_code == 409
-    assert response.json()["detail"] == f"Stream session {stream_session_id} is not active for result ingest"
+    assert response.status_code == 202
 
 
 def test_result_statuses_include_runtime_snapshot_fields_when_available(

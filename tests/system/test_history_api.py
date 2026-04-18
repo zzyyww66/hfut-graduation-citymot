@@ -837,7 +837,10 @@ def test_history_workspace_defaults_to_active_monitoring_result_version_when_req
     assert response.status_code == 200
     body = response.json()
     assert body["selection"]["result_version_id"] == realtime_result_version_id
-    assert body["selection"]["anchor_at"] == _format_api_datetime(HISTORY_BASE + timedelta(seconds=12))
+    # Default anchor lands at the start of the latest finalized recording
+    # segment (seg 1 at HISTORY_BASE+16s) so the forward playback window
+    # begins on real footage rather than a gap.
+    assert body["selection"]["anchor_at"] == _format_api_datetime(HISTORY_BASE + timedelta(seconds=16))
     assert body["selected_result_version"]["id"] == realtime_result_version_id
     assert body["overlays"][0]["result_version_id"] == realtime_result_version_id
     assert body["detail_summary"]["active_monitoring_result_version_id"] == realtime_result_version_id
