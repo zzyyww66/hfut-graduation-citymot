@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Path as FastApiPath, Query, Response, status
@@ -40,6 +39,7 @@ from apps.api.history.tracks import (
     get_history_track_preview_image,
     search_history_tracks,
 )
+from apps.api.realtime.playlist_render import render_ticketed_playlist
 from apps.api.recordings.service import ensure_camera_exists
 from apps.api.history.tickets import HistoryMediaTicketPayload, decode_history_media_ticket
 from apps.api.results.schemas import ResultOverlayRead
@@ -86,24 +86,6 @@ def _media_type_for_asset(asset_name: str) -> str:
     if suffix in {".jpg", ".jpeg"}:
         return "image/jpeg"
     return "application/octet-stream"
-
-
-def _with_media_ticket(asset_reference: str, ticket: str) -> str:
-    parts = urlsplit(asset_reference)
-    query_items = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != "ticket"]
-    query_items.append(("ticket", ticket))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query_items), parts.fragment))
-
-
-def _render_ticketed_playlist(*, playlist_body: str, ticket: str) -> str:
-    rendered_lines: list[str] = []
-    for line in playlist_body.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            rendered_lines.append(line)
-            continue
-        rendered_lines.append(_with_media_ticket(stripped, ticket))
-    return "\n".join(rendered_lines) + ("\n" if playlist_body.endswith("\n") or rendered_lines else "")
 
 
 def _validate_media_ticket_scope(
@@ -311,7 +293,7 @@ async def get_history_media_playlist(
         raise _media_service_unavailable(str(error)) from error
 
     return Response(
-        content=_render_ticketed_playlist(playlist_body=playlist_body, ticket=ticket or ""),
+        content=render_ticketed_playlist(playlist_body=playlist_body, ticket=ticket or ""),
         media_type=_media_type_for_asset(asset_path.name),
     )
 

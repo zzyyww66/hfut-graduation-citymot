@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
@@ -13,6 +12,7 @@ from sqlalchemy.orm import Session
 from apps.api.auth.dependencies import get_db, require_permission
 from apps.api.db.models import User
 from apps.api.realtime.event_hub import RealtimeEventSubscription, get_realtime_event_hub
+from apps.api.realtime.playlist_render import render_ticketed_playlist
 from apps.api.realtime.schemas import (
     RealtimeDashboardSnapshotRead,
     RealtimeFocusStateRead,
@@ -52,24 +52,6 @@ def _media_type_for_asset(asset_name: str) -> str:
     if suffix == ".mp4":
         return "video/mp4"
     return "application/octet-stream"
-
-
-def _with_media_ticket(asset_reference: str, ticket: str) -> str:
-    parts = urlsplit(asset_reference)
-    query_items = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != "ticket"]
-    query_items.append(("ticket", ticket))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query_items), parts.fragment))
-
-
-def _render_ticketed_playlist(*, playlist_body: str, ticket: str) -> str:
-    rendered_lines: list[str] = []
-    for line in playlist_body.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            rendered_lines.append(line)
-            continue
-        rendered_lines.append(_with_media_ticket(stripped, ticket))
-    return "\n".join(rendered_lines) + ("\n" if playlist_body.endswith("\n") or rendered_lines else "")
 
 
 def _validate_media_ticket_scope(
@@ -228,7 +210,7 @@ async def get_realtime_media_playlist(
         provider_kind=profile_state.provider_kind,
     )
     return Response(
-        content=_render_ticketed_playlist(playlist_body=playlist_body, ticket=asset_ticket),
+        content=render_ticketed_playlist(playlist_body=playlist_body, ticket=asset_ticket),
         media_type=_media_type_for_asset(profile_state.playlist_path.name),
     )
 
