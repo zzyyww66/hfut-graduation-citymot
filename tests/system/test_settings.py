@@ -95,7 +95,7 @@ def test_phase_six_realtime_settings_defaults(monkeypatch, tmp_path) -> None:
 
     assert settings.realtime_hls_root == Path("runtime/hls")
     assert settings.realtime_ws_ticket_ttl_seconds == 30
-    assert settings.realtime_media_ticket_ttl_seconds == 120
+    assert settings.realtime_media_ticket_ttl_seconds == 1800
     assert settings.realtime_event_limit == 25
     assert settings.realtime_hls_segment_seconds == 2
     assert settings.realtime_hls_playlist_length == 6
