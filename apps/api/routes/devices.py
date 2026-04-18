@@ -1,7 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_permission
+from apps.api.bootstrap.camera_thumbnails import ensure_camera_thumbnail
+from apps.api.db.models import Camera
 from apps.api.devices.schemas import (
     CameraCreate,
     CameraRead,
@@ -99,6 +102,31 @@ def get_cameras(
     _: object = Depends(require_permission("devices:view")),
 ) -> list[CameraRead]:
     return [CameraRead.model_validate(camera) for camera in list_cameras(db)]
+
+
+@router.get("/cameras/{camera_id}/thumbnail.jpg")
+def get_camera_thumbnail(
+    camera_id: int,
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("devices:view")),
+) -> FileResponse:
+    camera = db.get(Camera, camera_id)
+    if camera is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Camera {camera_id} does not exist",
+        )
+    thumbnail_path = ensure_camera_thumbnail(camera.slug)
+    if thumbnail_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Thumbnail for camera {camera.slug} is not available yet",
+        )
+    return FileResponse(
+        str(thumbnail_path),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @router.post("/cameras", response_model=CameraRead, status_code=status.HTTP_201_CREATED)
