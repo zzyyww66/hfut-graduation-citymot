@@ -13,6 +13,7 @@ from apps.api.analysis.runtime import get_analysis_runtime_manager
 from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.devices.session_service import recover_interrupted_stream_sessions
 from apps.api.realtime.event_state_reconciler import get_event_state_reconciler
+from apps.api.recordings.post_processor import get_recording_post_processor
 from apps.api.routes.auth import router as auth_router
 from apps.api.routes.devices import router as devices_router
 from apps.api.routes.events import router as events_router
@@ -84,10 +85,17 @@ async def app_lifespan(_: FastAPI):
     get_analysis_runtime_manager().start()
     reconciler = get_event_state_reconciler()
     reconciler.start()
+    settings = get_settings()
+    post_processor = None
+    if settings.recording_post_processor_enabled:
+        post_processor = get_recording_post_processor()
+        post_processor.start()
     _launch_hls_preheat()
     try:
         yield
     finally:
+        if post_processor is not None:
+            post_processor.stop(timeout=5.0)
         reconciler.stop(timeout=5.0)
         get_analysis_runtime_manager().stop()
         get_ingestion_runtime_manager().stop_all()

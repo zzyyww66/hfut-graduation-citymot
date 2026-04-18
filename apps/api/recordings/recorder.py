@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,6 +20,30 @@ from apps.api.recordings.service import (
     reconcile_stale_recording_segments,
     touch_recording_segment,
 )
+from apps.api.settings import get_settings
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _notify_post_processor(segment_id: int) -> None:
+    """Queue ``segment_id`` for HLS precompute if the post-processor is enabled."""
+
+    try:
+        settings = get_settings()
+    except Exception:  # pragma: no cover — settings load shouldn't fail here
+        LOGGER.debug("recorder: could not read settings to enqueue post-processor", exc_info=True)
+        return
+    if not settings.recording_post_processor_enabled:
+        return
+    try:
+        from apps.api.recordings.post_processor import get_recording_post_processor
+    except Exception:
+        LOGGER.debug("recorder: post-processor module unavailable", exc_info=True)
+        return
+    try:
+        get_recording_post_processor().submit(segment_id)
+    except Exception:
+        LOGGER.debug("recorder: failed to enqueue segment %d for post-processing", segment_id, exc_info=True)
 
 
 @dataclass(frozen=True)
@@ -193,6 +218,9 @@ class SegmentRecorder:
             )
             self._reset_current_segment_state(completed_at=completed_at)
             raise
+
+        if metadata_error is None and status == "finalized" and integrity_flag == "ok":
+            _notify_post_processor(segment_id)
 
         self._reset_current_segment_state(completed_at=completed_at)
         if metadata_error is not None:

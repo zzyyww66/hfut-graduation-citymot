@@ -88,6 +88,8 @@ class Settings(BaseSettings):
     subprocess_boxmot_timeout_seconds: float = Field(default=900.0, gt=0)
     hls_preheat_enabled: bool = True
     hls_preheat_concurrency: int = Field(default=4, gt=0, le=16)
+    recording_post_processor_enabled: bool = True
+    recording_post_processor_queue_size: int = Field(default=100, gt=0, le=10000)
 
     @field_validator("demo_cache_camera_ids")
     @classmethod
