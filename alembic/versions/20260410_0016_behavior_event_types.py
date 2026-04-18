@@ -21,17 +21,33 @@ def _check_expr(types: tuple[str, ...]) -> str:
     return " OR ".join(f"event_type = '{t}'" for t in types)
 
 
+_CHECK_NAME = "ck_track_events_track_event_type"
+
+
 def upgrade() -> None:
     # Widen the column to fit longer event type names like "abnormal_gathering"
-    op.alter_column("track_events", "event_type", type_=sa.String(32), existing_type=sa.String(13))
-    op.execute(sa.text("ALTER TABLE track_events DROP CONSTRAINT ck_track_events_track_event_type"))
-    op.execute(sa.text(
-        f"ALTER TABLE track_events ADD CONSTRAINT ck_track_events_track_event_type CHECK ({_check_expr(NEW_TYPES)})"
-    ))
+    # and swap the CHECK constraint to include the new behavior types. Wrapping
+    # the operations in ``batch_alter_table`` lets SQLite emulate ALTER COLUMN
+    # TYPE + DROP CONSTRAINT via the copy-and-rename pattern while PostgreSQL
+    # executes the equivalent native DDL directly. ``op.f(...)`` keeps the
+    # naming convention from re-applying the ``ck_<table>_`` prefix that the
+    # original constraint already carries.
+    with op.batch_alter_table("track_events") as batch_op:
+        batch_op.drop_constraint(op.f(_CHECK_NAME), type_="check")
+        batch_op.alter_column(
+            "event_type", type_=sa.String(32), existing_type=sa.String(13)
+        )
+        batch_op.create_check_constraint(
+            op.f(_CHECK_NAME), _check_expr(NEW_TYPES)
+        )
 
 
 def downgrade() -> None:
-    op.execute(sa.text("ALTER TABLE track_events DROP CONSTRAINT ck_track_events_track_event_type"))
-    op.execute(sa.text(
-        f"ALTER TABLE track_events ADD CONSTRAINT ck_track_events_track_event_type CHECK ({_check_expr(OLD_TYPES)})"
-    ))
+    with op.batch_alter_table("track_events") as batch_op:
+        batch_op.drop_constraint(op.f(_CHECK_NAME), type_="check")
+        batch_op.alter_column(
+            "event_type", type_=sa.String(13), existing_type=sa.String(32)
+        )
+        batch_op.create_check_constraint(
+            op.f(_CHECK_NAME), _check_expr(OLD_TYPES)
+        )
