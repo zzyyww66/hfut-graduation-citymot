@@ -105,10 +105,22 @@ AVAILABLE_TRACKERS: dict[str, dict[str, str]] = {
 
 
 def _resolve_tracker_config_path(tracker_type: str | None = None) -> tuple[str, Path]:
-    tracker_key = tracker_type or "bytetrack"
-    tracker_info = AVAILABLE_TRACKERS.get(tracker_key)
+    # When the caller does not override the tracker, honor the frozen platform
+    # baseline contract (``PHASE_ONE_TRACKING_BASELINE``) rather than silently
+    # hardcoding "bytetrack". That keeps the baseline dict the single source of
+    # truth for detector / reid / tracker / tracker_config, so the job command
+    # line stays in sync with what's documented in platform_contract.py.
+    if tracker_type is None:
+        baseline_tracker = str(PHASE_ONE_TRACKING_BASELINE["tracker"])
+        baseline_config = str(PHASE_ONE_TRACKING_BASELINE["tracker_config"])
+        config_path = (_repo_root() / baseline_config).resolve()
+        if not config_path.exists():
+            raise RunnerPreparationError(f"Tracker config does not exist: {config_path}")
+        return baseline_tracker, config_path
+
+    tracker_info = AVAILABLE_TRACKERS.get(tracker_type)
     if tracker_info is None:
-        raise RunnerPreparationError(f"Unknown tracker type: {tracker_key}")
+        raise RunnerPreparationError(f"Unknown tracker type: {tracker_type}")
     config_path = (_repo_root() / tracker_info["config"]).resolve()
     if not config_path.exists():
         raise RunnerPreparationError(f"Tracker config does not exist: {config_path}")
