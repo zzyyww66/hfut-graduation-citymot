@@ -181,15 +181,20 @@ class MixedRealtimeMediaProvider:
             if recording_profile_state is not None and recording_profile_state.status == "ready":
                 return recording_provider, recording_state
 
-            LOGGER.debug(
-                "Recording provider not ready for camera %s session %s profile=%s (status=%s); trying direct_primary",
-                camera_id,
-                stream_session_id,
-                profile,
-                recording_profile_state.status if recording_profile_state else "no-profile",
-            )
-
-            if self._primary_direct_enabled:
+            # Only the primary profile ever falls back to direct_primary; the
+            # tile mosaic always comes from the recording segments so tiles stay
+            # aligned with their overlay frames. Without this guard, non-ready
+            # tile requests for simulated_edge sources would leak into the
+            # direct_primary pipeline whose dimensions differ from the tile
+            # profile expectations.
+            if profile == "primary" and self._primary_direct_enabled:
+                LOGGER.debug(
+                    "Recording provider not ready for camera %s session %s profile=%s (status=%s); trying direct_primary",
+                    camera_id,
+                    stream_session_id,
+                    profile,
+                    recording_profile_state.status if recording_profile_state else "no-profile",
+                )
                 direct_state = self._direct_primary_provider.materialize(
                     db,
                     camera_id=camera_id,
@@ -287,7 +292,9 @@ class MixedRealtimeMediaProvider:
             if recording_profile_state is not None and recording_profile_state.status == "ready":
                 return recording_provider, recording_state
 
-            if self._primary_direct_enabled:
+            # Tile profiles stay on the recording pipeline; only primary falls
+            # back to direct_primary (see _materialize_with_provider).
+            if profile == "primary" and self._primary_direct_enabled:
                 direct_state = self._describe_provider(
                     self._direct_primary_provider,
                     db,
