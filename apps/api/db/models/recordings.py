@@ -71,6 +71,9 @@ class RecordingSegment(Base):
     integrity_flag: Mapped[str] = mapped_column(recording_integrity_flag_enum, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     retention_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    hls_precomputed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
