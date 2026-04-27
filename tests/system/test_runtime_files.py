@@ -31,37 +31,25 @@ def test_runtime_manifest_declares_expected_service_contract() -> None:
     assert redis["healthcheck"]["test"] == ["CMD", "redis-cli", "ping"]
 
 
-def test_env_template_declares_exact_system_defaults() -> None:
+def test_env_template_declares_demo_defaults() -> None:
     lines = set(Path(".env.system.example").read_text(encoding="utf-8").splitlines())
 
     assert {
-        "CITYMOT_APP_NAME=City MOT Platform",
+        "CITYMOT_APP_NAME=CityMOT Graduation Demo",
         "CITYMOT_API_PREFIX=/api/v1",
-        "CITYMOT_DATABASE_URL=postgresql+psycopg://citymot:citymot@localhost:5432/citymot",
-        "CITYMOT_REDIS_URL=redis://localhost:6379/0",
+        "CITYMOT_DATABASE_URL=postgresql+psycopg://citymot:citymot@127.0.0.1:5432/citymot",
         "CITYMOT_RECORDINGS_ROOT=runtime/recordings",
-        "CITYMOT_RECORDING_SEGMENT_DURATION_SECONDS=15",
-        "CITYMOT_RECORDING_RETENTION_DAYS=7",
-        "CITYMOT_RECORDING_HEALTH_STALE_SECONDS=30",
         "CITYMOT_SIMULATED_EDGE_ROOT=runtime/demo/streams",
         "CITYMOT_RESULTS_ROOT=runtime/demo/results",
         "CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json",
-        "CITYMOT_RESULT_REPLAY_BATCH_SIZE=12",
-        "CITYMOT_RESULT_REPLAY_TICK_SECONDS=0.25",
         "CITYMOT_EDGE_INGEST_API_BASE_URL=http://127.0.0.1:8000/api/v1",
         "CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token",
         "CITYMOT_REALTIME_HLS_ROOT=runtime/hls",
-        "CITYMOT_REALTIME_WS_TICKET_TTL_SECONDS=30",
-        "CITYMOT_REALTIME_MEDIA_TICKET_TTL_SECONDS=120",
-        "CITYMOT_REALTIME_EVENT_LIMIT=25",
-        "CITYMOT_REALTIME_HLS_SEGMENT_SECONDS=2",
-        "CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH=6",
-        "CITYMOT_REALTIME_HLS_TILE_WIDTH=480",
-        "CITYMOT_REALTIME_HLS_TILE_HEIGHT=270",
-        "CITYMOT_REALTIME_HLS_PRIMARY_WIDTH=1280",
-        "CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT=720",
-        "CITYMOT_UI_ORIGIN=http://localhost:5173",
-        "CITYMOT_TIMEZONE=UTC",
+        "CITYMOT_REALTIME_PUBLICATION_POLICY=full_grid",
+        "CITYMOT_RECORDING_ENABLED=false",
+        "CITYMOT_HLS_PREHEAT_ENABLED=true",
+        "CITYMOT_BOOTSTRAP_ADMIN_EMAIL=admin@citymot.io",
+        "CITYMOT_BOOTSTRAP_ADMIN_PASSWORD=change-me-now",
     } <= lines
 
 
@@ -79,169 +67,38 @@ def test_start_system_script_uses_preflight_wait_and_env_driven_flow() -> None:
     assert 'CITYMOT_DATABASE_URL=' not in script
 
 
-def test_readme_documents_same_canonical_bootstrap_steps() -> None:
+def test_readme_documents_current_citymot_entrypoints() -> None:
     readme = Path("README.md").read_text(encoding="utf-8")
 
-    assert "## System Apps" in readme
-    assert "cp .env.system.example .env" in readme
-    assert "./scripts/dev/start_system.sh" in readme
-    assert "uv sync --all-extras --all-groups" in readme
-    assert "uv run alembic upgrade head" in readme
-    assert "uv run uvicorn apps.api.main:app --reload --host 0.0.0.0 --port 8000" in readme
-    assert "npm --prefix apps/web install" in readme
+    assert "# CityMOT: 基于改进 ByteTrack 的城市多目标跟踪监控系统" in readme
+    assert "./scripts/demo/start_demo.sh" in readme
+    assert "uv run python -m scripts.demo.seed_demo" in readme
+    assert "uv run python -m scripts.demo.register_demo_recordings" in readme
     assert "npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173" in readme
-    assert "curl http://localhost:8000/api/v1/healthz" in readme
+    assert "https://github.com/zzyyww66/SPL-ByteTrack" in readme
+    assert "docs/system-architecture.md" in readme
+    assert "docs/upstream-boxmot-readme.md" in readme
 
 
-def test_readme_freezes_phase_one_tracking_and_demo_conventions() -> None:
-    readme = Path("README.md").read_text(encoding="utf-8")
+def test_published_docs_are_limited_to_github_scope() -> None:
+    published_docs = {
+        str(path)
+        for path in Path("docs").rglob("*")
+        if path.is_file()
+    }
 
-    assert "## Phase 1 Frozen Defaults" in readme
-    assert (
-        "- Tracking baseline: `yolov8m_pretrain_crowdhuman` detector + "
-        "`osnet_x0_25_msmt17` ReID + `bytetrack` with "
-        "`boxmot/configs/trackers/bytetrack_dual_tuned.yaml`."
-    ) in readme
-    assert (
-        "- Demo stream convention: 14 simulated-edge replay channels named "
-        "`demo-01` through `demo-14`, mapped to user-provided video streams."
-    ) in readme
-    assert (
-        "- Demo video roots stay runtime-configured; Phase 1 does not hard-code "
-        "local video dataset paths into platform boot code."
-    ) in readme
-
-
-def test_readme_documents_phase_four_recording_workflow() -> None:
-    readme = Path("README.md").read_text(encoding="utf-8")
-
-    assert "## Phase 4 Recording Workflow" in readme
-    assert "Recording health and recent segments now surface inside `/devices`." in readme
-    assert "Use the inline time-range query to inspect indexed segments and explicit gaps." in readme
-    assert "RTSP remains contract-only for persisted recording segments in Phase 4." in readme
-
-
-def test_readme_documents_phase_five_result_replay_workflow() -> None:
-    readme = Path("README.md").read_text(encoding="utf-8")
-
-    assert "## Phase 5 Structured Result Replay Workflow" in readme
-    assert (
-        "Keep the manifest camera slugs aligned with the platform cameras, for example "
-        "`demo-01` through `demo-14`."
-    ) in readme
-    assert "CITYMOT_RESULT_MANIFEST_PATH=runtime/demo/results/manifest.json" in readme
-    assert "CITYMOT_EDGE_INGEST_TOKEN=dev-phase5-edge-token" in readme
-    assert (
-        "Open `/realtime` to verify replay dataset status, last successful ingest time, "
-        "duplicate deliveries, latest channel error, and recent overlay output."
-    ) in readme
-    assert (
-        'curl -H "Authorization: Bearer <access-token>" '
-        '"http://localhost:8000/api/v1/results/statuses?camera_ids=1"'
-    ) in readme
-
-
-def test_readme_documents_phase_six_realtime_dashboard_workflow() -> None:
-    readme = Path("README.md").read_text(encoding="utf-8")
-
-    assert "## Phase 6 Realtime Dashboard Workflow" in readme
-    assert "CITYMOT_REALTIME_HLS_ROOT=runtime/hls" in readme
-    assert "CITYMOT_REALTIME_WS_TICKET_TTL_SECONDS=30" in readme
-    assert "CITYMOT_REALTIME_MEDIA_TICKET_TTL_SECONDS=120" in readme
-    assert "CITYMOT_REALTIME_EVENT_LIMIT=25" in readme
-    assert "CITYMOT_REALTIME_HLS_SEGMENT_SECONDS=2" in readme
-    assert "CITYMOT_REALTIME_HLS_PLAYLIST_LENGTH=6" in readme
-    assert "CITYMOT_REALTIME_HLS_TILE_WIDTH=480" in readme
-    assert "CITYMOT_REALTIME_HLS_TILE_HEIGHT=270" in readme
-    assert "CITYMOT_REALTIME_HLS_PRIMARY_WIDTH=1280" in readme
-    assert "CITYMOT_REALTIME_HLS_PRIMARY_HEIGHT=720" in readme
-    assert "The API materializes ticket-scoped HLS playlists and transport stream assets under `runtime/hls`." in readme
-    assert "Open `/realtime` to monitor the control-tower rail, the primary focus stream, and the unified incident stack." in readme
-    assert "Use the focus controls to switch between auto-follow, manual lock, and return modes while incidents are active." in readme
-    assert "Treat the snapshot-hold banner as a degraded realtime transport signal: the dashboard is showing the last synchronized state while the websocket reconnects." in readme
-
-
-def test_readme_mentions_auto_realtime_bootstrap_and_history_defaulting() -> None:
-    readme = Path("README.md").read_text(encoding="utf-8")
-    phase_eight_section = readme.split("## Phase 8 Automatic Realtime Analysis Bootstrap\n\n", 1)[
-        1
-    ].split("\n## ", 1)[0]
-    expected_lines = [
-        "Starting a camera session from `/devices` automatically bootstraps analysis.",
-        "- The active Phase 8 demo path is replay-dataset reuse from "
-        "`runtime/demo/results/manifest.json` plus per-camera JSONL and MP4 files.",
-        "- If a camera slug is present in that replay dataset and its JSONL validates, "
-        "startup binds the session to replay reuse first and the UI reports "
-        "`replay_dataset` as the active monitoring source.",
-        "- `runtime/demo/cache/<camera-slug>/` is optional fixed demo cache, not the "
-        "default replay dataset path.",
-        "- Fixed demo-cache reuse is controlled by `CITYMOT_DEMO_CACHE_ENABLED` and "
-        "`CITYMOT_DEMO_CACHE_CAMERA_IDS`, and only runs after replay-dataset reuse is "
-        "unavailable.",
-        "- When enabled, fixed demo-cache reuse only succeeds when the canonical "
-        "`<camera-slug>-demo-cache` result still has database frame coverage and the "
-        "matching disk package validates successfully.",
-        "- If that disk package is missing or invalid, startup treats fixed demo cache as "
-        "a miss and the UI does not claim fixed-cache readiness.",
-        "- If neither replay reuse nor fixed demo cache is available, the backend creates "
-        "an automatic `auto_startup` live analysis job and the UI stays in an analyzing "
-        "state until overlay coverage arrives.",
-        "- The first successful `auto_startup` run for an eligible demo camera can still "
-        "materialize `runtime/demo/cache/<camera-slug>/` and canonically promote the "
-        "result version to `<camera-slug>-demo-cache`.",
-        "- If an `auto_startup` job for the same camera and active session is already "
-        "queued or processing, the platform reuses that job instead of creating a duplicate.",
-        "- If the bootstrap path itself fails, `/devices` and `/realtime` truthfully show "
-        "degraded analysis state while the session remains available for video-only "
-        "monitoring.",
-        "- `/history` remains version-aware, but history defaults to the active monitoring "
-        "result version while preserving manual alternate selection.",
-    ]
-
-    last_index = -1
-    for line in expected_lines:
-        current_index = phase_eight_section.index(line)
-        assert current_index > last_index
-        last_index = current_index
-
-
-def test_readme_mentions_demo_cache_materialization_for_fixed_demo_cameras() -> None:
-    readme = Path("README.md").read_text(encoding="utf-8")
-    phase_eight_section = readme.split("## Phase 8 Automatic Realtime Analysis Bootstrap\n\n", 1)[
-        1
-    ].split("\n## ", 1)[0]
-
-    expected_lines = [
-        "- Fixed demo-cache reuse is controlled by `CITYMOT_DEMO_CACHE_ENABLED` and "
-        "`CITYMOT_DEMO_CACHE_CAMERA_IDS`, and only runs after replay-dataset reuse is "
-        "unavailable.",
-        "- When enabled, fixed demo-cache reuse only succeeds when the canonical "
-        "`<camera-slug>-demo-cache` result still has database frame coverage and the "
-        "matching disk package validates successfully.",
-        "- If that disk package is missing or invalid, startup treats fixed demo cache as "
-        "a miss and the UI does not claim fixed-cache readiness.",
-        "- If neither replay reuse nor fixed demo cache is available, the backend creates "
-        "an automatic `auto_startup` live analysis job and the UI stays in an analyzing "
-        "state until overlay coverage arrives.",
-        "- The first successful `auto_startup` run for an eligible demo camera can still "
-        "materialize `runtime/demo/cache/<camera-slug>/` and canonically promote the "
-        "result version to `<camera-slug>-demo-cache`.",
-    ]
-
-    last_index = -1
-    for line in expected_lines:
-        current_index = phase_eight_section.index(line)
-        assert current_index > last_index
-        last_index = current_index
-
-
-def test_spec_freezes_phase_one_tracking_baseline_to_dual_tuned() -> None:
-    spec = Path("docs/superpowers/specs/2026-03-27-city-mot-system-design.md").read_text(
-        encoding="utf-8"
-    )
-
-    assert (
-        "- The frozen system tracking baseline is `yolov8m_pretrain_crowdhuman` + "
-        "`osnet_x0_25_msmt17` + `bytetrack` with "
-        "`boxmot/configs/trackers/bytetrack_dual_tuned.yaml`."
-    ) in spec
+    assert published_docs == {
+        "docs/logo/logo.png",
+        "docs/modes/eval.md",
+        "docs/modes/generate.md",
+        "docs/modes/track.md",
+        "docs/modes/tune.md",
+        "docs/system-architecture.md",
+        "docs/trackers/boosttrack.md",
+        "docs/trackers/botsort.md",
+        "docs/trackers/bytetrack.md",
+        "docs/trackers/deepocsort.md",
+        "docs/trackers/ocsort.md",
+        "docs/trackers/strongsort.md",
+        "docs/upstream-boxmot-readme.md",
+    }

@@ -11,7 +11,7 @@ This repository is a graduation project built from BoxMOT:
 - `apps/api/` is the CityMOT FastAPI backend.
 - `apps/web/` is the CityMOT React/Vite frontend.
 - `scripts/demo/` contains one-click demo startup and demo dataset utilities.
-- `docs/` and `project_notes/` are part of the final project deliverables.
+- `docs/` contains the published system and upstream BoxMOT documentation.
 
 Do not treat this repository as a plain upstream BoxMOT clone. The GitHub-facing
 entry point is `README.md`, and the original BoxMOT README is archived at
@@ -142,15 +142,14 @@ change.
 Important docs:
 
 - `README.md` - GitHub project entry point.
-- `docs/quickstart.md` - shortest runnable path.
-- `docs/citymot-demo-runbook.md` - full demo operation and troubleshooting.
 - `docs/system-architecture.md` - system-level overview.
-- `docs/algorithm/spl-bytetrack.md` - algorithm summary for graduation defense.
-- `docs/github-release-checklist.md` - upload and artifact checklist.
-- `project_notes/` - algorithm experiments and defense materials.
+- `docs/upstream-boxmot-readme.md` - archived upstream BoxMOT README.
+- `docs/modes/` and `docs/trackers/` - upstream BoxMOT CLI/tracker docs.
 
-Do not bury presentation-critical instructions only in old phase plans under
-`docs/superpowers/`.
+Do not reintroduce unpublished process notes under `project_notes/`,
+`docs/algorithm/`, or `docs/superpowers/` in this repository. Detailed
+SPL-ByteTrack algorithm material is maintained in
+`https://github.com/zzyyww66/SPL-ByteTrack`.
 
 ## 9. Testing
 

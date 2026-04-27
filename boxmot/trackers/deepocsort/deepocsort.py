@@ -319,13 +319,21 @@ class DeepOcSort(BaseTracker):
     def update(
         self, dets: np.ndarray, img: np.ndarray, embs: np.ndarray = None
     ) -> np.ndarray:
-        """
-        Params:
-          dets - a numpy array of detections in the format [[x1,y1,x2,y2,score],[x1,y1,x2,y2,score],...]
-        Requires: this method must be called once for each frame even with empty detections
-        (use np.empty((0, 5)) for frames without detections).
-        Returns the a similar array, where the last column is the object ID.
-        NOTE: The number of objects returned may differ from the number of detections provided.
+        """Update tracks for one frame.
+
+        Args:
+            dets: Detection array in ``[x1, y1, x2, y2, score]`` format.
+            img: Current video frame.
+            embs: Optional appearance embeddings.
+
+        Returns:
+            Tracking array where the last column is the object ID.
+
+        Notes:
+            This method must be called once for each frame, including frames
+            without detections. Use ``np.empty((0, 5))`` for empty detections.
+            The number of returned objects may differ from the number of input
+            detections.
         """
         # dets, s, c = dets.data
         # print(dets, s, c)

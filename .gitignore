@@ -82,6 +82,16 @@ sompt22/
 apps/web/node_modules/
 apps/web/dist/
 site/
+project_notes/
+docs/algorithm/
+docs/superpowers/
+docs/architecture-health-check.md
+docs/citymot-demo-runbook.md
+docs/frontend-redesign-brief.md
+docs/github-release-checklist.md
+docs/index.md
+docs/project-structure.md
+docs/quickstart.md
 .env
 .env.*
 !.env.example

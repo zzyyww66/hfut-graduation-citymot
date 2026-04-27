@@ -1,11 +1,4 @@
 site_name: "CityMOT Graduation Project"
-exclude_docs: |
-  upstream-boxmot-readme.md
-  architecture-health-check.md
-  frontend-redesign-brief.md
-  modes/**
-  trackers/**
-  superpowers/**
 theme:
   name: material
   logo: logo/logo.png
@@ -46,11 +39,16 @@ validation:
     anchors: ignore
 
 nav:
-  - Home: index.md
-  - Project Structure: project-structure.md
   - System Architecture: system-architecture.md
-  - Algorithm:
-      - SPL-ByteTrack: algorithm/spl-bytetrack.md
-  - Quickstart: quickstart.md
-  - Demo Runbook: citymot-demo-runbook.md
-  - GitHub Checklist: github-release-checklist.md
+  - Upstream BoxMOT:
+      - Original README: upstream-boxmot-readme.md
+      - CLI Track: modes/track.md
+      - CLI Generate: modes/generate.md
+      - CLI Evaluate: modes/eval.md
+      - CLI Tune: modes/tune.md
+      - ByteTrack: trackers/bytetrack.md
+      - BotSort: trackers/botsort.md
+      - StrongSort: trackers/strongsort.md
+      - OcSort: trackers/ocsort.md
+      - DeepOcSort: trackers/deepocsort.md
+      - BoostTrack: trackers/boosttrack.md

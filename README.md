@@ -55,11 +55,8 @@ CityMOT 是一个面向城市监控场景的多目标跟踪与可视化管理系
 │   └── dev/                 # 本地开发辅助脚本
 ├── tests/                   # 算法与系统测试
 ├── docs/                    # 项目文档
-├── project_notes/           # 算法实验记录与答辩材料
 └── runtime/                 # 本地运行数据目录，不纳入 Git 管理
 ```
-
-更详细的目录说明见 [docs/project-structure.md](docs/project-structure.md)。
 
 ## 快速运行
 
@@ -102,8 +99,6 @@ admin@citymot.io / change-me-now
 /tmp/citymot-frontend.log
 ```
 
-完整运行步骤和故障排查见 [docs/citymot-demo-runbook.md](docs/citymot-demo-runbook.md)。
-
 ## 手动启动
 
 首次准备：
@@ -135,17 +130,23 @@ uv run python -m scripts.demo.register_demo_recordings
 npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173
 ```
 
-## 改进 ByteTrack
+## 改进 ByteTrack 与 SPL-ByteTrack
 
-本项目文档中将当前改进版 ByteTrack 称为 SPL-ByteTrack。代码层面仍复用 BoxMOT 中的 `ByteTrack` 类名，核心文件包括：
+本系统集成了面向固定监控场景改进的 ByteTrack 跟踪算法。该算法在保留 ByteTrack 高分 / 低分两阶段关联主干的基础上，针对监控视频中的遮挡、误新生和离场判断问题，引入生命周期感知策略与空间先验。
+
+算法部分已经作为独立仓库维护，详细设计、实验记录和评测结果请参考：
+
+```text
+https://github.com/zzyyww66/SPL-ByteTrack
+```
+
+本仓库中保留 CityMOT 系统集成所需的 BoxMOT / ByteTrack 相关代码，核心文件包括：
 
 - [boxmot/trackers/bytetrack/bytetrack.py](boxmot/trackers/bytetrack/bytetrack.py)
 - [boxmot/trackers/bytetrack/spatial_prior.py](boxmot/trackers/bytetrack/spatial_prior.py)
 - [boxmot/trackers/bytetrack/basetrack.py](boxmot/trackers/bytetrack/basetrack.py)
 - [boxmot/configs/trackers/bytetrack.yaml](boxmot/configs/trackers/bytetrack.yaml)
 - [boxmot/configs/trackers/bytetrack_dual_tuned.yaml](boxmot/configs/trackers/bytetrack_dual_tuned.yaml)
-
-算法说明见 [docs/algorithm/spl-bytetrack.md](docs/algorithm/spl-bytetrack.md)。实验记录与答辩材料位于 [project_notes/](project_notes/)。
 
 ## 测试
 
@@ -175,12 +176,10 @@ uv run mkdocs build --strict
 
 ## 文档
 
-- [docs/quickstart.md](docs/quickstart.md)：快速启动说明
-- [docs/citymot-demo-runbook.md](docs/citymot-demo-runbook.md)：完整演示运行手册
 - [docs/system-architecture.md](docs/system-architecture.md)：系统架构说明
-- [docs/algorithm/spl-bytetrack.md](docs/algorithm/spl-bytetrack.md)：算法说明
-- [docs/github-release-checklist.md](docs/github-release-checklist.md)：发布与资料整理清单
 - [docs/upstream-boxmot-readme.md](docs/upstream-boxmot-readme.md)：原始 BoxMOT README 归档
+- [docs/modes/](docs/modes/)：BoxMOT CLI 模式文档
+- [docs/trackers/](docs/trackers/)：BoxMOT 跟踪器文档
 
 ## 来源与许可证
 
