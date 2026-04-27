@@ -353,13 +353,50 @@ class HistorySegmentHlsProvider(RecordingSegmentHlsProvider):
         if profile not in HISTORY_MEDIA_PROFILES:
             raise ValueError(f"Unsupported history media profile: {profile}")
 
+        normalized_start = self._normalize_utc(window_start)
+        normalized_end = self._normalize_utc(window_end)
+        if normalized_start >= normalized_end:
+            raise ValueError(f"History media is not ready for camera {camera_id} profile {profile}")
+
+        effective_stream_session_id = self.resolve_window_stream_session_id(
+            db,
+            camera_id=camera_id,
+            stream_session_id=stream_session_id,
+            window_start=normalized_start,
+            window_end=normalized_end,
+        )
+        profile_root = self._window_root(
+            camera_slug=camera_slug,
+            stream_session_id=effective_stream_session_id,
+            window_start=normalized_start,
+            window_end=normalized_end,
+        ) / profile
+        existing_candidate = (
+            profile_root / "index.m3u8"
+            if asset_name == "index.m3u8"
+            else profile_root / asset_name
+        )
+        if asset_name == "index.m3u8":
+            if existing_candidate.exists() and existing_candidate.is_file():
+                return existing_candidate
+        else:
+            playlist_path = profile_root / "index.m3u8"
+            if (
+                existing_candidate.exists()
+                and existing_candidate.is_file()
+                and playlist_path.exists()
+                and playlist_path.is_file()
+                and asset_name in self._playlist_asset_names(playlist_path)
+            ):
+                return existing_candidate
+
         media_state = self.materialize_window(
             db,
             camera_id=camera_id,
             camera_slug=camera_slug,
             stream_session_id=stream_session_id,
-            window_start=window_start,
-            window_end=window_end,
+            window_start=normalized_start,
+            window_end=normalized_end,
         )
         profile_state = media_state.profiles.get(profile)
         if profile_state is None:

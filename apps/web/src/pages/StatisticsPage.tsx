@@ -25,17 +25,19 @@ import styles from "./StatisticsPage.module.css";
 
 type StatisticsPageProps = { accessToken: string };
 type BucketType = "hourly" | "daily";
-type PresetKey = "today" | "yesterday" | "7d" | "30d" | "custom";
+type PresetKey = "today" | "yesterday" | "7d" | "30d" | "all" | "custom";
 
 const PRESETS: { key: PresetKey; label: string }[] = [
   { key: "today", label: "今日" },
   { key: "yesterday", label: "昨日" },
   { key: "7d", label: "最近 7 天" },
   { key: "30d", label: "最近 30 天" },
+  { key: "all", label: "全部时间" },
 ];
 const WEEKDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 // indigo scale matching --c-primary-soft → --c-primary (ECharts Canvas cannot read CSS vars)
 const HEAT_GRADIENT = ["#eef2ff", "#c7d2fe", "#818cf8", "#4f46e5"] as const;
+const DEFAULT_PRESET: PresetKey = "all";
 
 // ECharts (Canvas) cannot resolve CSS vars, so mirror --c-evt-* tokens from tokens.css
 // into literal hex strings. Keep in sync with tokens.css.
@@ -68,6 +70,7 @@ function applyPreset(key: PresetKey): { start: string; end: string } {
     const y = new Date(endD); y.setDate(endD.getDate() - 1);
     return { start: toInputDate(y), end: toInputDate(y) };
   }
+  if (key === "all") return { start: "2026-04-05", end: toInputDate(endD) };
   const days = key === "7d" ? 6 : 29;
   const s = new Date(endD); s.setDate(endD.getDate() - days);
   return { start: toInputDate(s), end: toInputDate(endD) };
@@ -113,8 +116,8 @@ const EMPTY_DATA: ChartsData = {
 export function StatisticsPage({ accessToken }: StatisticsPageProps) {
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [primaryCameraId, setPrimaryCameraId] = useState<string>("");
-  const [preset, setPreset] = useState<PresetKey>("7d");
-  const initial = applyPreset("7d");
+  const [preset, setPreset] = useState<PresetKey>(DEFAULT_PRESET);
+  const initial = applyPreset(DEFAULT_PRESET);
   const [start, setStart] = useState<string>(initial.start);
   const [end, setEnd] = useState<string>(initial.end);
   const [bucketType, setBucketType] = useState<BucketType>("hourly");
@@ -383,7 +386,7 @@ function ChartGrid({ data, loading, hasData }: { data: ChartsData; loading: bool
     { title: "事件类型分布", sub: "按占比排序", icon: ic(BarChart3),
       empty: data.events.length === 0, height: 280,
       render: () => <EventTypePie events={data.events} /> },
-    { title: "空间热力图", sub: "空间密度（1280×720 归一化）", icon: ic(Grid3x3),
+    { title: "空间热力图", sub: "轨迹点密度：颜色越深表示经过越频繁", icon: ic(Grid3x3),
       empty: data.grid.length === 0, height: 280,
       render: () => <EChart option={buildSpatialHeatmapOption(data.grid)} height={280} /> },
     { title: "轨迹可视化", sub: `${data.trajectories.length} 条轨迹`, icon: ic(Route),
@@ -596,10 +599,9 @@ function buildSpatialHeatmapOption(grid: number[][]) {
     xAxis: { type: "category" as const, data: range(cols), show: false },
     yAxis: { type: "category" as const, data: range(rows), show: false, inverse: true },
     visualMap: {
-      min: 0, max: Math.max(0.0001, maxV),
-      calculable: true, orient: "horizontal" as const,
-      left: "center", bottom: 0, itemWidth: 140, itemHeight: 8,
-      textStyle: { color: chartLabelColor, fontSize: 10 },
+      min: 0,
+      max: Math.max(0.0001, maxV),
+      show: false,
       inRange: { color: [...HEAT_GRADIENT] },
     },
     series: [{ type: "heatmap", data: cells, progressive: 600,

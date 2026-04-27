@@ -3,11 +3,49 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 from sqlalchemy import Float, Integer, case, cast, func, select
 from sqlalchemy.orm import Session
 
+from apps.api.db.models import Camera
 from apps.api.db.models.events import StatisticsSnapshot, TrackEvent
+
+
+def _camera_dimensions(db: Session, camera_id: int) -> tuple[float, float]:
+    row = db.execute(
+        select(Camera.frame_width, Camera.frame_height).where(Camera.id == camera_id)
+    ).one_or_none()
+    width = float(row.frame_width) if row is not None and row.frame_width else 1280.0
+    height = float(row.frame_height) if row is not None and row.frame_height else 720.0
+    return max(width, 1.0), max(height, 1.0)
+
+
+def _event_count_expr(event_type: str):
+    return func.coalesce(func.sum(case((TrackEvent.event_type == event_type, 1), else_=0)), 0)
+
+
+def _avg_dwell_expr():
+    return func.avg(cast(TrackEvent.detail["dwell_seconds"].as_string(), Float))
+
+
+def _snapshot_from_event_row(*, row: object, camera_id: int, bucket_start: datetime, bucket_end: datetime, row_id: int):
+    avg_dwell_raw = getattr(row, "avg_dwell_seconds", None)
+    avg_dwell = round(float(avg_dwell_raw), 1) if avg_dwell_raw is not None else None
+    return SimpleNamespace(
+        id=row_id,
+        camera_id=camera_id,
+        bucket_type="hourly",
+        bucket_start=bucket_start,
+        bucket_end=bucket_end,
+        pedestrian_count=int(getattr(row, "pedestrian_count", 0) or 0),
+        region_entry_count=int(getattr(row, "region_entry_count", 0) or 0),
+        line_crossing_count=int(getattr(row, "line_crossing_count", 0) or 0),
+        dwell_event_count=int(getattr(row, "dwell_event_count", 0) or 0),
+        total_event_count=int(getattr(row, "total_event_count", 0) or 0),
+        avg_dwell_seconds=avg_dwell,
+        computed_at=datetime.utcnow(),
+    )
 
 
 def compute_hourly_snapshot(
@@ -121,7 +159,7 @@ def get_traffic_trend(
     end: datetime,
     bucket_type: str = "hourly",
 ) -> list[StatisticsSnapshot]:
-    return list(
+    snapshots = list(
         db.scalars(
             select(StatisticsSnapshot)
             .where(
@@ -133,6 +171,39 @@ def get_traffic_trend(
             .order_by(StatisticsSnapshot.bucket_start)
         ).all()
     )
+    if snapshots or bucket_type != "hourly":
+        return snapshots
+
+    bucket_expr = func.date_trunc("hour", TrackEvent.occurred_at)
+    rows = db.execute(
+        select(
+            bucket_expr.label("bucket_start"),
+            func.count(TrackEvent.id).label("total_event_count"),
+            _event_count_expr("region_entry").label("region_entry_count"),
+            _event_count_expr("line_crossing").label("line_crossing_count"),
+            _event_count_expr("dwell").label("dwell_event_count"),
+            func.count(TrackEvent.track_id.distinct()).label("pedestrian_count"),
+            _avg_dwell_expr().label("avg_dwell_seconds"),
+        )
+        .where(
+            TrackEvent.camera_id == camera_id,
+            TrackEvent.occurred_at >= start,
+            TrackEvent.occurred_at < end,
+        )
+        .group_by(bucket_expr)
+        .order_by(bucket_expr)
+    ).all()
+
+    return [
+        _snapshot_from_event_row(
+            row=row,
+            camera_id=camera_id,
+            bucket_start=row.bucket_start,
+            bucket_end=row.bucket_start + timedelta(hours=1),
+            row_id=-(index + 1),
+        )
+        for index, row in enumerate(rows)
+    ]
 
 
 def get_camera_summary(
@@ -156,6 +227,22 @@ def get_camera_summary(
             StatisticsSnapshot.bucket_start < end,
         )
     ).one()
+
+    if int(row.total_event_count or 0) == 0:
+        row = db.execute(
+            select(
+                func.count(TrackEvent.track_id.distinct()).label("pedestrian_count"),
+                _event_count_expr("region_entry").label("region_entry_count"),
+                _event_count_expr("line_crossing").label("line_crossing_count"),
+                _event_count_expr("dwell").label("dwell_event_count"),
+                func.count(TrackEvent.id).label("total_event_count"),
+                _avg_dwell_expr().label("avg_dwell_seconds"),
+            ).where(
+                TrackEvent.camera_id == camera_id,
+                TrackEvent.occurred_at >= start,
+                TrackEvent.occurred_at < end,
+            )
+        ).one()
 
     avg_dwell = round(float(row.avg_dwell_seconds), 1) if row.avg_dwell_seconds is not None else None
 
@@ -181,13 +268,12 @@ def get_heatmap_grid(
     grid_size: int = 30,
 ) -> list[list[int]]:
     """Return a grid_size x grid_size heatmap of track point density."""
-    from sqlalchemy import cast, Integer, literal_column, text
     from apps.api.db.models.results import TrackPoint
 
-    # Aggregate in SQL instead of loading all rows into Python
+    frame_width, frame_height = _camera_dimensions(db, camera_id)
     gs = float(grid_size)
-    col_expr = func.least(cast(TrackPoint.anchor_x / 1280.0 * gs, Integer), grid_size - 1)
-    row_expr = func.least(cast(TrackPoint.anchor_y / 720.0 * gs, Integer), grid_size - 1)
+    col_expr = func.least(cast(TrackPoint.anchor_x / frame_width * gs, Integer), grid_size - 1)
+    row_expr = func.least(cast(TrackPoint.anchor_y / frame_height * gs, Integer), grid_size - 1)
 
     rows = db.execute(
         select(row_expr.label("r"), col_expr.label("c"), func.count().label("cnt"))
@@ -253,6 +339,7 @@ def get_trajectories(
         "cam": camera_id, "t0": start, "t1": end,
         "lim": limit, "maxp": max_points_per_track,
     }).all()
+    frame_width, frame_height = _camera_dimensions(db, camera_id)
 
     # Group by track_id
     trajectories: list[list[dict[str, float]]] = []
@@ -265,7 +352,7 @@ def get_trajectories(
                 trajectories.append(current_points)
             current_track_id = tid_int
             current_points = []
-        current_points.append({"x": round(float(ax) / 1280.0, 4), "y": round(float(ay) / 720.0, 4)})
+        current_points.append({"x": round(float(ax) / frame_width, 4), "y": round(float(ay) / frame_height, 4)})
     if current_points:
         trajectories.append(current_points)
 

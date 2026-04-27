@@ -46,8 +46,9 @@
 /* ── Primary stage (center) ────────────────────────────── */
 .stage {
   display: grid;
-  grid-template-rows: auto 1fr auto auto;
+  grid-template-rows: auto auto auto auto;
   gap: var(--sp-3);
+  align-self: start;
   min-height: 0;
 }
 

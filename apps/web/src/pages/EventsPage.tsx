@@ -173,7 +173,7 @@ function Segment<T extends string>({ value, onChange, options }: {
 
 // ── Page ───────────────────────────────────────────────────────
 export function EventsPage({ accessToken }: Props) {
-  const [tab, setTab] = useState<"rules" | "events">("rules");
+  const [tab, setTab] = useState<"rules" | "events">("events");
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [rules, setRules] = useState<RegionRule[]>([]);
   const [loadingRules, setLoadingRules] = useState(true);

@@ -663,6 +663,72 @@ def test_history_workspace_returns_primary_secondary_timelines_and_anchor_marker
     assert any(media["playlist_url"].startswith("/api/v1/history/media/cameras/") for media in body["media"])
 
 
+def test_history_workspace_filters_overlay_to_recording_stream_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    result_version_id = seed_history_window(
+        client,
+        tmp_path,
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+    )
+
+    with SessionLocal() as session:
+        camera = session.get(Camera, camera_id)
+        assert camera is not None
+        duplicate_stream_session = StreamSession(
+            camera_id=camera_id,
+            status="running",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source={
+                "source_type": "simulated_edge",
+                "resolved_uri": f"videos/{camera.slug}.mp4",
+                "health_state": "healthy",
+                "last_error": None,
+            },
+            started_at=HISTORY_BASE + timedelta(minutes=1),
+            last_heartbeat_at=HISTORY_BASE + timedelta(minutes=1, seconds=5),
+        )
+        session.add(duplicate_stream_session)
+        session.commit()
+        duplicate_stream_session_id = duplicate_stream_session.id
+        camera_slug = camera.slug
+
+    _ingest_history_results(
+        client,
+        camera_id=camera_id,
+        stream_session_id=duplicate_stream_session_id,
+        camera_slug=camera_slug,
+        batch_sequence=9,
+    )
+
+    response = client.get(
+        "/api/v1/history/workspace",
+        headers=headers,
+        params={
+            "camera_ids": camera_id,
+            "anchor_at": _format_api_datetime(HISTORY_CLIP_READY_START),
+            "result_version_id": str(result_version_id),
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    primary_overlay = next(overlay for overlay in body["overlays"] if overlay["camera_id"] == camera_id)
+    track_ids = {
+        track["track_id"]
+        for frame in primary_overlay["frames"]
+        for track in frame["tracks"]
+    }
+
+    assert track_ids == {101, 102}
+    assert len(primary_overlay["frames"]) == 2
+
+
 def test_history_workspace_recent_analysis_jobs_use_real_updated_at(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1273,6 +1339,68 @@ def test_history_media_segments_remain_fetchable_after_short_realtime_ticket_ttl
     segment_response = client.get(urljoin(playlist_url, first_segment_url))
     assert segment_response.status_code == 200
     assert segment_response.content
+
+
+def test_history_media_resolves_existing_assets_without_rematerializing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CITYMOT_REALTIME_HLS_ROOT", str(tmp_path / "hls"))
+    client, _headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    seed_history_window(client, tmp_path, camera_id=camera_id, stream_session_id=stream_session_id)
+
+    provider = HistorySegmentHlsProvider()
+    provider._state_cache.clear()
+
+    try:
+        with SessionLocal() as session:
+            camera = session.get(Camera, camera_id)
+            assert camera is not None
+            playlist_path = provider.resolve_asset_path(
+                session,
+                camera_id=camera_id,
+                camera_slug=camera.slug,
+                stream_session_id=None,
+                profile="primary",
+                window_start=HISTORY_CLIP_READY_START,
+                window_end=HISTORY_CLIP_READY_END,
+                asset_name="index.m3u8",
+            )
+            first_asset_name = next(
+                line.strip()
+                for line in playlist_path.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.startswith("#")
+            )
+
+            provider._state_cache.clear()
+
+            def fail_if_rematerialized(**_kwargs) -> None:
+                raise AssertionError("existing history HLS assets should be reused")
+
+            monkeypatch.setattr(provider, "_ensure_transport_segment", fail_if_rematerialized)
+
+            assert provider.resolve_asset_path(
+                session,
+                camera_id=camera_id,
+                camera_slug=camera.slug,
+                stream_session_id=None,
+                profile="primary",
+                window_start=HISTORY_CLIP_READY_START,
+                window_end=HISTORY_CLIP_READY_END,
+                asset_name="index.m3u8",
+            ) == playlist_path
+            assert provider.resolve_asset_path(
+                session,
+                camera_id=camera_id,
+                camera_slug=camera.slug,
+                stream_session_id=None,
+                profile="primary",
+                window_start=HISTORY_CLIP_READY_START,
+                window_end=HISTORY_CLIP_READY_END,
+                asset_name=first_asset_name,
+            ) == playlist_path.parent / first_asset_name
+    finally:
+        provider._state_cache.clear()
 
 
 def test_history_workspace_handoff_params_do_not_bypass_history_view_permission(

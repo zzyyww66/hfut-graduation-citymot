@@ -363,6 +363,24 @@ def _active_monitoring_binding(
     )
 
 
+def _history_stream_session_id_for_window(
+    db: Session,
+    *,
+    camera_id: int,
+    window_start: datetime,
+    window_end: datetime,
+) -> int | None:
+    from apps.api.history.provider import get_history_media_provider
+
+    return get_history_media_provider().resolve_window_stream_session_id(
+        db,
+        camera_id=camera_id,
+        stream_session_id=None,
+        window_start=window_start,
+        window_end=window_end,
+    )
+
+
 def build_history_workspace(
     db: Session,
     *,
@@ -418,12 +436,19 @@ def build_history_workspace(
     channels: list[HistoryWorkspaceChannelRead] = []
 
     for camera in selected_cameras:
+        history_stream_session_id = _history_stream_session_id_for_window(
+            db,
+            camera_id=camera.id,
+            window_start=window_start,
+            window_end=window_end,
+        )
         coverage = query_camera_result_coverage(
             db,
             camera.id,
             start=window_start,
             end=window_end,
             result_version_id=requested_or_active_result_version_id,
+            stream_session_id=history_stream_session_id,
         )
         overlay = query_camera_result_overlay(
             db,
@@ -431,6 +456,7 @@ def build_history_workspace(
             start=window_start,
             end=window_end,
             result_version_id=requested_or_active_result_version_id,
+            stream_session_id=history_stream_session_id,
         )
         timeline = query_history_timeline(
             db,

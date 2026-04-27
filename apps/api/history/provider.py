@@ -37,10 +37,20 @@ class HistoryMediaProvider(Protocol):
     ) -> Path:
         ...
 
+    def resolve_window_stream_session_id(
+        self,
+        db: Session,
+        *,
+        camera_id: int,
+        stream_session_id: int | None,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> int | None:
+        ...
+
 
 _HISTORY_MEDIA_PROVIDER = HistorySegmentHlsProvider()
 
 
 def get_history_media_provider() -> HistoryMediaProvider:
     return _HISTORY_MEDIA_PROVIDER
-

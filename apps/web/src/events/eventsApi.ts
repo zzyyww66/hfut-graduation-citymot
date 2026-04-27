@@ -142,6 +142,8 @@ export function getTrajectories(
   return apiRequest<TrajectoriesResponse>(`/events/statistics/trajectories${query}`, { accessToken });
 }
 
+
+
 export function getCameraStatisticsSummary(
   params: { cameraId: number; start: string; end: string },
   { accessToken }: RequestOptions,

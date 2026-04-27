@@ -1352,6 +1352,7 @@ def query_camera_result_overlay(
     start: datetime,
     end: datetime,
     result_version_id: int | None = None,
+    stream_session_id: int | None = None,
 ) -> ResultOverlayRead:
     """Return frame and track overlays for a camera/time window."""
 
@@ -1369,6 +1370,8 @@ def query_camera_result_overlay(
     ]
     if effective_version_id is not None:
         frame_filters.append(FrameResult.analysis_result_version_id == effective_version_id)
+    if stream_session_id is not None:
+        frame_filters.append(FrameResult.stream_session_id == stream_session_id)
 
     frame_rows = db.scalars(
         select(FrameResult).where(*frame_filters).order_by(asc(FrameResult.absolute_timestamp), asc(FrameResult.id))
@@ -1379,13 +1382,21 @@ def query_camera_result_overlay(
     # the entire source video, sampled at ~5fps to keep response size manageable.
     if not frame_rows and effective_version_id is not None:
         _SAMPLE_INTERVAL_MS = 200  # 5 fps sampling
+        fallback_filters = [
+            FrameResult.camera_id == camera_id,
+            FrameResult.analysis_result_version_id == effective_version_id,
+            FrameResult.source_timestamp_ms.is_not(None),
+        ]
+        fallback_frame_filters = [
+            FrameResult.camera_id == camera_id,
+            FrameResult.analysis_result_version_id == effective_version_id,
+        ]
+        if stream_session_id is not None:
+            fallback_filters.append(FrameResult.stream_session_id == stream_session_id)
+            fallback_frame_filters.append(FrameResult.stream_session_id == stream_session_id)
         all_source_ms = db.execute(
             select(FrameResult.source_timestamp_ms)
-            .where(
-                FrameResult.camera_id == camera_id,
-                FrameResult.analysis_result_version_id == effective_version_id,
-                FrameResult.source_timestamp_ms.is_not(None),
-            )
+            .where(*fallback_filters)
             .distinct()
             .order_by(asc(FrameResult.source_timestamp_ms))
         ).scalars().all()
@@ -1400,8 +1411,7 @@ def query_camera_result_overlay(
             frame_rows = db.scalars(
                 select(FrameResult)
                 .where(
-                    FrameResult.camera_id == camera_id,
-                    FrameResult.analysis_result_version_id == effective_version_id,
+                    *fallback_frame_filters,
                     FrameResult.source_timestamp_ms.in_(sampled_ms),
                 )
                 .order_by(asc(FrameResult.source_timestamp_ms), asc(FrameResult.id))
@@ -1476,6 +1486,7 @@ def query_camera_result_coverage(
     start: datetime,
     end: datetime,
     result_version_id: int | None = None,
+    stream_session_id: int | None = None,
 ) -> ResultCoverageRead:
     """Return result coverage counters for a camera/time window."""
 
@@ -1493,6 +1504,8 @@ def query_camera_result_coverage(
     ]
     if effective_version_id is not None:
         frame_filters.append(FrameResult.analysis_result_version_id == effective_version_id)
+    if stream_session_id is not None:
+        frame_filters.append(FrameResult.stream_session_id == stream_session_id)
 
     aggregate = db.execute(
         select(
