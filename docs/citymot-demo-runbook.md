@@ -1,8 +1,8 @@
 # CityMOT 毕设演示环境运行手册
 
-本文档记录当前 `arch-refactor` 分支下，如何用 **PostgreSQL + 本地 MP4 演示数据** 启动 CityMOT 监控系统，并恢复到当前所有页面功能正常的状态。
+本文档记录如何用 **PostgreSQL + 本地 MP4 演示数据** 启动 CityMOT 监控系统，并恢复到当前所有页面功能正常的状态。
 
-> 当前验证目录：`/home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor`  
+> 运行目录：克隆后的仓库根目录
 > 后端：`http://127.0.0.1:8000`  
 > 前端：`http://127.0.0.1:5173`  
 > 登录账号：`admin@citymot.io`  
@@ -39,20 +39,19 @@ psql --version
 pip install uv
 ```
 
-## 3. 进入正确分支目录
+## 3. 进入仓库根目录
 
 ```bash
-cd /home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor
+cd /path/to/citymot
 ```
 
-确认当前目录和分支：
+确认当前目录：
 
 ```bash
 pwd
-git branch --show-current
 ```
 
-期望工作目录是：
+如果你是从当前开发机的 worktree 运行，目录可能是：
 
 ```text
 /home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor
@@ -61,6 +60,12 @@ git branch --show-current
 ## 4. 检查 `.env`
 
 当前演示环境使用 PostgreSQL，`.env` 至少需要包含这些关键配置：
+
+```bash
+cp .env.example .env
+```
+
+如果 `.env` 已经存在，先不要覆盖，直接检查下面的关键项。
 
 ```bash
 CITYMOT_DATABASE_URL=postgresql+psycopg://citymot:citymot@127.0.0.1:5432/citymot
@@ -183,7 +188,6 @@ ls runtime/demo/results/results/demo-*.jsonl | wc -l
 建议用一个单独终端启动后端：
 
 ```bash
-cd /home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor
 uv run uvicorn apps.api.main:app --host 0.0.0.0 --port 8000
 ```
 
@@ -200,7 +204,6 @@ curl http://127.0.0.1:8000/citymot-runtime.json
 后端启动后，在另一个终端执行：
 
 ```bash
-cd /home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor
 uv run python -m scripts.demo.seed_demo
 ```
 
@@ -255,7 +258,7 @@ from pathlib import Path
 
 from sqlalchemy import create_engine, text
 
-ROOT = Path('/home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor')
+ROOT = Path.cwd()
 DB_URL = 'postgresql+psycopg://citymot:citymot@127.0.0.1:5432/citymot'
 DATASET_START = datetime(2026, 4, 5, 2, 18, 42, tzinfo=UTC)
 CAMERAS = {
@@ -409,7 +412,6 @@ psql 'postgresql://citymot:citymot@127.0.0.1:5432/citymot' -c \
 另开一个终端：
 
 ```bash
-cd /home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor
 npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173
 ```
 
@@ -653,21 +655,18 @@ lsof -ti:5173 | xargs -r kill -9
 终端 1：
 
 ```bash
-cd /home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor
 uv run uvicorn apps.api.main:app --host 0.0.0.0 --port 8000
 ```
 
 终端 2：
 
 ```bash
-cd /home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor
 uv run python -m scripts.demo.seed_demo
 ```
 
 终端 3：
 
 ```bash
-cd /home/zyw/v2/boxmot_demo2/.worktrees/arch-refactor
 npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173
 ```
 

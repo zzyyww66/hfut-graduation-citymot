@@ -81,8 +81,10 @@ sompt22/
 .worktrees/
 apps/web/node_modules/
 apps/web/dist/
+site/
 .env
 .env.*
+!.env.example
 !.env.system.example
 runtime/
 .codex-debuglogs/

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the complete City MOT demo system.
+# Start the complete CityMOT demo system.
 #
 # Usage:
 #   ./scripts/demo/start_demo.sh
@@ -8,10 +8,11 @@
 #   - uv installed with Python dependencies (uv sync)
 #   - Node.js and npm for frontend
 #   - ffmpeg for HLS transcoding
+#   - PostgreSQL configured in .env
 #   - Demo dataset in runtime/demo/results/ (14 cameras)
 #
 # This script will:
-#   1. Initialize the database (fresh)
+#   1. Migrate the configured PostgreSQL database
 #   2. Seed RBAC roles and bootstrap admin
 #   3. Start the backend (FastAPI on port 8000)
 #   4. Seed 14 demo cameras and start stream sessions
@@ -70,8 +71,7 @@ log "Preparing runtime directories..."
 mkdir -p runtime/recordings runtime/hls runtime/history/exports runtime/history/analysis-jobs
 
 # Initialize database
-log "Initializing database..."
-rm -f runtime/citymot.db
+log "Migrating configured database..."
 uv run alembic upgrade head 2>&1 | grep -v "^INFO" || true
 
 # Seed RBAC
