@@ -20,6 +20,24 @@
 - 历史分析页面继续走正式录像逻辑，即从 `recording_segments` 查询录像段并生成 HLS 回放。
 - 统计分析页面默认使用“全部时间”，避免演示数据超过最近 7 天或 30 天后看不到。
 
+## 1.1 一键启动
+
+老师现场演示建议直接运行：
+
+```bash
+./scripts/demo/start_demo.sh
+```
+
+脚本会自动检查 `.env`、演示数据、数据库连接，迁移表结构，初始化管理员账号，启动后端，恢复 14 路实时演示，注册历史回放录像段，并启动前端。
+
+启动成功后打开：
+
+```text
+http://127.0.0.1:5173
+```
+
+停止演示时，在脚本终端按 `Ctrl+C`。
+
 ## 2. 前置依赖
 
 需要本机已经安装：
@@ -242,134 +260,10 @@ demo-04: 640x344
 recording_segments -> HLS playlist -> .ts 分片 -> 前端历史播放器
 ```
 
-因此需要把 camera 1、2、3 的 MP4 注册为 `recording_segments`。
-
-新建临时脚本：
+因此需要把 camera 1、2、3 的 MP4 注册为 `recording_segments`。一键启动脚本会自动执行这一步；如果手动启动，可以单独运行：
 
 ```bash
-cat > /tmp/register_demo_recordings.py <<'PY'
-from __future__ import annotations
-
-import json
-import subprocess
-from datetime import UTC, datetime, timedelta
-from fractions import Fraction
-from pathlib import Path
-
-from sqlalchemy import create_engine, text
-
-ROOT = Path.cwd()
-DB_URL = 'postgresql+psycopg://citymot:citymot@127.0.0.1:5432/citymot'
-DATASET_START = datetime(2026, 4, 5, 2, 18, 42, tzinfo=UTC)
-CAMERAS = {
-    1: 'demo-01',
-    2: 'demo-02',
-    3: 'demo-03',
-}
-
-
-def probe(video_path: Path) -> tuple[float, int, float]:
-    raw = subprocess.check_output([
-        'ffprobe', '-v', 'error', '-select_streams', 'v:0',
-        '-show_entries', 'stream=avg_frame_rate,duration,nb_frames',
-        '-of', 'json', str(video_path),
-    ], text=True)
-    stream = json.loads(raw)['streams'][0]
-    fps = float(Fraction(stream['avg_frame_rate']))
-    duration = float(stream['duration'])
-    frame_count = int(stream.get('nb_frames') or round(duration * fps))
-    return fps, frame_count, duration
-
-
-def ensure_frames(video_path: Path, segment_dir: Path) -> None:
-    segment_dir.mkdir(parents=True, exist_ok=True)
-    if any(segment_dir.glob('frame-*.jpg')):
-        return
-    subprocess.run([
-        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
-        '-i', str(video_path),
-        '-q:v', '3',
-        str(segment_dir / 'frame-%06d.jpg'),
-    ], check=True)
-
-
-def main() -> None:
-    engine = create_engine(DB_URL, future=True)
-    with engine.begin() as conn:
-        for camera_id, slug in CAMERAS.items():
-            video_path = ROOT / 'runtime/demo/results/videos' / f'{slug}.mp4'
-            if not video_path.exists():
-                raise FileNotFoundError(video_path)
-            fps, frame_count, duration = probe(video_path)
-            stream_session_id = conn.execute(text('''
-                select stream_session_id
-                from frame_results
-                where camera_id = :camera_id
-                group by stream_session_id
-                order by count(*) desc, stream_session_id desc
-                limit 1
-            '''), {'camera_id': camera_id}).scalar_one()
-            start_at = DATASET_START
-            end_at = start_at + timedelta(seconds=duration)
-            segment_dir = ROOT / 'runtime/recordings' / slug / '2026/04/05/02' / str(stream_session_id) / 'segment-000000'
-            ensure_frames(video_path, segment_dir)
-            actual_frame_count = len(list(segment_dir.glob('frame-*.jpg')))
-            if actual_frame_count <= 0:
-                raise RuntimeError(f'no frames generated for {slug}')
-            metadata = {
-                'camera_id': camera_id,
-                'stream_session_id': int(stream_session_id),
-                'segment_index': 0,
-                'start_timestamp': start_at.isoformat(),
-                'end_timestamp': end_at.isoformat(),
-                'frame_count': actual_frame_count,
-                'fps': fps,
-                'status': 'finalized',
-                'integrity_flag': 'ok',
-                'source_video': str(video_path.relative_to(ROOT)),
-                'registered_from_demo_mp4': True,
-            }
-            (segment_dir / 'metadata.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
-            conn.execute(text('''
-                delete from recording_segments
-                where camera_id = :camera_id
-                  and stream_session_id = :stream_session_id
-                  and segment_index = 0
-            '''), {'camera_id': camera_id, 'stream_session_id': int(stream_session_id)})
-            conn.execute(text('''
-                insert into recording_segments (
-                    camera_id, stream_session_id, segment_index,
-                    start_timestamp, end_timestamp, local_path,
-                    container, codec, fps, frame_count, duration_seconds,
-                    status, integrity_flag, last_error, retention_expires_at
-                ) values (
-                    :camera_id, :stream_session_id, 0,
-                    :start_timestamp, :end_timestamp, :local_path,
-                    'jpeg_sequence', 'mjpeg', :fps, :frame_count, :duration_seconds,
-                    'finalized', 'ok', null, null
-                )
-            '''), {
-                'camera_id': camera_id,
-                'stream_session_id': int(stream_session_id),
-                'start_timestamp': start_at,
-                'end_timestamp': end_at,
-                'local_path': str(segment_dir),
-                'fps': fps,
-                'frame_count': actual_frame_count,
-                'duration_seconds': duration,
-            })
-            print(f'registered camera {camera_id} {slug}: session={stream_session_id}, frames={actual_frame_count}, fps={fps}, duration={duration:.3f}, dir={segment_dir}')
-
-
-if __name__ == '__main__':
-    main()
-PY
-```
-
-执行注册：
-
-```bash
-uv run python /tmp/register_demo_recordings.py
+uv run python -m scripts.demo.register_demo_recordings
 ```
 
 检查 `recording_segments`：

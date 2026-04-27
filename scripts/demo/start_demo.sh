@@ -5,9 +5,9 @@
 #   ./scripts/demo/start_demo.sh
 #
 # Prerequisites:
-#   - uv installed with Python dependencies (uv sync)
+#   - uv installed
 #   - Node.js and npm for frontend
-#   - ffmpeg for HLS transcoding
+#   - ffmpeg/ffprobe for HLS transcoding and demo recording registration
 #   - PostgreSQL configured in .env
 #   - Demo dataset in runtime/demo/results/ (14 cameras)
 #
@@ -16,7 +16,8 @@
 #   2. Seed RBAC roles and bootstrap admin
 #   3. Start the backend (FastAPI on port 8000)
 #   4. Seed 14 demo cameras and start stream sessions
-#   5. Start the frontend (Vite on port 5173)
+#   5. Register demo recordings for the history page
+#   6. Start the frontend (Vite on port 5173)
 
 set -euo pipefail
 
@@ -53,10 +54,24 @@ trap cleanup EXIT
 command -v uv >/dev/null || { err "uv not found. Install it first."; exit 1; }
 command -v node >/dev/null || { err "node not found. Install Node.js first."; exit 1; }
 command -v ffmpeg >/dev/null || { err "ffmpeg not found. Install it first."; exit 1; }
+command -v ffprobe >/dev/null || { err "ffprobe not found. Install it first."; exit 1; }
+command -v curl >/dev/null || { err "curl not found. Install it first."; exit 1; }
+
+if [ ! -f ".env" ]; then
+    warn ".env not found; copying .env.example for local demo defaults."
+    cp .env.example .env
+fi
 
 # Check demo dataset
 if [ ! -f "runtime/demo/results/manifest.json" ]; then
     err "Demo dataset not found at runtime/demo/results/manifest.json"
+    exit 1
+fi
+
+video_count=$(find runtime/demo/results/videos -maxdepth 1 -name 'demo-*.mp4' 2>/dev/null | wc -l | tr -d ' ')
+result_count=$(find runtime/demo/results/results -maxdepth 1 -name 'demo-*.jsonl' 2>/dev/null | wc -l | tr -d ' ')
+if [ "$video_count" -lt 14 ] || [ "$result_count" -lt 14 ]; then
+    err "Demo dataset is incomplete: videos=$video_count jsonl=$result_count, expected 14 each."
     exit 1
 fi
 
@@ -70,17 +85,39 @@ sleep 1
 log "Preparing runtime directories..."
 mkdir -p runtime/recordings runtime/hls runtime/history/exports runtime/history/analysis-jobs
 
-# Initialize database
+if [ "${CITYMOT_FORCE_UV_SYNC:-0}" = "1" ] || [ ! -d ".venv" ]; then
+    log "Installing Python dependencies with uv..."
+    uv sync --all-extras --all-groups
+else
+    log "Python virtualenv exists; skipping uv sync. Set CITYMOT_FORCE_UV_SYNC=1 to force reinstall."
+fi
+
+log "Checking configured database..."
+uv run python - <<'PY'
+from sqlalchemy import create_engine, text
+from apps.api.settings import get_settings
+
+settings = get_settings()
+engine = create_engine(settings.database_url, future=True)
+with engine.connect() as conn:
+    conn.execute(text("select 1"))
+print("database ok")
+PY
+
 log "Migrating configured database..."
-uv run alembic upgrade head 2>&1 | grep -v "^INFO" || true
+uv run alembic upgrade head
 
 # Seed RBAC
 log "Seeding RBAC roles..."
-uv run python -m apps.api.bootstrap.seed_rbac 2>&1 | head -1
+uv run python -m apps.api.bootstrap.seed_rbac
 
 # Install frontend dependencies
-log "Installing frontend dependencies..."
-npm --prefix apps/web install --silent 2>&1 | tail -1
+if [ "${CITYMOT_FORCE_NPM_INSTALL:-0}" = "1" ] || [ ! -d "apps/web/node_modules" ]; then
+    log "Installing frontend dependencies..."
+    npm --prefix apps/web install --silent 2>&1 | tail -1
+else
+    log "Frontend node_modules exists; skipping npm install. Set CITYMOT_FORCE_NPM_INSTALL=1 to force reinstall."
+fi
 
 # Start backend
 log "Starting backend on port 8000..."
@@ -104,6 +141,13 @@ done
 log "Seeding 14 demo cameras..."
 uv run python -m scripts.demo.seed_demo 2>&1
 
+if [ "${CITYMOT_REGISTER_HISTORY_DEMO:-1}" = "1" ]; then
+    log "Registering demo recordings for history playback..."
+    uv run python -m scripts.demo.register_demo_recordings
+else
+    warn "Skipping history recording registration because CITYMOT_REGISTER_HISTORY_DEMO=0."
+fi
+
 # Start frontend
 log "Starting frontend on port 5173..."
 npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173 > /tmp/citymot-frontend.log 2>&1 &
@@ -114,6 +158,10 @@ for i in $(seq 1 15); do
     if curl -s http://localhost:5173 > /dev/null 2>&1; then
         log "Frontend is ready."
         break
+    fi
+    if [ "$i" -eq 15 ]; then
+        err "Frontend failed to start. Check /tmp/citymot-frontend.log"
+        exit 1
     fi
     sleep 1
 done
@@ -131,6 +179,9 @@ log "  Login:     admin@citymot.io / change-me-now"
 log ""
 log "  Backend log:  /tmp/citymot-backend.log"
 log "  Frontend log: /tmp/citymot-frontend.log"
+log ""
+log "  Realtime: http://localhost:5173/realtime"
+log "  History:  http://localhost:5173/history?camera_ids=1&camera_ids=2&camera_ids=3&primary_camera_id=1"
 log ""
 log "  Press Ctrl+C to stop."
 log "========================================"

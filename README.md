@@ -60,6 +60,14 @@
 - ffmpeg / ffprobe
 - `runtime/demo/results/` 下的 14 路演示数据
 
+老师现场演示建议直接使用一键脚本：
+
+```bash
+./scripts/demo/start_demo.sh
+```
+
+脚本会检查演示数据、迁移数据库、初始化管理员账号、启动后端、恢复 14 路演示 session、注册历史回放录像段，并启动前端。启动成功后按 `Ctrl+C` 会同时停止本次脚本拉起的前后端进程。
+
 首次准备：
 
 ```bash
