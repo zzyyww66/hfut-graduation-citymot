@@ -25,6 +25,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 
+STARTUP_LOG="${CITYMOT_STARTUP_LOG:-/tmp/citymot-demo-startup.log}"
+: > "$STARTUP_LOG"
+exec > >(tee -a "$STARTUP_LOG") 2>&1
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -35,6 +39,17 @@ warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 err() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
 cleanup() {
+    local exit_code=$?
+    if [ "$exit_code" -ne 0 ]; then
+        err "Startup failed. Full startup log: $STARTUP_LOG"
+        if [ -f /tmp/citymot-backend.log ]; then
+            err "Backend log: /tmp/citymot-backend.log"
+        fi
+        if [ -f /tmp/citymot-frontend.log ]; then
+            err "Frontend log: /tmp/citymot-frontend.log"
+        fi
+    fi
+
     log "Shutting down..."
     # Kill background processes
     if [ -n "${BACKEND_PID:-}" ]; then
@@ -47,8 +62,15 @@ cleanup() {
     pkill -f "uvicorn apps.api.main" 2>/dev/null || true
     pkill -f "vite.*apps/web" 2>/dev/null || true
     log "Done."
+
+    if [ "$exit_code" -ne 0 ] && [ "${CITYMOT_NO_PAUSE_ON_ERROR:-0}" != "1" ] && [ -r /dev/tty ]; then
+        printf '\nCityMOT demo startup failed. Press Enter to close this window...' > /dev/tty
+        read -r _ < /dev/tty || true
+    fi
 }
 trap cleanup EXIT
+
+log "Startup log: $STARTUP_LOG"
 
 # Check prerequisites
 command -v uv >/dev/null || { err "uv not found. Install it first."; exit 1; }
