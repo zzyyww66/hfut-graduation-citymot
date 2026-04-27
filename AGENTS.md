@@ -1,359 +1,207 @@
-# AGENTS.md – Working Guidelines for **BoxMOT**
+# AGENTS.md - CityMOT Graduation Project Guidelines
 
-> These instructions apply to all directories in this repository.  \
-> Nested `AGENTS.md` files (if added later) override rules for their subtrees.
+> These instructions apply to the whole repository. If a nested `AGENTS.md`
+> is added later, it overrides this file for its subtree.
 
----
+## 1. Project Context
 
-## 1. Environment & Tooling
+This repository is a graduation project built from BoxMOT:
 
-### Python & `uv`
+- `boxmot/` keeps the tracking library and the improved ByteTrack implementation.
+- `apps/api/` is the CityMOT FastAPI backend.
+- `apps/web/` is the CityMOT React/Vite frontend.
+- `scripts/demo/` contains one-click demo startup and demo dataset utilities.
+- `docs/` and `project_notes/` are part of the final project deliverables.
 
-- Use **Python 3.11** (or the version configured in `pyproject.toml`).
-- Install `uv` (safe to rerun even if present):
+Do not treat this repository as a plain upstream BoxMOT clone. The GitHub-facing
+entry point is `README.md`, and the original BoxMOT README is archived at
+`docs/upstream-boxmot-readme.md`.
 
-  ```bash
-  pip install uv
-  ```
+## 2. Environment
 
-- Install dependencies using the existing workflow:
-
-  ```bash
-  uv sync --all-extras --all-groups
-  ```
-
-- `uv` will create a `.venv` in the project root. Prefer running everything through `uv` so you don’t have to manage activation manually:
-
-  ```bash
-  # Generic command wrapper
-  uv run <command> [args...]
-  ```
-
-#### Running with the package context
-
-Always run Python entry points as modules from the repo root, not as loose scripts, so that `from boxmot...` imports work correctly:
+Use `uv` for Python commands from the repository root:
 
 ```bash
-# ✅ Good – uses package context
+uv sync --all-extras --all-groups
+uv run <command>
+```
+
+Run Python entry points as modules, not as loose scripts:
+
+```bash
+uv run python -m apps.api.bootstrap.seed_rbac
+uv run python -m scripts.demo.seed_demo
+uv run python -m scripts.demo.register_demo_recordings
 uv run python -m boxmot.engine.cli --help
-
-# ❌ Avoid – can break imports (e.g., ModuleNotFoundError: boxmot)
-python boxmot/engine/cli.py --help
-PYTHONPATH=. python boxmot/engine/cli.py --help
 ```
 
-If you really need to use the virtualenv directly:
+Frontend commands run through npm in `apps/web`:
 
 ```bash
-source .venv/bin/activate
-python -m boxmot.engine.cli --help
+npm --prefix apps/web install
+npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173
+npm --prefix apps/web test -- --run
 ```
 
-### Local Environment Notes
+The local demo expects PostgreSQL, ffmpeg/ffprobe, Node.js, npm, and the demo
+dataset under `runtime/demo/results/`.
 
-- The current `.venv` has been validated on the local Blackwell GPU with:
+## 3. Demo Workflow
 
-  ```bash
-  torch==2.10.0+cu128
-  torchvision==0.25.0+cu128
-  ```
+For a graduation presentation, prefer the one-click script:
 
-- `osnet_x0_25_msmt17.pt` is present in the repo root:
+```bash
+./scripts/demo/start_demo.sh
+```
 
-  ```bash
-  /root/autodl-tmp/boxmot_demo2/osnet_x0_25_msmt17.pt
-  ```
+It checks local config and demo data, migrates the database, seeds RBAC, starts
+the backend, starts the 14 demo camera sessions, registers history playback
+recordings for cameras 1/2/3, and starts the frontend.
 
-- Test-time ReID weights are currently standardized on `osnet_x0_25_msmt17.pt`.
-  - `tests/unit/test_trackers.py` and related tracker/performance tests now use this weight by default.
-  - If `boxmot/engine/weights/osnet_x0_25_msmt17.pt` is missing but the repo-root file above exists, the ReID backend now reuses the repo-root file instead of attempting a fresh download.
+Startup logs:
 
-- The local SOMPT22 dataset used for evaluation is under:
+```text
+/tmp/citymot-demo-startup.log
+/tmp/citymot-backend.log
+/tmp/citymot-frontend.log
+```
 
-  ```bash
-  /root/autodl-tmp/boxmot_demo2/train
-  ```
+If the script fails, inspect those logs before changing code.
 
-- The local MOT20 dataset used for evaluation is under:
+## 4. Repository Hygiene
 
-  ```bash
-  /root/autodl-tmp/boxmot_demo2/MOT20_train/train
-  ```
+Commit source code, tests, migrations, config templates, and documentation.
 
-- The historical default cache pattern under `runs/` is not present in the current workspace. If an old cache tree matching the paths below reappears, treat it as stale placeholder data and do **not** use it for current ReID-enabled ByteTrack evaluation:
+Do not commit:
 
-  ```bash
-  runs/dets_n_embs/yolov8m_pretrain_crowdhuman/dets
-  runs/dets_n_embs/yolov8m_pretrain_crowdhuman/embs/osnet_x0_25_msmt17
-  ```
+- `.env`
+- `.venv/`
+- `runtime/`
+- `apps/web/node_modules/`
+- `apps/web/dist/`
+- `site/`
+- large datasets
+- generated runs or caches
+- model weights such as `*.pt`, `*.onnx`, `*.engine`
+- PostgreSQL dumps unless explicitly requested and reviewed
 
-- The canonical reusable SOMPT22 **person-only** det/emb cache for cross-tracker comparisons is under:
+Use `.env.example` for shareable local defaults. Runtime data and database
+state must be distributed separately from Git.
 
-  ```bash
-  /root/autodl-tmp/boxmot_demo2/runs_sompt22_person_cache_yolov8m_pretrain_crowdhuman_osnet_x0_25_msmt17
-  ```
+## 5. Backend Guidelines
 
-- The shared cache resolves to these paths:
+Backend code lives under `apps/api/`.
 
-  ```bash
-  /root/autodl-tmp/boxmot_demo2/runs_sompt22_person_cache_yolov8m_pretrain_crowdhuman_osnet_x0_25_msmt17/dets_n_embs/yolov8m_pretrain_crowdhuman/dets
-  /root/autodl-tmp/boxmot_demo2/runs_sompt22_person_cache_yolov8m_pretrain_crowdhuman_osnet_x0_25_msmt17/dets_n_embs/yolov8m_pretrain_crowdhuman/embs/osnet_x0_25_msmt17
-  ```
+- Use existing route/service/schema boundaries.
+- Keep SQLAlchemy queries explicit and scoped.
+- Use existing settings from `apps.api.settings`.
+- Avoid hard-coded absolute local paths.
+- Use the project logger style instead of `print` in library code.
+- When behavior changes, update Alembic migrations, tests, and docs as needed.
 
-- This shared cache is currently backed by:
+Historical playback is sensitive to `recording_segments`, HLS materialization,
+and `stream_session_id` filtering. If you touch history or results overlay
+logic, run focused history tests.
 
-  ```bash
-  /root/autodl-tmp/boxmot_demo2/runs_botsort_sompt22_20260317_120609/dets_n_embs
-  ```
+## 6. Frontend Guidelines
 
-  Notes:
-  - It was generated with detector `yolov8m_pretrain_crowdhuman`, ReID `osnet_x0_25_msmt17`, and `--classes 0`.
-  - The cached SOMPT22 detection files currently contain only class id `0`, i.e. `person`.
-  - Use this cache root as `--project` when comparing different trackers on the same detector/ReID/class setup.
-  - Keep the detector stem, ReID stem, and `--classes 0` unchanged; vary only `TRACKER` and optionally `--tracker-config`.
-  - Successful reuse is indicated by logs such as `Skipping SOMPT22-xx (cached complete...)` followed by `No sequences to process (all cached or no images).`
-  - If detector weights, ReID weights, or class filtering change, create a new `--project` root or remove only that root's `dets_n_embs/` subtree before rerunning.
+Frontend code lives under `apps/web/`.
 
-- The latest MOT20 **person-only** det/emb cache generated with detector `yolov8m_pretrain_crowdhuman`, ReID `osnet_x0_25_msmt17`, and `--classes 0` is under:
+- Follow the existing React + TypeScript + CSS module structure.
+- Keep API calls in feature API modules such as `historyApi.ts`, `eventsApi.ts`,
+  `realtimeApi.ts`, or `deviceApi.ts`.
+- Reuse UI primitives from `apps/web/src/ui/`.
+- Preserve demo ergonomics: `/realtime`, `/history`, `/events`, and
+  `/statistics` should stay easy to open during a live presentation.
+- Avoid introducing new heavy UI dependencies unless they clearly reduce
+  complexity.
 
-  ```bash
-  /root/autodl-tmp/boxmot_demo2/runs_mot20_bytetrack_improved_20260317_132003
-  ```
+When changing presentation-critical pages, check desktop layout manually or with
+browser tooling.
 
-- The MOT20 cache resolves to these paths:
+## 7. Algorithm Guidelines
 
-  ```bash
-  /root/autodl-tmp/boxmot_demo2/runs_mot20_bytetrack_improved_20260317_132003/dets_n_embs/yolov8m_pretrain_crowdhuman/dets
-  /root/autodl-tmp/boxmot_demo2/runs_mot20_bytetrack_improved_20260317_132003/dets_n_embs/yolov8m_pretrain_crowdhuman/embs/osnet_x0_25_msmt17
-  ```
+The improved ByteTrack implementation is in:
 
-- The corresponding MOT20 tracking results for the improved ByteTrack run are under:
+- `boxmot/trackers/bytetrack/bytetrack.py`
+- `boxmot/trackers/bytetrack/spatial_prior.py`
+- `boxmot/trackers/bytetrack/basetrack.py`
+- `boxmot/configs/trackers/bytetrack.yaml`
+- `boxmot/configs/trackers/bytetrack_dual_tuned.yaml`
 
-  ```bash
-  /root/autodl-tmp/boxmot_demo2/runs_mot20_bytetrack_improved_20260317_132003/mot/yolov8m_pretrain_crowdhuman_osnet_x0_25_msmt17_bytetrack
-  ```
+Keep the original ByteTrack high-score / low-score association flow stable
+unless the task explicitly concerns tracker behavior. Lifecycle additions such
+as birth gating, recent-lost recovery, long-term recovery, exit-zone handling,
+and spatial prior logic need focused tests.
 
-- Latest verified full fresh eval summary on the local SOMPT22 split:
+## 8. Documentation Guidelines
 
-  ```text
-  HOTA=53.023
-  MOTA=65.710
-  IDF1=66.179
-  IDSW=815
-  Association FPS=18.9
-  ```
+Update docs when behavior, startup, project structure, or demo expectations
+change.
 
-- Current implementation status for ByteTrack:
-  - Step1/Step2 keep the standard ByteTrack high-score / low-score association flow.
-  - ReID is only injected into the final zombie-rescue stage.
-  - Zombie rescue uses `center-distance hard gate + shape gate + ReID-dominant weighted cost + Hungarian assignment`.
-  - Main implementation files:
+Important docs:
 
-    ```bash
-    /root/autodl-tmp/boxmot_demo2/boxmot/trackers/bytetrack/bytetrack.py
-    /root/autodl-tmp/boxmot_demo2/boxmot/configs/trackers/bytetrack_improved.yaml
-    /root/autodl-tmp/boxmot_demo2/boxmot/trackers/tracker_zoo.py
-    /root/autodl-tmp/boxmot_demo2/boxmot/engine/evaluator.py
-    ```
+- `README.md` - GitHub project entry point.
+- `docs/quickstart.md` - shortest runnable path.
+- `docs/citymot-demo-runbook.md` - full demo operation and troubleshooting.
+- `docs/system-architecture.md` - system-level overview.
+- `docs/algorithm/spl-bytetrack.md` - algorithm summary for graduation defense.
+- `docs/github-release-checklist.md` - upload and artifact checklist.
+- `project_notes/` - algorithm experiments and defense materials.
 
-## 2. Workflow
+Do not bury presentation-critical instructions only in old phase plans under
+`docs/superpowers/`.
 
-- Create feature branches for work:
+## 9. Testing
 
-  ```bash
-  git checkout -b codex/<short-topic>
-  ```
+Choose tests based on the change.
 
-- Keep changes focused: one logical change per PR / task.
-- Follow the existing structure and conventions of the modules you touch.
+General checks:
 
-## 3. Coding Conventions
+```bash
+git diff --check
+uv run mkdocs build --strict
+```
 
-- Prefer Python type hints and docstrings for any new or modified functions/classes.
-- Keep imports:
-  - Sorted.
-  - Minimal (remove unused).
-- Do not wrap imports in `try/except` unless there is a very specific reason and it’s clearly documented.
+History playback checks:
 
-**Logging**
-- Use the existing logger (e.g., `LOGGER`) rather than `print` in library code.
-- It’s fine to `print` in CLI entry points when it improves UX, but prefer consistent logging style.
+```bash
+uv run pytest tests/system/test_history_api.py -k "filters_overlay_to_recording_stream_session or resolves_existing_assets_without_rematerializing"
+```
 
-**Match the surrounding style**
-- Naming, spacing, line wrapping, click option style, etc.
-- Reuse helper patterns (e.g., decorators like `core_options`, shared parsing helpers).
+ByteTrack focused checks:
 
-## 4. CLI-Specific Guidelines
+```bash
+uv run pytest tests/unit/test_trackers.py -k "zombie_reid_global_assignment_prefers_appearance or zombie_reid_gate_blocks_wrong_appearance_rescue"
+```
 
-When editing `boxmot/engine/cli.py` or other CLIs:
+Frontend checks:
 
-- Group options logically (e.g., input, inference, output, display), but maintain backwards-compatible option names and defaults where possible.
-- Prefer reusable decorators for option groups (`core_options`, `plural_model_options`, etc.).
-- Use parsing helpers (e.g., `parse_tuple`, `parse_hw_tuple`) rather than ad-hoc parsing in every command.
-- Keep help text accurate and concise; if you change behavior, update:
-  - The option help strings.
-  - Any CLI examples in `README.md`, `docs/`, or `examples/`.
+```bash
+npm --prefix apps/web test -- --run
+```
 
-When adding a new command:
+One-click script syntax check:
 
-- Reuse `make_args` to build argparse-like namespaces.
-- Align with existing subcommands’ style (`track`, `generate`, `eval`, `tune`, `export`).
+```bash
+bash -n scripts/demo/start_demo.sh
+uv run python -m py_compile scripts/demo/register_demo_recordings.py
+```
 
-## 5. Commit & PR Expectations
+Do not fake test results. If a test cannot run because a GPU, database, model
+weight, or demo dataset is unavailable, state the exact command and reason.
 
-Commit messages should start with one of:
+## 10. Commit Style
 
-- `feat:` – new feature
-- `fix:` – bug fix
-- `refactor:` – internal-only changes / cleanup
-- `docs:` – documentation only
-- `ci:` – CI / tooling changes
-- `perf:` – performance improvements
+Use concise conventional commit prefixes:
 
-Each commit should represent a coherent change; avoid mixing unrelated edits.
+- `feat:` for features
+- `fix:` for bug fixes
+- `docs:` for documentation-only changes
+- `refactor:` for internal restructuring
+- `test:` for tests
+- `ci:` for CI/tooling
+- `perf:` for performance changes
 
-PR / task descriptions should include:
-
-- A short summary of user-facing changes.
-- A Testing section (see below).
-- Any follow-up work or known limitations.
-
-## 6. Testing & Verification
-
-**What to run**
-
-- Default: run the pytest suite from the repo root:
-
-  ```bash
-  uv run pytest
-  ```
-
-- If the full suite is too heavy, at least run the tests relevant to your change, e.g.:
-
-  ```bash
-  uv run pytest tests/test_cli.py
-  uv run pytest tests/path/to/affected_module_tests.py
-  ```
-
-- When touching CLI / engine entry points, it’s useful to smoke-test common commands:
-
-  ```bash
-  uv run python -m boxmot.engine.cli --help
-
-  # Example invocations (adjust source/paths as available in your env)
-  uv run python -m boxmot.engine.cli track --source <path-or-url> ...
-  uv run python -m boxmot.engine.cli generate --source <path-or-url> ...
-  uv run python -m boxmot.engine.cli eval --source <path-or-url> ...
-  uv run python -m boxmot.engine.cli tune --source <path-or-url> ...
-  ```
-
-- For the current ReID-enhanced ByteTrack work, use this focused regression command first:
-
-  ```bash
-  uv run pytest tests/unit/test_trackers.py -k "zombie_reid_global_assignment_prefers_appearance or zombie_reid_gate_blocks_wrong_appearance_rescue"
-  ```
-
-- Current locally verified tracker test commands:
-
-  ```bash
-  uv run pytest tests/unit/test_reidbackend.py -k "resolves_existing_root_weights_before_download"
-  uv run pytest tests/unit/test_trackers.py
-  ```
-
-  Notes:
-  - `tests/unit/test_trackers.py` is currently verified passing locally with `98 passed`.
-  - When touching tracker tests, continue using `osnet_x0_25_msmt17.pt` unless there is a very specific reason to validate another ReID weight.
-
-- To run a **fresh** SOMPT22 eval that does not reuse old placeholder embeddings, always write into a new `--project` directory or manually remove that directory's `dets_n_embs/` subtree first:
-
-  ```bash
-  RUN_ROOT=/root/autodl-tmp/boxmot_demo2/runs_fullrerun_$(date -u +%Y%m%d_%H%M%S)
-
-  uv run python -m boxmot.engine.cli eval \
-    yolov8m_pretrain_crowdhuman \
-    osnet_x0_25_msmt17 \
-    bytetrack \
-    --source /root/autodl-tmp/boxmot_demo2/train \
-    --tracker-config /root/autodl-tmp/boxmot_demo2/boxmot/configs/trackers/bytetrack_improved.yaml \
-    --device 0 \
-    --project "$RUN_ROOT" \
-    --exist-ok \
-    --verbose
-  ```
-
-- To reuse the shared SOMPT22 **person-only** dets/embs when comparing trackers, keep the same detector/ReID/class filter and point `--project` to the shared cache root:
-
-  ```bash
-  CACHE_ROOT=/root/autodl-tmp/boxmot_demo2/runs_sompt22_person_cache_yolov8m_pretrain_crowdhuman_osnet_x0_25_msmt17
-
-  uv run python -m boxmot.engine.cli eval \
-    yolov8m_pretrain_crowdhuman \
-    osnet_x0_25_msmt17 \
-    bytetrack \
-    --source /root/autodl-tmp/boxmot_demo2/train \
-    --classes 0 \
-    --tracker-config /root/autodl-tmp/boxmot_demo2/boxmot/configs/trackers/bytetrack_improved.yaml \
-    --device 0 \
-    --project "$CACHE_ROOT" \
-    --exist-ok \
-    --verbose
-  ```
-
-  Notes:
-  - Swap `bytetrack` and `--tracker-config` for the tracker under test.
-  - Reuse works only when `yolov8m_pretrain_crowdhuman`, `osnet_x0_25_msmt17`, and `--classes 0` stay the same.
-  - New tracker outputs will be written under `$CACHE_ROOT/mot/` while `dets_n_embs/` is reused unchanged.
-
-- After a fresh eval, inspect the summary output and, if you piped stdout through `tee`, the saved console log:
-
-  ```bash
-  tail -n 80 "$RUN_ROOT/console.log"
-  sed -n '1,5p' "$RUN_ROOT/mot/yolov8m_pretrain_crowdhuman_osnet_x0_25_msmt17_bytetrack/person_summary.txt"
-  ```
-
-**If tests or commands cannot be run**
-
-Sometimes the provided environment is missing GPUs, large datasets, or external services. In that case:
-
-1. Try the following first:
-
-   ```bash
-   uv sync --all-extras --all-groups
-
-   uv run python -m boxmot.engine.cli --help
-
-   uv run pytest
-   ```
-
-2. If something still fails for reasons outside your control (e.g., missing CUDA runtime, no network for model downloads, etc.), do not fake test results. Instead, document clearly in your Testing section, for example:
-
-   ```text
-   Testing
-   - uv run python -m boxmot.engine.cli --help  ✅
-   - uv run pytest ❌ (not run)
-
-   Reason: pytest requires GPU / CUDA dependencies that are not available in the current container.
-   Please run `uv sync --all-extras --all-groups` and `uv run pytest` in a fully configured environment.
-   ```
-
-- Include the exact commands you ran and a brief reason why anything couldn’t be completed.
-
-## 7. Documentation & Examples
-
-- Update docs or examples when behavior or interfaces change, especially:
-  - CLI options or defaults.
-  - New or removed commands.
-- Keep README snippets and CLI help text in sync with code updates.
-- When changing data formats or output directories, update any references in:
-  - `docs/`
-  - `examples/`
-  - `tests/`
-
-## 8. Performance & Safety
-
-- Be mindful of model weights and large assets:
-  - Do not commit generated artifacts or large binaries.
-  - Prefer referencing weights via URLs or documented download steps.
-- Where practical:
-  - Use deterministic or seeded behavior for tests/examples.
-  - Avoid unnecessary heavy computation in unit tests.
+Keep commits focused. Avoid mixing unrelated algorithm, backend, frontend, and
+documentation changes unless the task is explicitly a repository-wide cleanup.
