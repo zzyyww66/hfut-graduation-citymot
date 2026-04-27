@@ -1,74 +1,110 @@
 # CityMOT: 基于改进 ByteTrack 的城市多目标跟踪监控系统
 
-本仓库是一个毕业设计项目，主题是把改进后的 ByteTrack 多目标跟踪算法落地到城市监控场景中，形成可演示的前后端系统。项目以 BoxMOT 为算法基础，保留其 tracker、评测和 ReID 能力，并在此基础上实现了：
+CityMOT 是一个面向城市监控场景的多目标跟踪与可视化管理系统。本项目以 BoxMOT 为算法工程基础，在 ByteTrack 跟踪框架上改进轨迹生命周期管理策略，并实现了包含实时监控、历史回放、事件查询、统计分析和设备管理的前后端演示系统。
 
-- `SPL-ByteTrack`：面向固定监控场景的 ByteTrack 改进版本。
-- `CityMOT` 后端：FastAPI、PostgreSQL、Alembic、录像索引、历史回放、事件统计。
-- `CityMOT` 前端：React、TypeScript、Vite，包含实时监控、历史分析、事件查询、统计分析、设备管理等页面。
-- 14 路本地 MP4 演示流程：用本地视频和已导入分析结果复现实验演示。
+本仓库用于合肥工业大学本科毕业设计项目归档，包含算法实现、系统源码、运行脚本、测试用例和项目文档。
 
-原始 BoxMOT README 已移到 [docs/upstream-boxmot-readme.md](docs/upstream-boxmot-readme.md)，用于保留上游项目说明和引用关系。
+## 项目概述
 
-## 项目定位
+传统多目标跟踪算法在固定监控场景中容易出现遮挡后 ID 断裂、中心区域误新生、边缘离场判断不准确等问题。本项目在保留 ByteTrack 高低分两阶段关联主干的基础上，引入面向固定机位场景的生命周期约束与空间先验，提升轨迹身份管理的稳定性。
 
-这个仓库不是单纯的算法脚本，也不是只做界面的 Web demo，而是一个“算法改进 + 工程系统 + 可运行演示”的完整毕业设计实现。
+在系统实现层面，项目将改进后的跟踪算法接入 CityMOT 平台，通过本地 14 路视频演示数据复现多摄像头监控流程，支持实时画面查看、历史视频回放、检测框叠加、事件查询和统计可视化。
 
-| 层次 | 内容 |
+## 主要内容
+
+| 模块 | 内容 |
 | --- | --- |
-| 算法层 | 改进 ByteTrack 生命周期管理，引入空间先验、新生门控、recent-lost 恢复、长期身份恢复等机制 |
-| 后端层 | 摄像头、视频流、分析结果、事件规则、历史回放、统计聚合、权限认证 |
-| 前端层 | 实时监控、历史分析、事件管理、统计图表、系统状态 |
-| 演示层 | 14 路 MP4 本地演示数据，PostgreSQL 数据库，HLS 历史回放 |
+| 跟踪算法 | 基于 ByteTrack 的生命周期感知改进，包括新生门控、短时恢复、长期身份记忆、边缘离场处理和空间先验 |
+| 后端服务 | FastAPI + SQLAlchemy + PostgreSQL，提供认证、设备、实时监控、历史分析、事件、统计和结果查询接口 |
+| 前端系统 | React + TypeScript + Vite，提供实时监控、历史分析、事件管理、统计分析和系统状态页面 |
+| 演示流程 | 通过 14 路本地 MP4 与预生成分析结果构建可复现的毕业设计演示环境 |
 
-## 核心成果
+## 功能特性
 
-- 在 `boxmot/trackers/bytetrack/` 中完成改进版 ByteTrack 实现。
-- 在 `boxmot/configs/trackers/` 中保留多组调优参数。
-- 在 `project_notes/` 中保留算法设计、评测对比和答辩材料。
-- 在 `apps/api/` 中实现 CityMOT 后端服务。
-- 在 `apps/web/` 中实现 CityMOT 前端页面。
-- 在 `docs/citymot-demo-runbook.md` 中记录完整演示启动和故障排查流程。
+- 多摄像头实时监控看板
+- 主副画面切换与检测框叠加
+- 历史录像 HLS 回放
+- 历史分析结果版本管理
+- 事件规则、事件列表与 CSV 导出
+- 行人数量、区域进入、越线、滞留等统计指标
+- 空间热力图与轨迹可视化
+- 设备、摄像头与模拟边缘节点管理
+- 一键启动本地演示环境
+
+## 技术栈
+
+| 层次 | 技术 |
+| --- | --- |
+| 算法 | BoxMOT、ByteTrack、ReID、YOLO 系列检测器接口 |
+| 后端 | Python、FastAPI、SQLAlchemy、Alembic、PostgreSQL |
+| 前端 | React、TypeScript、Vite、ECharts、hls.js |
+| 视频处理 | ffmpeg、ffprobe、HLS |
+| 工程工具 | uv、pytest、npm、Vitest、MkDocs |
 
 ## 目录结构
 
 ```text
 .
 ├── apps/
-│   ├── api/                 # CityMOT FastAPI 后端
-│   └── web/                 # CityMOT React 前端
+│   ├── api/                 # CityMOT 后端服务
+│   └── web/                 # CityMOT 前端应用
 ├── boxmot/                  # BoxMOT 算法库与改进 ByteTrack 实现
-├── docs/                    # 项目文档、运行手册、架构说明
-├── project_notes/           # 算法实验记录、评测对比、答辩材料
+├── alembic/                 # 数据库迁移脚本
 ├── scripts/
-│   ├── demo/                # 演示数据校验、启动、初始化脚本
+│   ├── demo/                # 演示启动与演示数据工具
 │   └── dev/                 # 本地开发辅助脚本
-├── tests/                   # 算法、后端、前端相关测试
-├── alembic/                 # 数据库迁移
-└── runtime/                 # 本地运行数据，默认不提交 Git
+├── tests/                   # 算法与系统测试
+├── docs/                    # 项目文档
+├── project_notes/           # 算法实验记录与答辩材料
+└── runtime/                 # 本地运行数据目录，不纳入 Git 管理
 ```
 
-更详细说明见 [docs/project-structure.md](docs/project-structure.md)。
+更详细的目录说明见 [docs/project-structure.md](docs/project-structure.md)。
 
-## 快速启动演示
+## 快速运行
 
-本地演示依赖：
+### 环境要求
 
-- Python 3.11 或项目 `pyproject.toml` 支持的版本
-- `uv`
-- Node.js 和 npm
+- Python 3.11 或 `pyproject.toml` 支持的 Python 版本
+- uv
+- Node.js 与 npm
 - PostgreSQL
-- ffmpeg / ffprobe
-- `runtime/demo/results/` 下的 14 路演示数据
+- ffmpeg 与 ffprobe
+- 位于 `runtime/demo/results/` 的 14 路演示数据
 
-老师现场演示建议直接使用一键脚本：
+### 一键启动
+
+在仓库根目录执行：
 
 ```bash
 ./scripts/demo/start_demo.sh
 ```
 
-脚本会检查演示数据、迁移数据库、初始化管理员账号、启动后端、恢复 14 路演示 session、注册历史回放录像段，并启动前端。启动成功后按 `Ctrl+C` 会同时停止本次脚本拉起的前后端进程。
+脚本会自动完成配置检查、数据库迁移、管理员账号初始化、后端启动、14 路演示摄像头启动、历史回放录像段注册和前端启动。
 
-如果双击运行时窗口一闪而过，通常是环境检查失败；完整启动日志会写到 `/tmp/citymot-demo-startup.log`。
+启动成功后访问：
+
+```text
+http://127.0.0.1:5173
+```
+
+默认本地演示账号：
+
+```text
+admin@citymot.io / change-me-now
+```
+
+启动日志位置：
+
+```text
+/tmp/citymot-demo-startup.log
+/tmp/citymot-backend.log
+/tmp/citymot-frontend.log
+```
+
+完整运行步骤和故障排查见 [docs/citymot-demo-runbook.md](docs/citymot-demo-runbook.md)。
+
+## 手动启动
 
 首次准备：
 
@@ -86,10 +122,11 @@ uv run python -m apps.api.bootstrap.seed_rbac
 uv run uvicorn apps.api.main:app --host 0.0.0.0 --port 8000
 ```
 
-后端启动后恢复 14 路演示 session：
+恢复演示摄像头：
 
 ```bash
 uv run python -m scripts.demo.seed_demo
+uv run python -m scripts.demo.register_demo_recordings
 ```
 
 启动前端：
@@ -98,30 +135,17 @@ uv run python -m scripts.demo.seed_demo
 npm --prefix apps/web run dev -- --host 0.0.0.0 --port 5173
 ```
 
-浏览器访问：
+## 改进 ByteTrack
 
-```text
-http://127.0.0.1:5173
-```
-
-默认本地演示账号：
-
-```text
-admin@citymot.io / change-me-now
-```
-
-完整启动、历史回放修复说明和页面验证清单见 [docs/citymot-demo-runbook.md](docs/citymot-demo-runbook.md)。
-
-## 算法说明
-
-本项目中的改进算法在文档中称为 `SPL-ByteTrack`。代码层面仍然复用 BoxMOT 中的 `ByteTrack` 类名，核心实现在：
+本项目文档中将当前改进版 ByteTrack 称为 SPL-ByteTrack。代码层面仍复用 BoxMOT 中的 `ByteTrack` 类名，核心文件包括：
 
 - [boxmot/trackers/bytetrack/bytetrack.py](boxmot/trackers/bytetrack/bytetrack.py)
 - [boxmot/trackers/bytetrack/spatial_prior.py](boxmot/trackers/bytetrack/spatial_prior.py)
+- [boxmot/trackers/bytetrack/basetrack.py](boxmot/trackers/bytetrack/basetrack.py)
 - [boxmot/configs/trackers/bytetrack.yaml](boxmot/configs/trackers/bytetrack.yaml)
 - [boxmot/configs/trackers/bytetrack_dual_tuned.yaml](boxmot/configs/trackers/bytetrack_dual_tuned.yaml)
 
-答辩友好的算法说明见 [docs/algorithm/spl-bytetrack.md](docs/algorithm/spl-bytetrack.md)。
+算法说明见 [docs/algorithm/spl-bytetrack.md](docs/algorithm/spl-bytetrack.md)。实验记录与答辩材料位于 [project_notes/](project_notes/)。
 
 ## 测试
 
@@ -143,18 +167,21 @@ uv run pytest tests/unit/test_trackers.py -k "zombie_reid_global_assignment_pref
 npm --prefix apps/web test -- --run
 ```
 
-## 上传 GitHub 前注意事项
+文档构建：
 
-不要把这些内容提交到 GitHub：
+```bash
+uv run mkdocs build --strict
+```
 
-- `.env`
-- `runtime/`
-- 数据库 dump 中包含的敏感数据
-- 大型数据集、模型权重、实验输出
-- `apps/web/node_modules/`
+## 文档
 
-如果要让别人复现演示效果，建议把代码推到 GitHub，把演示数据和数据库备份作为单独压缩包、Release artifact 或网盘资料提供。详见 [docs/github-release-checklist.md](docs/github-release-checklist.md)。
+- [docs/quickstart.md](docs/quickstart.md)：快速启动说明
+- [docs/citymot-demo-runbook.md](docs/citymot-demo-runbook.md)：完整演示运行手册
+- [docs/system-architecture.md](docs/system-architecture.md)：系统架构说明
+- [docs/algorithm/spl-bytetrack.md](docs/algorithm/spl-bytetrack.md)：算法说明
+- [docs/github-release-checklist.md](docs/github-release-checklist.md)：发布与资料整理清单
+- [docs/upstream-boxmot-readme.md](docs/upstream-boxmot-readme.md)：原始 BoxMOT README 归档
 
-## License 与来源说明
+## 来源与许可证
 
-本项目基于 BoxMOT 二次开发。BoxMOT 原项目采用 AGPL-3.0 License，本仓库保留对应 License 文件与上游说明。毕业设计报告中应明确说明算法基础来自 BoxMOT / ByteTrack，本项目贡献集中在改进 ByteTrack 生命周期策略和 CityMOT 全栈演示系统实现。
+本项目基于 BoxMOT 二次开发，保留原项目许可证和来源说明。BoxMOT 原项目采用 AGPL-3.0 License。本项目的主要工作包括 ByteTrack 生命周期策略改进、CityMOT 后端服务、前端可视化系统和本地演示流程集成。
