@@ -6,10 +6,14 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from sqlalchemy import Float, Integer, case, cast, func, select
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import Camera
-from apps.api.db.models.events import StatisticsSnapshot, TrackEvent
+from apps.api.db.models.events import RegionRule, StatisticsSnapshot, TrackEvent
+from apps.api.db.models.results import TrackPoint
+from apps.api.events import OPERATIONAL_EVENT_TYPES
 
 
 def _camera_dimensions(db: Session, camera_id: int) -> tuple[float, float]:
@@ -27,6 +31,63 @@ def _event_count_expr(event_type: str):
 
 def _avg_dwell_expr():
     return func.avg(cast(TrackEvent.detail["dwell_seconds"].as_string(), Float))
+
+
+def _auto_behavior_rule_ids(db: Session, *, camera_id: int) -> list[int]:
+    rows = db.scalars(select(RegionRule).where(RegionRule.camera_id == camera_id)).all()
+    rule_ids: list[int] = []
+    for row in rows:
+        config = row.config if isinstance(row.config, dict) else {}
+        if row.name == "__behavior_auto__" or config.get("auto_generated") is True:
+            rule_ids.append(int(row.id))
+    return rule_ids
+
+
+def _dialect_name(db: Session) -> str:
+    bind = db.get_bind()
+    return getattr(getattr(bind, "dialect", None), "name", "")
+
+
+def _hour_bucket_expr(db: Session, column: ColumnElement):
+    if _dialect_name(db) == "sqlite":
+        return func.strftime("%Y-%m-%d %H:00:00", column)
+    return func.date_trunc("hour", column)
+
+
+def _coerce_bucket_start(value: object) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    text = str(value)
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+
+
+def _event_filters(db: Session, *, camera_id: int, start: datetime, end: datetime) -> list:
+    filters = [
+        TrackEvent.camera_id == camera_id,
+        TrackEvent.occurred_at >= start,
+        TrackEvent.occurred_at < end,
+        TrackEvent.event_type.in_(OPERATIONAL_EVENT_TYPES),
+    ]
+    auto_rule_ids = _auto_behavior_rule_ids(db, camera_id=camera_id)
+    if auto_rule_ids:
+        filters.append(TrackEvent.rule_id.not_in(auto_rule_ids))
+    return filters
+
+
+def _pedestrian_count_from_track_points(db: Session, *, camera_id: int, start: datetime, end: datetime) -> int:
+    return int(
+        db.scalar(
+            select(func.count(TrackPoint.track_id.distinct())).where(
+                TrackPoint.camera_id == camera_id,
+                TrackPoint.absolute_timestamp >= start,
+                TrackPoint.absolute_timestamp < end,
+            )
+        )
+        or 0
+    )
 
 
 def _snapshot_from_event_row(*, row: object, camera_id: int, bucket_start: datetime, bucket_end: datetime, row_id: int):
@@ -48,6 +109,10 @@ def _snapshot_from_event_row(*, row: object, camera_id: int, bucket_start: datet
     )
 
 
+def _row_as_dict(row: Row) -> dict[str, object]:
+    return dict(row._mapping)
+
+
 def compute_hourly_snapshot(
     db: Session,
     *,
@@ -64,18 +129,19 @@ def compute_hourly_snapshot(
             func.count(func.nullif(TrackEvent.event_type != "line_crossing", True)).label("crossing"),
             func.count(func.nullif(TrackEvent.event_type != "dwell", True)).label("dwell"),
             func.count(TrackEvent.track_id.distinct()).label("pedestrian"),
-        ).where(
-            TrackEvent.camera_id == camera_id,
-            TrackEvent.occurred_at >= bucket_start,
-            TrackEvent.occurred_at < bucket_end,
-        )
+        ).where(*_event_filters(db, camera_id=camera_id, start=bucket_start, end=bucket_end))
     ).one()
 
     total = int(row.total or 0)
     entry_count = int(row.entry or 0)
     crossing_count = int(row.crossing or 0)
     dwell_count = int(row.dwell or 0)
-    pedestrian_count = int(row.pedestrian or 0)
+    pedestrian_count = _pedestrian_count_from_track_points(
+        db,
+        camera_id=camera_id,
+        start=bucket_start,
+        end=bucket_end,
+    )
 
     avg_dwell: float | None = None
     if dwell_count > 0:
@@ -88,10 +154,8 @@ def compute_hourly_snapshot(
                     )
                 )
             ).where(
-                TrackEvent.camera_id == camera_id,
+                *_event_filters(db, camera_id=camera_id, start=bucket_start, end=bucket_end),
                 TrackEvent.event_type == "dwell",
-                TrackEvent.occurred_at >= bucket_start,
-                TrackEvent.occurred_at < bucket_end,
             )
         ).scalar()
         if avg_result is not None:
@@ -159,22 +223,21 @@ def get_traffic_trend(
     end: datetime,
     bucket_type: str = "hourly",
 ) -> list[StatisticsSnapshot]:
-    snapshots = list(
-        db.scalars(
-            select(StatisticsSnapshot)
-            .where(
-                StatisticsSnapshot.camera_id == camera_id,
-                StatisticsSnapshot.bucket_type == bucket_type,
-                StatisticsSnapshot.bucket_start >= start,
-                StatisticsSnapshot.bucket_start < end,
-            )
-            .order_by(StatisticsSnapshot.bucket_start)
-        ).all()
-    )
-    if snapshots or bucket_type != "hourly":
-        return snapshots
+    if bucket_type != "hourly":
+        return list(
+            db.scalars(
+                select(StatisticsSnapshot)
+                .where(
+                    StatisticsSnapshot.camera_id == camera_id,
+                    StatisticsSnapshot.bucket_type == bucket_type,
+                    StatisticsSnapshot.bucket_start >= start,
+                    StatisticsSnapshot.bucket_start < end,
+                )
+                .order_by(StatisticsSnapshot.bucket_start)
+            ).all()
+        )
 
-    bucket_expr = func.date_trunc("hour", TrackEvent.occurred_at)
+    bucket_expr = _hour_bucket_expr(db, TrackEvent.occurred_at)
     rows = db.execute(
         select(
             bucket_expr.label("bucket_start"),
@@ -185,25 +248,41 @@ def get_traffic_trend(
             func.count(TrackEvent.track_id.distinct()).label("pedestrian_count"),
             _avg_dwell_expr().label("avg_dwell_seconds"),
         )
-        .where(
-            TrackEvent.camera_id == camera_id,
-            TrackEvent.occurred_at >= start,
-            TrackEvent.occurred_at < end,
-        )
+        .where(*_event_filters(db, camera_id=camera_id, start=start, end=end))
         .group_by(bucket_expr)
         .order_by(bucket_expr)
     ).all()
+    pedestrian_bucket_expr = _hour_bucket_expr(db, TrackPoint.absolute_timestamp)
+    pedestrian_counts = {
+        _coerce_bucket_start(bucket_start): int(count or 0)
+        for bucket_start, count in db.execute(
+            select(
+                pedestrian_bucket_expr.label("bucket_start"),
+                func.count(TrackPoint.track_id.distinct()).label("pedestrian_count"),
+            )
+            .where(
+                TrackPoint.camera_id == camera_id,
+                TrackPoint.absolute_timestamp >= start,
+                TrackPoint.absolute_timestamp < end,
+            )
+            .group_by(pedestrian_bucket_expr)
+        ).all()
+    }
 
-    return [
-        _snapshot_from_event_row(
-            row=row,
-            camera_id=camera_id,
-            bucket_start=row.bucket_start,
-            bucket_end=row.bucket_start + timedelta(hours=1),
-            row_id=-(index + 1),
+    snapshots: list[StatisticsSnapshot] = []
+    for index, row in enumerate(rows):
+        row_data = _row_as_dict(row)
+        row_data["pedestrian_count"] = pedestrian_counts.get(_coerce_bucket_start(row.bucket_start), 0)
+        snapshots.append(
+            _snapshot_from_event_row(
+                row=SimpleNamespace(**row_data),
+                camera_id=camera_id,
+                bucket_start=_coerce_bucket_start(row.bucket_start),
+                bucket_end=_coerce_bucket_start(row.bucket_start) + timedelta(hours=1),
+                row_id=-(index + 1),
+            )
         )
-        for index, row in enumerate(rows)
-    ]
+    return snapshots
 
 
 def get_camera_summary(
@@ -215,34 +294,19 @@ def get_camera_summary(
 ) -> dict[str, object]:
     row = db.execute(
         select(
-            func.coalesce(func.sum(StatisticsSnapshot.pedestrian_count), 0).label("pedestrian_count"),
-            func.coalesce(func.sum(StatisticsSnapshot.region_entry_count), 0).label("region_entry_count"),
-            func.coalesce(func.sum(StatisticsSnapshot.line_crossing_count), 0).label("line_crossing_count"),
-            func.coalesce(func.sum(StatisticsSnapshot.dwell_event_count), 0).label("dwell_event_count"),
-            func.coalesce(func.sum(StatisticsSnapshot.total_event_count), 0).label("total_event_count"),
-            func.avg(StatisticsSnapshot.avg_dwell_seconds).label("avg_dwell_seconds"),
-        ).where(
-            StatisticsSnapshot.camera_id == camera_id,
-            StatisticsSnapshot.bucket_start >= start,
-            StatisticsSnapshot.bucket_start < end,
-        )
+            _event_count_expr("region_entry").label("region_entry_count"),
+            _event_count_expr("line_crossing").label("line_crossing_count"),
+            _event_count_expr("dwell").label("dwell_event_count"),
+            func.count(TrackEvent.id).label("total_event_count"),
+            _avg_dwell_expr().label("avg_dwell_seconds"),
+        ).where(*_event_filters(db, camera_id=camera_id, start=start, end=end))
     ).one()
-
-    if int(row.total_event_count or 0) == 0:
-        row = db.execute(
-            select(
-                func.count(TrackEvent.track_id.distinct()).label("pedestrian_count"),
-                _event_count_expr("region_entry").label("region_entry_count"),
-                _event_count_expr("line_crossing").label("line_crossing_count"),
-                _event_count_expr("dwell").label("dwell_event_count"),
-                func.count(TrackEvent.id).label("total_event_count"),
-                _avg_dwell_expr().label("avg_dwell_seconds"),
-            ).where(
-                TrackEvent.camera_id == camera_id,
-                TrackEvent.occurred_at >= start,
-                TrackEvent.occurred_at < end,
-            )
-        ).one()
+    pedestrian_count = _pedestrian_count_from_track_points(
+        db,
+        camera_id=camera_id,
+        start=start,
+        end=end,
+    )
 
     avg_dwell = round(float(row.avg_dwell_seconds), 1) if row.avg_dwell_seconds is not None else None
 
@@ -250,7 +314,7 @@ def get_camera_summary(
         "camera_id": camera_id,
         "start": start.isoformat(),
         "end": end.isoformat(),
-        "pedestrian_count": int(row.pedestrian_count),
+        "pedestrian_count": pedestrian_count,
         "region_entry_count": int(row.region_entry_count),
         "line_crossing_count": int(row.line_crossing_count),
         "dwell_event_count": int(row.dwell_event_count),
@@ -268,8 +332,6 @@ def get_heatmap_grid(
     grid_size: int = 30,
 ) -> list[list[int]]:
     """Return a grid_size x grid_size heatmap of track point density."""
-    from apps.api.db.models.results import TrackPoint
-
     frame_width, frame_height = _camera_dimensions(db, camera_id)
     gs = float(grid_size)
     col_expr = func.least(cast(TrackPoint.anchor_x / frame_width * gs, Integer), grid_size - 1)
@@ -359,10 +421,62 @@ def get_trajectories(
     return trajectories
 
 
+def get_rule_event_counts(
+    db: Session,
+    *,
+    camera_ids: list[int] | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+) -> list[dict[str, object]]:
+    filters = [TrackEvent.event_type.in_(OPERATIONAL_EVENT_TYPES)]
+    if camera_ids:
+        filters.append(TrackEvent.camera_id.in_(camera_ids))
+    if start is not None:
+        filters.append(TrackEvent.occurred_at >= start)
+    if end is not None:
+        filters.append(TrackEvent.occurred_at < end)
+
+    rows = db.execute(
+        select(
+            RegionRule.id.label("rule_id"),
+            RegionRule.name.label("rule_name"),
+            RegionRule.rule_type.label("rule_type"),
+            RegionRule.camera_id.label("camera_id"),
+            func.count(TrackEvent.id).label("event_count"),
+            _event_count_expr("region_entry").label("region_entry_count"),
+            _event_count_expr("region_exit").label("region_exit_count"),
+            _event_count_expr("line_crossing").label("line_crossing_count"),
+            _event_count_expr("dwell").label("dwell_event_count"),
+            func.count(TrackEvent.track_id.distinct()).label("unique_track_count"),
+        )
+        .join(TrackEvent, TrackEvent.rule_id == RegionRule.id)
+        .where(*filters)
+        .group_by(RegionRule.id, RegionRule.name, RegionRule.rule_type, RegionRule.camera_id)
+        .order_by(func.count(TrackEvent.id).desc(), RegionRule.id.asc())
+    ).all()
+
+    return [
+        {
+            "rule_id": int(row.rule_id),
+            "rule_name": str(row.rule_name),
+            "rule_type": str(row.rule_type),
+            "camera_id": int(row.camera_id),
+            "event_count": int(row.event_count or 0),
+            "region_entry_count": int(row.region_entry_count or 0),
+            "region_exit_count": int(row.region_exit_count or 0),
+            "line_crossing_count": int(row.line_crossing_count or 0),
+            "dwell_event_count": int(row.dwell_event_count or 0),
+            "unique_track_count": int(row.unique_track_count or 0),
+        }
+        for row in rows
+    ]
+
+
 __all__ = [
     "compute_hourly_snapshot",
     "get_camera_summary",
     "get_heatmap_grid",
+    "get_rule_event_counts",
     "get_traffic_trend",
     "get_trajectories",
     "refresh_statistics_for_camera",

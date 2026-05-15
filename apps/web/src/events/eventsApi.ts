@@ -1,14 +1,21 @@
-import { apiRequest, buildApiUrl } from "../lib/api";
+import { apiFetch, apiRequest } from "../lib/api";
 import type {
+  EventCamera,
   CameraStatisticsSummary,
   RegionRule,
   RegionRuleCreate,
   RegionRuleUpdate,
+  RuleEventCountListResponse,
   TrackEventListResponse,
   TrafficTrendResponse,
 } from "./types";
 
 type RequestOptions = { accessToken: string };
+const RULE_SAVE_TIMEOUT_MS = 120_000;
+
+export function listEventCameras({ accessToken }: RequestOptions): Promise<EventCamera[]> {
+  return apiRequest<EventCamera[]>("/events/cameras", { accessToken });
+}
 
 export function listRegionRules(
   params: { cameraId?: number },
@@ -26,6 +33,7 @@ export function createRegionRule(
     method: "POST",
     body: payload,
     accessToken,
+    timeoutMs: RULE_SAVE_TIMEOUT_MS,
   });
 }
 
@@ -38,6 +46,7 @@ export function updateRegionRule(
     method: "PATCH",
     body: payload,
     accessToken,
+    timeoutMs: RULE_SAVE_TIMEOUT_MS,
   });
 }
 
@@ -83,15 +92,13 @@ export function queryTrackEvents(
   });
 }
 
-export async function exportTrackEventsCsvUrl(
-  params: {
-    cameraIds?: number[];
-    eventTypes?: string[];
-    start?: string;
-    end?: string;
-  },
-  { accessToken }: RequestOptions,
-): Promise<string> {
+function buildTrackEventsExportPath(params: {
+  cameraIds?: number[];
+  eventTypes?: string[];
+  ruleIds?: number[];
+  start?: string;
+  end?: string;
+}): string {
   const parts: string[] = [];
   if (params.cameraIds?.length) {
     for (const id of params.cameraIds) parts.push(`camera_ids=${id}`);
@@ -99,10 +106,42 @@ export async function exportTrackEventsCsvUrl(
   if (params.eventTypes?.length) {
     for (const t of params.eventTypes) parts.push(`event_types=${t}`);
   }
+  if (params.ruleIds?.length) {
+    for (const id of params.ruleIds) parts.push(`rule_ids=${id}`);
+  }
   if (params.start) parts.push(`start=${encodeURIComponent(params.start)}`);
   if (params.end) parts.push(`end=${encodeURIComponent(params.end)}`);
   const query = parts.length ? `?${parts.join("&")}` : "";
-  return buildApiUrl(`/events/track-events/export${query}`);
+  return `/events/track-events/export${query}`;
+}
+
+function fileNameFromContentDisposition(value: string | null): string | null {
+  if (value === null) return null;
+  const match = /filename="?([^";]+)"?/i.exec(value);
+  return match?.[1] ?? null;
+}
+
+export async function downloadTrackEventsCsv(
+  params: {
+    cameraIds?: number[];
+    eventTypes?: string[];
+    ruleIds?: number[];
+    start?: string;
+    end?: string;
+  },
+  { accessToken }: RequestOptions,
+): Promise<{ blob: Blob; fileName: string }> {
+  const response = await apiFetch(buildTrackEventsExportPath(params), {
+    accessToken,
+    headers: { Accept: "text/csv" },
+    timeoutMs: 60_000,
+  });
+  return {
+    blob: await response.blob(),
+    fileName:
+      fileNameFromContentDisposition(response.headers.get("Content-Disposition")) ??
+      "events.csv",
+  };
 }
 
 export function getTrafficTrend(
@@ -151,6 +190,23 @@ export function getCameraStatisticsSummary(
   const query = `?camera_id=${params.cameraId}&start=${encodeURIComponent(params.start)}&end=${encodeURIComponent(params.end)}`;
   return apiRequest<CameraStatisticsSummary>(
     `/events/statistics/summary${query}`,
+    { accessToken },
+  );
+}
+
+export function getRuleEventCounts(
+  params: { cameraIds?: number[]; start?: string; end?: string },
+  { accessToken }: RequestOptions,
+): Promise<RuleEventCountListResponse> {
+  const parts: string[] = [];
+  if (params.cameraIds?.length) {
+    for (const id of params.cameraIds) parts.push(`camera_ids=${id}`);
+  }
+  if (params.start) parts.push(`start=${encodeURIComponent(params.start)}`);
+  if (params.end) parts.push(`end=${encodeURIComponent(params.end)}`);
+  const query = parts.length ? `?${parts.join("&")}` : "";
+  return apiRequest<RuleEventCountListResponse>(
+    `/events/statistics/rules${query}`,
     { accessToken },
   );
 }

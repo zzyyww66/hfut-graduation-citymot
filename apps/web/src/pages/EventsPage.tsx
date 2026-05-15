@@ -3,14 +3,12 @@ import {
   ArrowRight, ChevronDown, CircleDashed, Download, Pencil, Plus, Square, Trash,
 } from "lucide-react";
 
-import { listCameras } from "../devices/deviceApi";
-import type { Camera } from "../devices/types";
 import {
-  createRegionRule, deleteRegionRule, exportTrackEventsCsvUrl,
-  listRegionRules, queryTrackEvents, updateRegionRule,
+  createRegionRule, deleteRegionRule, downloadTrackEventsCsv,
+  getRuleEventCounts, listEventCameras, listRegionRules, queryTrackEvents, updateRegionRule,
 } from "../events/eventsApi";
 import { RegionEditorOverlay } from "../events/RegionEditorOverlay";
-import type { RegionRule, RegionRuleCreate, TrackEvent } from "../events/types";
+import type { EventCamera, RegionRule, RegionRuleCreate, RuleEventCount, TrackEvent } from "../events/types";
 import {
   Alert, Badge, Button, Card, CardBody, CardHeader, Drawer, EmptyState,
   EventTypeChip, EVENT_TYPE_META, Field, IconButton, PageHeader, RelativeTime,
@@ -28,6 +26,9 @@ type Direction = "left_to_right" | "right_to_left" | "both";
 const ALL_EVENT_TYPES: EventTypeKey[] = [
   "region_entry", "region_exit", "line_crossing", "dwell",
   "wandering", "sudden_running", "panic_dispersal", "abnormal_gathering",
+];
+const DEMO_STABLE_EVENT_TYPES: EventTypeKey[] = [
+  "region_entry", "region_exit", "line_crossing", "dwell",
 ];
 
 const DEFAULT_POINTS: number[][] = [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]];
@@ -174,10 +175,11 @@ function Segment<T extends string>({ value, onChange, options }: {
 // ── Page ───────────────────────────────────────────────────────
 export function EventsPage({ accessToken }: Props) {
   const [tab, setTab] = useState<"rules" | "events">("events");
-  const [cameras, setCameras] = useState<Camera[]>([]);
+  const [cameras, setCameras] = useState<EventCamera[]>([]);
   const [rules, setRules] = useState<RegionRule[]>([]);
   const [loadingRules, setLoadingRules] = useState(true);
   const [events, setEvents] = useState<TrackEvent[]>([]);
+  const [ruleCounts, setRuleCounts] = useState<RuleEventCount[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loadingEvents, setLoadingEvents] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -186,7 +188,8 @@ export function EventsPage({ accessToken }: Props) {
   const [ruleFilterKind, setRuleFilterKind] = useState<RuleKind>("all");
 
   const [evCameras, setEvCameras] = useState<number[]>([]);
-  const [evTypes, setEvTypes] = useState<EventTypeKey[]>([]);
+  const [evTypes, setEvTypes] = useState<EventTypeKey[]>(DEMO_STABLE_EVENT_TYPES);
+  const [evRuleIds, setEvRuleIds] = useState<number[]>([]);
   const [startAt, setStartAt] = useState("");
   const [endAt, setEndAt] = useState("");
   const [page, setPage] = useState(0);
@@ -206,7 +209,7 @@ export function EventsPage({ accessToken }: Props) {
 
   useEffect(() => {
     let cancelled = false;
-    listCameras({ accessToken }).then((c) => { if (!cancelled) setCameras(c); })
+    listEventCameras({ accessToken }).then((c) => { if (!cancelled) setCameras(c); })
       .catch((e) => { if (!cancelled) setError(e instanceof Error ? e.message : "加载摄像头失败"); });
     loadRules();
     return () => { cancelled = true; };
@@ -222,16 +225,25 @@ export function EventsPage({ accessToken }: Props) {
     setError(null);
     setLoadingEvents(true);
     try {
-      const r = await queryTrackEvents({
-        cameraIds: evCameras.length ? evCameras : undefined,
-        eventTypes: evTypes.length ? evTypes : undefined,
-        start: startAt || undefined, end: endAt || undefined,
-        limit: PAGE_SIZE, offset: page * PAGE_SIZE,
-      }, { accessToken });
+      const [r, counts] = await Promise.all([
+        queryTrackEvents({
+          cameraIds: evCameras.length ? evCameras : undefined,
+          eventTypes: evTypes.length ? evTypes : undefined,
+          ruleIds: evRuleIds.length ? evRuleIds : undefined,
+          start: startAt || undefined, end: endAt || undefined,
+          limit: PAGE_SIZE, offset: page * PAGE_SIZE,
+        }, { accessToken }),
+        getRuleEventCounts({
+          cameraIds: evCameras.length ? evCameras : undefined,
+          start: startAt || undefined,
+          end: endAt || undefined,
+        }, { accessToken }),
+      ]);
       setEvents(r.events); setTotalCount(r.total_count);
+      setRuleCounts(counts.items);
     } catch (e) { setError(e instanceof Error ? e.message : "查询失败"); }
     finally { setLoadingEvents(false); }
-  }, [accessToken, evCameras, evTypes, startAt, endAt, page]);
+  }, [accessToken, evCameras, evTypes, evRuleIds, startAt, endAt, page]);
 
   useEffect(() => { if (tab === "events") handleQuery(); }, [tab, handleQuery]);
 
@@ -284,12 +296,24 @@ export function EventsPage({ accessToken }: Props) {
     catch (e) { setError(e instanceof Error ? e.message : "删除规则失败"); }
   };
   const handleExport = async () => {
-    const url = await exportTrackEventsCsvUrl({
-      cameraIds: evCameras.length ? evCameras : undefined,
-      eventTypes: evTypes.length ? evTypes : undefined,
-      start: startAt || undefined, end: endAt || undefined,
-    }, { accessToken });
-    window.open(url, "_blank", "noopener");
+    try {
+      const { blob, fileName } = await downloadTrackEventsCsv({
+        cameraIds: evCameras.length ? evCameras : undefined,
+        eventTypes: evTypes.length ? evTypes : undefined,
+        ruleIds: evRuleIds.length ? evRuleIds : undefined,
+        start: startAt || undefined, end: endAt || undefined,
+      }, { accessToken });
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "导出失败");
+    }
   };
 
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
@@ -428,6 +452,31 @@ export function EventsPage({ accessToken }: Props) {
           </div>
 
           <div className={styles.filterBar}>
+            <span className={styles.filterLabel}>规则</span>
+            <div className={styles.chipStrip}>
+              {visibleRules.length === 0 ? (
+                <span style={{ fontSize: "var(--fs-xs)", color: "var(--c-text-3)" }}>暂无规则</span>
+              ) : visibleRules
+                .filter((rule) => evCameras.length === 0 || evCameras.includes(rule.camera_id))
+                .map((rule) => {
+                  const on = evRuleIds.includes(rule.id);
+                  const count = ruleCounts.find((item) => item.rule_id === rule.id);
+                  return (
+                    <button
+                      key={rule.id}
+                      type="button"
+                      className={[styles.ruleChip, on && styles.ruleChipActive].filter(Boolean).join(" ")}
+                      onClick={() => { setEvRuleIds((p) => p.includes(rule.id) ? p.filter((v) => v !== rule.id) : [...p, rule.id]); setPage(0); }}
+                    >
+                      <span>{rule.name}</span>
+                      <strong>{count?.event_count ?? 0}</strong>
+                    </button>
+                  );
+                })}
+            </div>
+          </div>
+
+          <div className={styles.filterBar}>
             <Field label="开始时间"><TextInput type="datetime-local" value={startAt} onChange={(e) => setStartAt(e.target.value)} /></Field>
             <Field label="结束时间"><TextInput type="datetime-local" value={endAt} onChange={(e) => setEndAt(e.target.value)} /></Field>
             <span className={styles.filterSpacer} />
@@ -440,6 +489,25 @@ export function EventsPage({ accessToken }: Props) {
               {events.length === 0
                 ? <EmptyState title="暂无数据" hint="调整筛选条件后再查询" />
                 : <EChart option={chartOption} height={220} />}
+            </CardBody>
+          </Card>
+
+          <Card>
+            <CardHeader title="规则触发统计" sub="当前筛选条件下每条规则触发次数" />
+            <CardBody density="compact">
+              {ruleCounts.length === 0 ? (
+                <EmptyState title="暂无规则事件" hint="创建规则后会自动回填当前演示录像窗口。" />
+              ) : (
+                <ul className={styles.ruleCountList}>
+                  {ruleCounts.slice(0, 8).map((item) => (
+                    <li key={item.rule_id} className={styles.ruleCountRow}>
+                      <span className={styles.ruleCountName}>{item.rule_name}</span>
+                      <span className={styles.ruleCountMeta}>轨迹 {item.unique_track_count}</span>
+                      <strong>{item.event_count}</strong>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </CardBody>
           </Card>
 

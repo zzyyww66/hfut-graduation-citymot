@@ -10,6 +10,12 @@ export type RegionRule = {
   updated_at: string;
 };
 
+export type EventCamera = {
+  id: number;
+  slug: string;
+  name: string;
+};
+
 export type RegionRuleCreate = {
   camera_id: number;
   name: string;
@@ -75,4 +81,21 @@ export type CameraStatisticsSummary = {
   dwell_event_count: number;
   total_event_count: number;
   avg_dwell_seconds: number | null;
+};
+
+export type RuleEventCount = {
+  rule_id: number;
+  rule_name: string;
+  rule_type: "region" | "line" | string;
+  camera_id: number;
+  event_count: number;
+  region_entry_count: number;
+  region_exit_count: number;
+  line_crossing_count: number;
+  dwell_event_count: number;
+  unique_track_count: number;
+};
+
+export type RuleEventCountListResponse = {
+  items: RuleEventCount[];
 };

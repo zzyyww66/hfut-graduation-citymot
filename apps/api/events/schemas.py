@@ -37,6 +37,14 @@ class RegionRuleRead(BaseModel):
     updated_at: datetime
 
 
+class EventCameraRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    slug: str
+    name: str
+
+
 class TrackEventRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -85,6 +93,23 @@ class CameraStatisticsSummaryRead(BaseModel):
     dwell_event_count: int
     total_event_count: int
     avg_dwell_seconds: float | None
+
+
+class RuleEventCountRead(BaseModel):
+    rule_id: int
+    rule_name: str
+    rule_type: str
+    camera_id: int
+    event_count: int
+    region_entry_count: int
+    region_exit_count: int
+    line_crossing_count: int
+    dwell_event_count: int
+    unique_track_count: int
+
+
+class RuleEventCountListRead(BaseModel):
+    items: list[RuleEventCountRead]
 
 
 class TrafficTrendRead(BaseModel):

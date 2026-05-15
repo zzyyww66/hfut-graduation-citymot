@@ -125,6 +125,82 @@
   color: var(--c-primary);
 }
 
+.ruleChip {
+  appearance: none;
+  border: 1px solid var(--c-border);
+  background: var(--c-bg-elev-1);
+  border-radius: var(--rd-pill);
+  padding: 3px 10px;
+  font-size: var(--fs-xs);
+  color: var(--c-text-2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  transition: border-color var(--mo-fast), background var(--mo-fast), color var(--mo-fast);
+}
+
+.ruleChip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ruleChip strong {
+  font-variant-numeric: tabular-nums;
+  color: var(--c-text-1);
+}
+
+.ruleChip:hover {
+  border-color: var(--c-border-strong);
+}
+
+.ruleChipActive {
+  background: var(--c-primary-soft);
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+}
+
+.ruleCountList {
+  display: grid;
+  gap: var(--sp-2);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.ruleCountRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--c-border-soft);
+  border-radius: var(--rd-md);
+  background: var(--c-bg-elev-1);
+}
+
+.ruleCountName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  color: var(--c-text-1);
+}
+
+.ruleCountMeta {
+  font-size: var(--fs-xs);
+  color: var(--c-text-3);
+}
+
+.ruleCountRow strong {
+  font-size: var(--fs-lg);
+  color: var(--c-text-1);
+  font-variant-numeric: tabular-nums;
+}
+
 /* ── Rule card grid ──────────────────────────────────────── */
 .ruleGrid {
   display: grid;

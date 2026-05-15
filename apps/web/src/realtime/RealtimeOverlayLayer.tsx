@@ -22,13 +22,10 @@ const DEFAULT_OVERLAY_HEIGHT = 720;
 
 const COLOR_NORMAL = "rgba(45, 212, 191, 0.9)";
 const COLOR_NORMAL_TAIL = "rgba(45, 212, 191, 0.5)";
-const COLOR_ALERT = "rgba(239, 68, 68, 0.95)";
-const COLOR_ALERT_TAIL = "rgba(239, 68, 68, 0.6)";
 const COLOR_SPATIAL = "rgba(96, 165, 250, 0.85)";
 const COLOR_SPATIAL_TAIL = "rgba(96, 165, 250, 0.5)";
 const COLOR_DETECTION = "rgba(251, 191, 36, 0.7)";
 const COLOR_LABEL = "rgba(231, 255, 251, 0.98)";
-const COLOR_ALERT_LABEL = "rgba(255, 230, 230, 0.98)";
 const COLOR_SPATIAL_LABEL = "rgba(220, 235, 255, 0.98)";
 
 const EVENT_LABEL_MAP: Record<string, string> = {
@@ -42,14 +39,17 @@ const EVENT_LABEL_MAP: Record<string, string> = {
   dwell: "滞留",
 };
 
-// Only behavioral anomaly events trigger red alert boxes.
-// Spatial rule events (entry/exit/crossing/dwell) are routine and use a subtle style.
-const ALERT_EVENT_TYPES = new Set([
+const HIDDEN_EVENT_TYPES = new Set([
   "wandering",
   "sudden_running",
   "panic_dispersal",
   "abnormal_gathering",
 ]);
+
+function normalizeEventLabel(eventLabel: string | null | undefined) {
+  if (eventLabel === null || eventLabel === undefined) return null;
+  return HIDDEN_EVENT_TYPES.has(eventLabel) ? null : eventLabel;
+}
 
 function getLatestFrame(overlay: RealtimeOverlay) {
   return overlay.frames[overlay.frames.length - 1] ?? null;
@@ -146,8 +146,9 @@ export function RealtimeOverlayLayer({
   // Build event label lookup from current frame tracks
   const eventByTrackId = new Map<number, string>();
   for (const track of latestFrame.tracks) {
-    if (track.event_label) {
-      eventByTrackId.set(track.track_id, track.event_label);
+    const eventLabel = normalizeEventLabel(track.event_label);
+    if (eventLabel) {
+      eventByTrackId.set(track.track_id, eventLabel);
     }
   }
 
@@ -163,9 +164,8 @@ export function RealtimeOverlayLayer({
       {Array.from(trackTailPoints.entries()).map(([trackId, points]) => {
         if (points.length < 2) return null;
         const eventType = eventByTrackId.get(trackId);
-        const isAlert = eventType != null && ALERT_EVENT_TYPES.has(eventType);
-        const isSpatial = eventType != null && !isAlert;
-        const tailColor = isAlert ? COLOR_ALERT_TAIL : isSpatial ? COLOR_SPATIAL_TAIL : COLOR_NORMAL_TAIL;
+        const isSpatial = eventType != null;
+        const tailColor = isSpatial ? COLOR_SPATIAL_TAIL : COLOR_NORMAL_TAIL;
         return (
           <polyline
             key={`tail-${trackId}`}
@@ -195,11 +195,10 @@ export function RealtimeOverlayLayer({
 
       {/* Track boxes + labels */}
       {latestFrame.tracks.map((track) => {
-        const eventLabel = track.event_label;
-        const isAlert = eventLabel != null && ALERT_EVENT_TYPES.has(eventLabel);
-        const isSpatial = eventLabel != null && !isAlert;
-        const boxColor = isAlert ? COLOR_ALERT : isSpatial ? COLOR_SPATIAL : COLOR_NORMAL;
-        const textColor = isAlert ? COLOR_ALERT_LABEL : isSpatial ? COLOR_SPATIAL_LABEL : COLOR_LABEL;
+        const eventLabel = normalizeEventLabel(track.event_label);
+        const isSpatial = eventLabel != null;
+        const boxColor = isSpatial ? COLOR_SPATIAL : COLOR_NORMAL;
+        const textColor = isSpatial ? COLOR_SPATIAL_LABEL : COLOR_LABEL;
         const displayEventLabel = eventLabel ? (EVENT_LABEL_MAP[eventLabel] ?? eventLabel) : null;
         const label = displayEventLabel
           ? `ID ${track.track_id} · ${displayEventLabel}`
@@ -211,7 +210,7 @@ export function RealtimeOverlayLayer({
               fill="none"
               height={track.bbox[3] - track.bbox[1]}
               stroke={boxColor}
-              strokeWidth={isAlert ? "4.5" : "4"}
+              strokeWidth="4"
               width={track.bbox[2] - track.bbox[0]}
               x={track.bbox[0]}
               y={track.bbox[1]}
@@ -219,7 +218,7 @@ export function RealtimeOverlayLayer({
             <text
               fill={textColor}
               fontSize="14"
-              fontWeight={isAlert ? "700" : "600"}
+              fontWeight="600"
               x={track.bbox[0]}
               y={Math.max(14, track.bbox[1] - 5)}
             >

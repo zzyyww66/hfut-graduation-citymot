@@ -13,14 +13,12 @@ import {
 import type { EventTypeKey } from "../ui";
 import { EChart } from "../ui/chart/EChart";
 import { chartLabelColor, chartPalette } from "../ui/chart/echartsTheme";
-import { listCameras } from "../devices/deviceApi";
-import type { Camera } from "../devices/types";
 import {
-  exportTrackEventsCsvUrl, getCameraStatisticsSummary, getHeatmap,
-  getTrafficTrend, getTrajectories, queryTrackEvents,
+  downloadTrackEventsCsv, getCameraStatisticsSummary, getHeatmap,
+  getRuleEventCounts, getTrafficTrend, getTrajectories, listEventCameras, queryTrackEvents,
 } from "../events/eventsApi";
 import type { TrajectoryPoint } from "../events/eventsApi";
-import type { CameraStatisticsSummary, StatisticsSnapshot, TrackEvent } from "../events/types";
+import type { CameraStatisticsSummary, EventCamera, RuleEventCount, StatisticsSnapshot, TrackEvent } from "../events/types";
 import styles from "./StatisticsPage.module.css";
 
 type StatisticsPageProps = { accessToken: string };
@@ -51,6 +49,9 @@ const EVENT_HEX: Record<string, string> = {
   panic_dispersal: "#e11d48",
   abnormal_gathering: "#f97316",
 };
+const DEMO_STABLE_EVENT_TYPES: EventTypeKey[] = [
+  "region_entry", "region_exit", "line_crossing", "dwell",
+];
 
 // ── date helpers ──────────────────────────────────────────────────
 function toInputDate(d: Date): string {
@@ -70,7 +71,7 @@ function applyPreset(key: PresetKey): { start: string; end: string } {
     const y = new Date(endD); y.setDate(endD.getDate() - 1);
     return { start: toInputDate(y), end: toInputDate(y) };
   }
-  if (key === "all") return { start: "2026-04-05", end: toInputDate(endD) };
+  if (key === "all") return { start: "2026-01-01", end: toInputDate(endD) };
   const days = key === "7d" ? 6 : 29;
   const s = new Date(endD); s.setDate(endD.getDate() - days);
   return { start: toInputDate(s), end: toInputDate(endD) };
@@ -108,13 +109,14 @@ type ChartsData = {
   grid: number[][];
   trajectories: TrajectoryPoint[][];
   events: TrackEvent[];
+  ruleCounts: RuleEventCount[];
 };
 const EMPTY_DATA: ChartsData = {
-  snapshots: [], summary: null, prevSummary: null, grid: [], trajectories: [], events: [],
+  snapshots: [], summary: null, prevSummary: null, grid: [], trajectories: [], events: [], ruleCounts: [],
 };
 
 export function StatisticsPage({ accessToken }: StatisticsPageProps) {
-  const [cameras, setCameras] = useState<Camera[]>([]);
+  const [cameras, setCameras] = useState<EventCamera[]>([]);
   const [primaryCameraId, setPrimaryCameraId] = useState<string>("");
   const [preset, setPreset] = useState<PresetKey>(DEFAULT_PRESET);
   const initial = applyPreset(DEFAULT_PRESET);
@@ -126,7 +128,7 @@ export function StatisticsPage({ accessToken }: StatisticsPageProps) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    listCameras({ accessToken })
+    listEventCameras({ accessToken })
       .then((cs) => { setCameras(cs); if (cs.length > 0) setPrimaryCameraId(String(cs[0].id)); })
       .catch((e) => setError(e instanceof Error ? e.message : "加载摄像头失败"));
   }, [accessToken]);
@@ -138,13 +140,20 @@ export function StatisticsPage({ accessToken }: StatisticsPageProps) {
     const prev = previousWindowIso(start, end);
     setLoading(true); setError(null);
     try {
-      const [trend, summary, prevSummary, heat, traj, evts] = await Promise.all([
+      const [trend, summary, prevSummary, heat, traj, evts, ruleCounts] = await Promise.all([
         getTrafficTrend({ cameraId, start: startIso, end: endIso, bucketType: "hourly" }, { accessToken }),
         getCameraStatisticsSummary({ cameraId, start: startIso, end: endIso }, { accessToken }),
         getCameraStatisticsSummary({ cameraId, start: prev.startIso, end: prev.endIso }, { accessToken }).catch(() => null),
         getHeatmap({ cameraId, start: startIso, end: endIso }, { accessToken }),
         getTrajectories({ cameraId, start: startIso, end: endIso, limit: 80 }, { accessToken }),
-        queryTrackEvents({ cameraIds: [cameraId], start: startIso, end: endIso, limit: 500 }, { accessToken }),
+        queryTrackEvents({
+          cameraIds: [cameraId],
+          eventTypes: DEMO_STABLE_EVENT_TYPES,
+          start: startIso,
+          end: endIso,
+          limit: 500,
+        }, { accessToken }),
+        getRuleEventCounts({ cameraIds: [cameraId], start: startIso, end: endIso }, { accessToken }),
       ]);
       setData({
         snapshots: trend.snapshots,
@@ -153,6 +162,7 @@ export function StatisticsPage({ accessToken }: StatisticsPageProps) {
         grid: heat.grid,
         trajectories: traj.trajectories,
         events: evts.events,
+        ruleCounts: ruleCounts.items,
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : "查询失败");
@@ -168,11 +178,22 @@ export function StatisticsPage({ accessToken }: StatisticsPageProps) {
     if (!primaryCameraId) return;
     const cameraId = Number(primaryCameraId);
     const { startIso, endIso } = windowIso(start, end);
-    const url = await exportTrackEventsCsvUrl(
-      { cameraIds: [cameraId], start: startIso, end: endIso },
-      { accessToken },
-    );
-    window.open(url, "_blank", "noopener,noreferrer");
+    try {
+      const { blob, fileName } = await downloadTrackEventsCsv(
+        { cameraIds: [cameraId], eventTypes: DEMO_STABLE_EVENT_TYPES, start: startIso, end: endIso },
+        { accessToken },
+      );
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "导出失败");
+    }
   }, [accessToken, primaryCameraId, start, end]);
 
   const applyPresetKey = (key: PresetKey) => {
@@ -386,6 +407,9 @@ function ChartGrid({ data, loading, hasData }: { data: ChartsData; loading: bool
     { title: "事件类型分布", sub: "按占比排序", icon: ic(BarChart3),
       empty: data.events.length === 0, height: 280,
       render: () => <EventTypePie events={data.events} /> },
+    { title: "规则触发排行", sub: "按规则统计事件次数", icon: ic(Activity),
+      empty: data.ruleCounts.length === 0, height: 280,
+      render: () => <RuleCountList ruleCounts={data.ruleCounts} /> },
     { title: "空间热力图", sub: "轨迹点密度：颜色越深表示经过越频繁", icon: ic(Grid3x3),
       empty: data.grid.length === 0, height: 280,
       render: () => <EChart option={buildSpatialHeatmapOption(data.grid)} height={280} /> },
@@ -501,6 +525,29 @@ function EventTypePie({ events }: { events: TrackEvent[] }) {
         })}
       </ul>
     </div>
+  );
+}
+
+function RuleCountList({ ruleCounts }: { ruleCounts: RuleEventCount[] }) {
+  return (
+    <ul className={styles.ruleCounts}>
+      {ruleCounts.slice(0, 8).map((item) => (
+        <li key={item.rule_id} className={styles.ruleCountRow}>
+          <div className={styles.ruleCountMain}>
+            <span className={styles.ruleCountName}>{item.rule_name}</span>
+            <span className={styles.ruleCountMeta}>
+              {item.rule_type === "line" ? "越线规则" : "区域规则"} · 轨迹 {item.unique_track_count}
+            </span>
+          </div>
+          <div className={styles.ruleCountBreakdown}>
+            <span>进入 {item.region_entry_count}</span>
+            <span>越线 {item.line_crossing_count}</span>
+            <span>滞留 {item.dwell_event_count}</span>
+          </div>
+          <strong>{item.event_count}</strong>
+        </li>
+      ))}
+    </ul>
   );
 }
 

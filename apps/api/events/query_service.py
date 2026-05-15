@@ -6,11 +6,13 @@ import csv
 import io
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, not_, select
 from sqlalchemy.orm import Session
 
 from apps.api.db.models.events import RegionRule, TrackEvent
+from apps.api.events import OPERATIONAL_EVENT_TYPES
 from apps.api.events.schemas import TrackEventListRead, TrackEventRead
+from apps.api.events.service import is_auto_behavior_rule
 
 
 def query_track_events(
@@ -25,6 +27,7 @@ def query_track_events(
     offset: int = 0,
 ) -> TrackEventListRead:
     filters = _build_filters(
+        db=db,
         camera_ids=camera_ids,
         event_types=event_types,
         rule_ids=rule_ids,
@@ -75,6 +78,7 @@ def export_track_events_csv(
     end: datetime | None = None,
 ) -> str:
     filters = _build_filters(
+        db=db,
         camera_ids=camera_ids,
         event_types=event_types,
         rule_ids=rule_ids,
@@ -107,6 +111,7 @@ def export_track_events_csv(
 
 def _build_filters(
     *,
+    db: Session,
     camera_ids: list[int] | None,
     event_types: list[str] | None,
     rule_ids: list[int] | None,
@@ -124,7 +129,25 @@ def _build_filters(
         filters.append(TrackEvent.occurred_at >= start)
     if end is not None:
         filters.append(TrackEvent.occurred_at <= end)
+    auto_rule_ids = _auto_behavior_rule_ids(db, camera_ids=camera_ids)
+    if auto_rule_ids:
+        filters.append(
+            not_(
+                and_(
+                    TrackEvent.rule_id.in_(auto_rule_ids),
+                    TrackEvent.event_type.in_(OPERATIONAL_EVENT_TYPES),
+                )
+            )
+        )
     return filters
+
+
+def _auto_behavior_rule_ids(db: Session, *, camera_ids: list[int] | None) -> list[int]:
+    statement = select(RegionRule)
+    if camera_ids:
+        statement = statement.where(RegionRule.camera_id.in_(camera_ids))
+    rows = db.scalars(statement).all()
+    return [int(row.id) for row in rows if is_auto_behavior_rule(row)]
 
 
 __all__ = [

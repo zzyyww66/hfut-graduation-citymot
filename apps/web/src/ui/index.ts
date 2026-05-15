@@ -17,7 +17,7 @@ export { Skeleton } from "./primitives/Skeleton";
 export { KbdHint } from "./primitives/KbdHint";
 
 // Semantic (domain-aware) components
-export { EventTypeChip, EVENT_TYPE_META } from "./semantic/EventTypeChip";
+export { EventTypeChip, EVENT_TYPE_META, getEventTypeMeta } from "./semantic/EventTypeChip";
 export type { EventTypeKey } from "./semantic/EventTypeChip";
 export { StatusDot } from "./semantic/StatusDot";
 export type { StatusTone } from "./semantic/StatusDot";

@@ -81,12 +81,13 @@ class PendingEvent:
 class RuleEvaluator:
     """Maintains per-track state machines and evaluates rules against track positions."""
 
-    def __init__(self, rules: list[RegionRuleSnapshot]) -> None:
+    def __init__(self, rules: list[RegionRuleSnapshot], *, enable_behavior_events: bool = False) -> None:
         self._region_rules: list[RegionRuleSnapshot] = []
         self._line_rules: list[RegionRuleSnapshot] = []
         self._track_states: dict[int, TrackState] = {}
         self._last_panic_emitted_at: float = 0.0
         self._last_gathering_emitted_at: float = 0.0
+        self._enable_behavior_events = enable_behavior_events
         self._set_rules(rules)
 
     def _set_rules(self, rules: list[RegionRuleSnapshot]) -> None:
@@ -137,15 +138,15 @@ class RuleEvaluator:
 
             current_positions[tp.track_id] = (tp.x, tp.y)
 
-            # Per-track behavior analysis
-            events.extend(self._evaluate_per_track_behaviors(state, frame_timestamp))
+            if self._enable_behavior_events:
+                events.extend(self._evaluate_per_track_behaviors(state, frame_timestamp))
 
             state.last_point = current_point
 
-        # Global (multi-track) behavior analysis
-        events.extend(self._evaluate_global_behaviors(
-            current_positions, current_velocity_vectors, frame_timestamp,
-        ))
+        if self._enable_behavior_events:
+            events.extend(self._evaluate_global_behaviors(
+                current_positions, current_velocity_vectors, frame_timestamp,
+            ))
 
         return events
 

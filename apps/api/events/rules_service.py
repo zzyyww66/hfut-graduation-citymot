@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from apps.api.db.models import Camera
 from apps.api.db.models.events import RegionRule
 from apps.api.events.schemas import RegionRuleCreate, RegionRuleUpdate
+from apps.api.events.service import is_auto_behavior_rule
 
 
 class RuleNotFoundError(ValueError):
@@ -22,7 +23,7 @@ def list_region_rules(db: Session, *, camera_id: int | None = None) -> list[Regi
     query = select(RegionRule).order_by(RegionRule.id)
     if camera_id is not None:
         query = query.where(RegionRule.camera_id == camera_id)
-    return list(db.scalars(query).all())
+    return [rule for rule in db.scalars(query).all() if not is_auto_behavior_rule(rule)]
 
 
 def get_region_rule(db: Session, rule_id: int) -> RegionRule:

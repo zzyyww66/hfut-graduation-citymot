@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
+from itertools import groupby
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from apps.api.db.models.events import RegionRule, TrackEvent
+from apps.api.db.models.events import RegionRule, StatisticsSnapshot, TrackEvent
 from apps.api.events.evaluator import (
     BEHAVIOR_RULE_SENTINEL,
     PendingEvent,
@@ -17,11 +18,18 @@ from apps.api.events.evaluator import (
     RuleEvaluator,
     TrackPointData,
 )
+from apps.api.settings import get_settings
 
 LOGGER = logging.getLogger(__name__)
 
 _EVALUATOR_CACHE: dict[tuple[int, int, int], RuleEvaluator] = {}
 _BEHAVIOR_RULE_CACHE: dict[int, int] = {}  # camera_id -> rule_id
+AUTO_BEHAVIOR_RULE_NAME = "__behavior_auto__"
+
+
+def is_auto_behavior_rule(row: RegionRule) -> bool:
+    config = row.config if isinstance(row.config, dict) else {}
+    return bool(config.get("auto_generated")) or row.name == AUTO_BEHAVIOR_RULE_NAME
 
 
 def load_active_rules_for_camera(db: Session, camera_id: int) -> list[RegionRuleSnapshot]:
@@ -33,6 +41,8 @@ def load_active_rules_for_camera(db: Session, camera_id: int) -> list[RegionRule
     ).all()
     snapshots: list[RegionRuleSnapshot] = []
     for row in rows:
+        if is_auto_behavior_rule(row):
+            continue
         points = row.geometry.get("points", []) if row.geometry else []
         polygon = [(float(p[0]), float(p[1])) for p in points if len(p) >= 2]
         snapshots.append(RegionRuleSnapshot(
@@ -52,13 +62,13 @@ def get_or_create_behavior_rule(db: Session, camera_id: int) -> int:
     rule = db.scalar(
         select(RegionRule).where(
             RegionRule.camera_id == camera_id,
-            RegionRule.name == "__behavior_auto__",
+            RegionRule.name == AUTO_BEHAVIOR_RULE_NAME,
         )
     )
     if rule is None:
         rule = RegionRule(
             camera_id=camera_id,
-            name="__behavior_auto__",
+            name=AUTO_BEHAVIOR_RULE_NAME,
             rule_type="region",
             geometry={"points": [[0, 0], [1, 0], [1, 1], [0, 1]]},
             status="active",
@@ -81,7 +91,10 @@ def get_or_create_evaluator(
     evaluator = _EVALUATOR_CACHE.get(key)
     if evaluator is None:
         rules = load_active_rules_for_camera(db, camera_id)
-        evaluator = RuleEvaluator(rules)
+        evaluator = RuleEvaluator(
+            rules,
+            enable_behavior_events=get_settings().event_behavior_detection_enabled,
+        )
         _EVALUATOR_CACHE[key] = evaluator
     return evaluator
 
@@ -93,6 +106,13 @@ def clear_evaluator_cache(
     version_id: int,
 ) -> None:
     _EVALUATOR_CACHE.pop((camera_id, stream_session_id, version_id), None)
+
+
+def clear_evaluator_cache_for_camera(camera_id: int) -> None:
+    """Drop cached evaluators for a camera after its rules change."""
+    for key in list(_EVALUATOR_CACHE):
+        if key[0] == camera_id:
+            _EVALUATOR_CACHE.pop(key, None)
 
 
 def persist_track_events(
@@ -158,6 +178,9 @@ def retroactive_analyze_camera(
     db: Session,
     *,
     camera_id: int,
+    rule_id: int | None = None,
+    reset_rule_events: bool = False,
+    finalized_recordings_only: bool = False,
 ) -> dict[str, int]:
     """Run event analysis on all existing track points for a camera.
 
@@ -165,12 +188,30 @@ def retroactive_analyze_camera(
     existed. Groups track points by (version, session), orders by timestamp,
     and feeds them through the evaluator frame by frame.
     """
-    from sqlalchemy import asc, func
+    from sqlalchemy import asc
 
+    from apps.api.db.models import Camera
+    from apps.api.db.models.recordings import RecordingSegment
     from apps.api.db.models.results import TrackPoint
 
+    if reset_rule_events and rule_id is not None:
+        db.execute(
+            delete(TrackEvent).where(
+                TrackEvent.camera_id == camera_id,
+                TrackEvent.rule_id == rule_id,
+            )
+        )
+        db.execute(delete(StatisticsSnapshot).where(StatisticsSnapshot.camera_id == camera_id))
+        db.flush()
+
+    rules = load_active_rules_for_camera(db, camera_id)
+    if rule_id is not None:
+        rules = [rule for rule in rules if int(rule.rule_id) == int(rule_id)]
+    if not rules:
+        return {"camera_id": camera_id, "frames_processed": 0, "events_generated": 0}
+
     # Find all distinct (version, session) combinations for this camera
-    groups = db.execute(
+    group_statement = (
         select(
             TrackPoint.analysis_result_version_id,
             TrackPoint.stream_session_id,
@@ -180,40 +221,79 @@ def retroactive_analyze_camera(
             TrackPoint.analysis_result_version_id,
             TrackPoint.stream_session_id,
         )
-    ).all()
+    )
+    if finalized_recordings_only:
+        group_statement = (
+            group_statement
+            .join(
+                RecordingSegment,
+                (RecordingSegment.camera_id == TrackPoint.camera_id)
+                & (RecordingSegment.stream_session_id == TrackPoint.stream_session_id)
+                & (RecordingSegment.start_timestamp <= TrackPoint.absolute_timestamp)
+                & (RecordingSegment.end_timestamp >= TrackPoint.absolute_timestamp),
+            )
+            .where(
+                RecordingSegment.status == "finalized",
+                RecordingSegment.integrity_flag == "ok",
+            )
+        )
+    groups = db.execute(group_statement).all()
 
     total_events = 0
     total_frames = 0
+    camera = db.get(Camera, camera_id)
+    frame_width = float(camera.frame_width or 1280.0) if camera is not None else 1280.0
+    frame_height = float(camera.frame_height or 720.0) if camera is not None else 720.0
 
     for version_id, session_id in groups:
-        evaluator = RuleEvaluator(load_active_rules_for_camera(db, camera_id))
+        evaluator = RuleEvaluator(
+            rules,
+            enable_behavior_events=get_settings().event_behavior_detection_enabled,
+        )
 
-        # Get all distinct timestamps for this group, ordered
-        timestamps = db.execute(
-            select(TrackPoint.absolute_timestamp)
+        points_statement = (
+            select(
+                TrackPoint.absolute_timestamp,
+                TrackPoint.track_id,
+                TrackPoint.anchor_x,
+                TrackPoint.anchor_y,
+            )
             .where(
                 TrackPoint.camera_id == camera_id,
                 TrackPoint.analysis_result_version_id == version_id,
                 TrackPoint.stream_session_id == session_id,
             )
-            .distinct()
-            .order_by(asc(TrackPoint.absolute_timestamp))
-        ).scalars().all()
-
-        for ts in timestamps:
-            points = db.scalars(
-                select(TrackPoint).where(
-                    TrackPoint.camera_id == camera_id,
-                    TrackPoint.analysis_result_version_id == version_id,
-                    TrackPoint.stream_session_id == session_id,
-                    TrackPoint.absolute_timestamp == ts,
+            .order_by(asc(TrackPoint.absolute_timestamp), asc(TrackPoint.track_id), asc(TrackPoint.id))
+        )
+        if finalized_recordings_only:
+            points_statement = (
+                points_statement
+                .join(
+                    RecordingSegment,
+                    (RecordingSegment.camera_id == TrackPoint.camera_id)
+                    & (RecordingSegment.stream_session_id == TrackPoint.stream_session_id)
+                    & (RecordingSegment.start_timestamp <= TrackPoint.absolute_timestamp)
+                    & (RecordingSegment.end_timestamp >= TrackPoint.absolute_timestamp),
                 )
-            ).all()
+                .where(
+                    RecordingSegment.status == "finalized",
+                    RecordingSegment.integrity_flag == "ok",
+                )
+            )
 
-            tp_data = [
-                TrackPointData.from_pixel(track_id=p.track_id, pixel_x=p.anchor_x, pixel_y=p.anchor_y)
-                for p in points
-            ]
+        point_rows = db.execute(points_statement).all()
+        for ts, rows_iter in groupby(point_rows, key=lambda row: row.absolute_timestamp):
+            tp_data = []
+            for row in rows_iter:
+                tp_data.append(
+                    TrackPointData.from_pixel(
+                        track_id=row.track_id,
+                        pixel_x=row.anchor_x,
+                        pixel_y=row.anchor_y,
+                        frame_width=frame_width,
+                        frame_height=frame_height,
+                    )
+                )
 
             created = generate_and_persist_events_for_frame(
                 db,
@@ -235,6 +315,8 @@ def retroactive_analyze_camera(
 
 __all__ = [
     "clear_evaluator_cache",
+    "clear_evaluator_cache_for_camera",
+    "is_auto_behavior_rule",
     "generate_and_persist_events_for_frame",
     "get_or_create_behavior_rule",
     "get_or_create_evaluator",

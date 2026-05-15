@@ -15,6 +15,14 @@ type ApiRequestOptions = {
   timeoutMs?: number;
 };
 
+type ApiFetchOptions = {
+  accessToken?: string;
+  headers?: Record<string, string>;
+  method?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+};
+
 type ErrorPayload = {
   detail?: string;
 };
@@ -225,4 +233,45 @@ export async function apiRequest<T>(
   }
 
   return parsedBody as T;
+}
+
+export async function apiFetch(
+  path: string,
+  options: ApiFetchOptions = {},
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    ...options.headers,
+  };
+
+  if (options.accessToken !== undefined) {
+    headers.Authorization = `Bearer ${options.accessToken}`;
+  }
+
+  const response = await fetchWithTimeout(
+    await buildApiUrl(path),
+    {
+      method: options.method ?? "GET",
+      headers,
+      signal: options.signal,
+    },
+    options.timeoutMs,
+  );
+
+  if (!response.ok) {
+    const rawBody = await response.text();
+    let detail = response.statusText || "Request failed";
+    try {
+      const parsed = parseJsonBody(rawBody) as ErrorPayload | null;
+      if (typeof parsed?.detail === "string") {
+        detail = parsed.detail;
+      }
+    } catch {
+      if (rawBody.trim().length > 0) {
+        detail = rawBody.trim();
+      }
+    }
+    throw new ApiError(response.status, detail);
+  }
+
+  return response;
 }

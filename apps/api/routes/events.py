@@ -6,6 +6,8 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_permission
+from apps.api.db.models.events import RegionRule
+from apps.api.devices.service import list_cameras
 from apps.api.events.query_service import export_track_events_csv, query_track_events
 from apps.api.events.rules_service import (
     RuleNotFoundError,
@@ -17,16 +19,20 @@ from apps.api.events.rules_service import (
 )
 from apps.api.events.schemas import (
     CameraStatisticsSummaryRead,
+    EventCameraRead,
     RegionRuleCreate,
     RegionRuleRead,
     RegionRuleUpdate,
+    RuleEventCountListRead,
+    RuleEventCountRead,
     StatisticsSnapshotRead,
     TrackEventListRead,
     TrafficTrendRead,
 )
-from apps.api.events.service import retroactive_analyze_camera
+from apps.api.events.service import clear_evaluator_cache_for_camera, retroactive_analyze_camera
 from apps.api.events.statistics_service import (
     get_camera_summary,
+    get_rule_event_counts,
     get_traffic_trend,
     refresh_statistics_for_camera,
 )
@@ -44,6 +50,14 @@ def _bad_request(detail: str) -> HTTPException:
 
 
 # --- Region Rules ---
+
+
+@router.get("/cameras", response_model=list[EventCameraRead])
+def get_event_cameras(
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("events:view")),
+) -> list[EventCameraRead]:
+    return [EventCameraRead.model_validate(camera) for camera in list_cameras(db)]
 
 
 @router.get("/rules", response_model=list[RegionRuleRead])
@@ -66,7 +80,15 @@ def post_rule(
         rule = create_region_rule(db, payload)
     except RuleValidationError as e:
         raise _bad_request(str(e)) from e
+    retroactive_analyze_camera(
+        db,
+        camera_id=rule.camera_id,
+        rule_id=rule.id,
+        reset_rule_events=True,
+        finalized_recordings_only=True,
+    )
     db.commit()
+    clear_evaluator_cache_for_camera(rule.camera_id)
     db.refresh(rule)
     return RegionRuleRead.model_validate(rule)
 
@@ -84,7 +106,15 @@ def patch_rule(
         raise _not_found(str(e)) from e
     except RuleValidationError as e:
         raise _bad_request(str(e)) from e
+    retroactive_analyze_camera(
+        db,
+        camera_id=rule.camera_id,
+        rule_id=rule.id,
+        reset_rule_events=True,
+        finalized_recordings_only=True,
+    )
     db.commit()
+    clear_evaluator_cache_for_camera(rule.camera_id)
     db.refresh(rule)
     return RegionRuleRead.model_validate(rule)
 
@@ -96,10 +126,14 @@ def remove_rule(
     _: object = Depends(require_permission("events:manage")),
 ) -> None:
     try:
+        rule = db.get(RegionRule, rule_id)
+        camera_id = rule.camera_id if rule is not None else None
         delete_region_rule(db, rule_id)
     except RuleNotFoundError as e:
         raise _not_found(str(e)) from e
     db.commit()
+    if camera_id is not None:
+        clear_evaluator_cache_for_camera(camera_id)
 
 
 # --- Track Events ---
@@ -186,6 +220,18 @@ def get_statistics_summary(
     return CameraStatisticsSummaryRead(**summary)
 
 
+@router.get("/statistics/rules", response_model=RuleEventCountListRead)
+def get_statistics_rules(
+    camera_ids: list[int] | None = Query(default=None),
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _: object = Depends(require_permission("events:view")),
+) -> RuleEventCountListRead:
+    items = get_rule_event_counts(db, camera_ids=camera_ids, start=start, end=end)
+    return RuleEventCountListRead(items=[RuleEventCountRead(**item) for item in items])
+
+
 @router.get("/statistics/heatmap")
 def get_statistics_heatmap(
     camera_id: int = Query(...),
@@ -231,8 +277,19 @@ def post_statistics_refresh(
 @router.post("/retroactive-analyze", status_code=status.HTTP_200_OK)
 def post_retroactive_analyze(
     camera_id: int = Query(...),
+    rule_id: int | None = Query(default=None),
+    reset_rule_events: bool = Query(default=False),
+    finalized_recordings_only: bool = Query(default=False),
     db: Session = Depends(get_db),
     _: object = Depends(require_permission("events:manage")),
 ) -> dict[str, int]:
     """Run behavior analysis on all existing track data for a camera."""
-    return retroactive_analyze_camera(db, camera_id=camera_id)
+    result = retroactive_analyze_camera(
+        db,
+        camera_id=camera_id,
+        rule_id=rule_id,
+        reset_rule_events=reset_rule_events,
+        finalized_recordings_only=finalized_recordings_only,
+    )
+    db.commit()
+    return result
