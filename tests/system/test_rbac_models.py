@@ -83,7 +83,7 @@ def test_phase_two_auth_settings_default_to_safe_values(monkeypatch: pytest.Monk
     assert settings.bootstrap_admin_password is None
     assert settings.auth_algorithm == "HS256"
     assert settings.auth_access_token_ttl_minutes == 60
-    assert settings.bootstrap_admin_name == "System Administrator"
+    assert settings.bootstrap_admin_name == "系统管理员"
 
 
 def test_phase_two_auth_settings_validate_bootstrap_email(monkeypatch: pytest.MonkeyPatch) -> None:

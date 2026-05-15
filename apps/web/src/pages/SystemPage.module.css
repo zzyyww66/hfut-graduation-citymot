@@ -169,16 +169,11 @@
   align-items: center;
   gap: var(--sp-2);
 }
-.permSlug {
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--c-text-2);
+.permName {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--c-text-1);
 }
-.permDesc {
-  font-size: var(--fs-xs);
-  color: var(--c-text-3);
-}
-
 /* ── Permissions tab ───────────────────────────────────────────── */
 .permGrid {
   display: grid;
@@ -196,8 +191,6 @@
   font-size: var(--fs-sm);
   font-weight: var(--fw-semibold);
   color: var(--c-text-1);
-  font-family: var(--font-mono);
-  text-transform: lowercase;
 }
 .permList {
   display: flex;
@@ -218,9 +211,9 @@
   gap: 2px;
   min-width: 0;
 }
-.permRowSlug {
-  font-family: var(--font-mono);
+.permRowName {
   font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
   color: var(--c-text-1);
 }
 .permRowDesc {
@@ -315,5 +308,103 @@
 .headerActions {
   display: inline-flex;
   align-items: center;
+  gap: var(--sp-2);
+}
+
+.userForm {
+  display: grid;
+  gap: var(--sp-4);
+}
+
+.checkSection {
+  display: grid;
+  gap: var(--sp-2);
+}
+
+.checkTitle {
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  color: var(--c-text-2);
+}
+
+.segment {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--c-bg-muted);
+  border: 1px solid var(--c-border-soft);
+  border-radius: var(--rd-md);
+  width: fit-content;
+}
+
+.segmentButton {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--c-text-2);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  padding: 4px 12px;
+  border-radius: var(--rd-sm);
+  cursor: pointer;
+  transition: background var(--mo-fast), color var(--mo-fast);
+}
+
+.segmentButton:hover {
+  color: var(--c-text-1);
+}
+
+.segmentButton:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.segmentButtonActive {
+  background: var(--c-bg-elev-1);
+  color: var(--c-text-1);
+  box-shadow: var(--sh-xs);
+}
+
+.checkGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.checkItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--c-border-soft);
+  border-radius: var(--rd-sm);
+  font-size: var(--fs-xs);
+  color: var(--c-text-2);
+  min-width: 0;
+}
+
+.checkItem span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.checkItem:has(input:disabled) {
+  opacity: 0.56;
+}
+
+.activeToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  color: var(--c-text-2);
+}
+
+.drawerActions {
+  display: flex;
+  justify-content: flex-end;
   gap: var(--sp-2);
 }

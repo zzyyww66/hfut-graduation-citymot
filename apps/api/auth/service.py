@@ -46,4 +46,11 @@ def collect_permissions(user: User) -> list[str]:
 def allowed_sections(permission_slugs: list[str]) -> list[str]:
     """Map permission slugs to the shell sections visible to the user."""
 
-    return [section for section, permission in SECTION_PERMISSION_MAP.items() if permission in permission_slugs]
+    sections = [
+        section
+        for section, permission in SECTION_PERMISSION_MAP.items()
+        if permission in permission_slugs
+    ]
+    if permission_slugs and "system" not in sections:
+        sections.append("system")
+    return sections

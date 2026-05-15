@@ -24,7 +24,7 @@ ADMIN_PERMISSION_SLUGS = [
     "overview:view",
     "realtime:view",
     "history:view",
-    "algorithm_lab:view",
+    "events:view",
     "devices:view",
     "devices:manage",
     "system:view",
@@ -220,7 +220,8 @@ def test_login_returns_token_and_allowed_sections(monkeypatch: pytest.MonkeyPatc
         "overview",
         "realtime",
         "history",
-        "algorithm-lab",
+        "events",
+        "statistics",
         "devices",
         "system",
     ]
@@ -243,34 +244,8 @@ def test_seeded_monitoring_operator_login_returns_canonical_role_and_sections(
     payload = login(client, "operator@citymot.io", "operator-pass")
 
     assert payload["user"]["roles"] == ["monitoring_operator"]
-    assert payload["sections"] == ["overview", "realtime", "history"]
-    assert payload["permissions"] == ["history:view", "overview:view", "realtime:view"]
-
-
-def test_seeded_analyst_login_returns_canonical_role_and_sections(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    client = build_client_with_seeded_canonical_roles(monkeypatch, tmp_path)
-
-    with SessionLocal() as session:
-        seed_canonical_role_user(
-            session,
-            role_slug="analyst",
-            email="analyst@citymot.io",
-            password="analyst-pass",
-            display_name="Research Analyst",
-        )
-
-    payload = login(client, "analyst@citymot.io", "analyst-pass")
-
-    assert payload["user"]["roles"] == ["analyst"]
-    assert payload["sections"] == ["overview", "history", "algorithm-lab"]
-    assert payload["permissions"] == [
-        "algorithm_lab:view",
-        "analysis_jobs:manage",
-        "history:view",
-        "overview:view",
-    ]
+    assert payload["sections"] == ["overview", "realtime", "history", "events", "statistics", "system"]
+    assert payload["permissions"] == ["events:view", "history:view", "overview:view", "realtime:view"]
 
 
 def test_bad_password_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -79,7 +79,7 @@ class Settings(BaseSettings):
     auth_access_token_ttl_minutes: int = 60
     bootstrap_admin_email: EmailStr | None = None
     bootstrap_admin_password: SecretStr | None = None
-    bootstrap_admin_name: str = "System Administrator"
+    bootstrap_admin_name: str = "系统管理员"
     subprocess_ffmpeg_concurrency: int = Field(default=4, gt=0, le=32)
     subprocess_ffprobe_concurrency: int = Field(default=8, gt=0, le=32)
     subprocess_boxmot_concurrency: int = Field(default=2, gt=0, le=16)
@@ -90,6 +90,8 @@ class Settings(BaseSettings):
     hls_preheat_concurrency: int = Field(default=4, gt=0, le=16)
     recording_post_processor_enabled: bool = True
     recording_post_processor_queue_size: int = Field(default=100, gt=0, le=10000)
+    event_behavior_detection_enabled: bool = False
+    analysis_demo_fast_reanalysis_enabled: bool = True
 
     @field_validator("demo_cache_camera_ids")
     @classmethod

@@ -1,12 +1,15 @@
 import asyncio
+import hashlib
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import asc, desc, func, select
 from sqlalchemy.orm import Session as DbSession, selectinload
 
 from apps.api.auth.dependencies import get_current_user, get_db, require_permission
+from apps.api.auth.security import hash_password
 from apps.api.auth.service import collect_permissions
 from apps.api.db.models import Camera, User
 from apps.api.db.models.auth import AuditLog, Permission, Role
@@ -21,6 +24,15 @@ from apps.api.settings import get_settings
 system_router = APIRouter(tags=["system"])
 runtime_router = APIRouter(tags=["system"])
 _RUNTIME_DEMO_DATASET_PERMISSION_SLUGS = frozenset({"devices:view", "realtime:view"})
+
+
+class SystemUserCreate(BaseModel):
+    email: EmailStr
+    display_name: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
+    role_slugs: list[str] = Field(default_factory=list)
+    permission_slugs: list[str] = Field(default_factory=list)
+    is_active: bool = True
 
 
 def require_runtime_demo_dataset_access(user: User = Depends(get_current_user)) -> User:
@@ -72,8 +84,14 @@ def _compute_demo_overlay(
 
     version = db.scalar(
         select(AnalysisResultVersion)
-        .where(AnalysisResultVersion.is_active.is_(True))
-        .order_by(AnalysisResultVersion.id.desc())
+        .join(FrameResult, FrameResult.analysis_result_version_id == AnalysisResultVersion.id)
+        .where(
+            AnalysisResultVersion.is_active.is_(True),
+            FrameResult.camera_id == camera_id,
+            FrameResult.source_timestamp_ms.is_not(None),
+        )
+        .group_by(AnalysisResultVersion.id)
+        .order_by(desc(AnalysisResultVersion.created_at), desc(AnalysisResultVersion.id))
         .limit(1)
     )
     if version is None:
@@ -205,7 +223,8 @@ def meta() -> dict[str, object]:
             "overview",
             "realtime",
             "history",
-            "algorithm-lab",
+            "events",
+            "statistics",
             "devices",
             "system",
         ],
@@ -255,12 +274,16 @@ async def get_demo_video(
 
 @system_router.get("/system/users")
 def list_users(
-    _: User = Depends(require_permission("users:manage")),
+    current_user: User = Depends(get_current_user),
     db: DbSession = Depends(get_db),
 ) -> list[dict]:
-    users = db.scalars(
-        select(User).options(selectinload(User.roles)).order_by(asc(User.id))
-    ).all()
+    current_permissions = set(collect_permissions(current_user))
+    if "users:manage" in current_permissions:
+        users = db.scalars(
+            select(User).options(selectinload(User.roles)).order_by(asc(User.id))
+        ).all()
+    else:
+        users = [current_user]
     return [
         {
             "id": u.id,
@@ -274,11 +297,119 @@ def list_users(
     ]
 
 
+@system_router.post("/system/users", status_code=status.HTTP_201_CREATED)
+def create_user(
+    payload: SystemUserCreate,
+    current_user: User = Depends(get_current_user),
+    db: DbSession = Depends(get_db),
+) -> dict:
+    email = payload.email.lower()
+    existing = db.scalar(select(User).where(User.email == email))
+    if existing is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="用户已存在")
+    if payload.role_slugs and payload.permission_slugs:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请选择角色授权或自定义权限，不要同时选择",
+        )
+
+    creator_permissions = set(collect_permissions(current_user))
+    roles = []
+    for slug in payload.role_slugs:
+        role = db.scalar(
+            select(Role)
+            .options(selectinload(Role.permissions))
+            .where(Role.slug == slug)
+        )
+        if role is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"角色 {slug} 不存在")
+        role_permissions = {permission.slug for permission in role.permissions}
+        if not role_permissions.issubset(creator_permissions):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"角色 {slug} 超出当前账号权限")
+        roles.append(role)
+
+    requested_permissions = sorted(set(payload.permission_slugs))
+    permissions: list[Permission] = []
+    if requested_permissions:
+        if not set(requested_permissions).issubset(creator_permissions):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="自定义权限超出当前账号权限")
+        permissions = db.scalars(
+            select(Permission).where(Permission.slug.in_(requested_permissions))
+        ).all()
+        found_slugs = {permission.slug for permission in permissions}
+        missing = [slug for slug in requested_permissions if slug not in found_slugs]
+        if missing:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"权限 {missing[0]} 不存在")
+
+    if not roles and not permissions:
+        default_role = db.scalar(
+            select(Role)
+            .options(selectinload(Role.permissions))
+            .where(Role.slug == "monitoring_operator")
+        )
+        if default_role is not None and {
+            permission.slug for permission in default_role.permissions
+        }.issubset(creator_permissions):
+            roles.append(default_role)
+        elif default_role is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="请选择当前账号可分配的角色或权限",
+            )
+
+    user = User(
+        email=email,
+        display_name=payload.display_name.strip(),
+        password_hash=hash_password(payload.password),
+        is_active=payload.is_active,
+    )
+    db.add(user)
+    db.flush()
+
+    if permissions:
+        digest = hashlib.sha1(email.encode("utf-8")).hexdigest()[:10]
+        custom_role = Role(
+            slug=f"custom_user_{user.id}_{digest}",
+            name=f"自定义权限用户 {user.id}",
+            description=f"{email} 的自定义权限",
+        )
+        custom_role.permissions = permissions
+        db.add(custom_role)
+        db.flush()
+        roles.append(custom_role)
+
+    user.roles = roles
+    db.add(
+        AuditLog(
+            actor_user_id=current_user.id,
+            action="user.create",
+            resource_type="user",
+            resource_id=str(user.id),
+            details={
+                "email": email,
+                "roles": [role.slug for role in roles],
+                "custom_permissions": requested_permissions,
+            },
+        )
+    )
+    db.commit()
+    db.refresh(user)
+    return {
+        "id": user.id,
+        "email": user.email,
+        "display_name": user.display_name,
+        "is_active": user.is_active,
+        "roles": [role.slug for role in user.roles],
+        "created_at": user.created_at.isoformat() if user.created_at else None,
+    }
+
+
 @system_router.get("/system/roles")
 def list_roles(
-    _: User = Depends(require_permission("system:view")),
+    current_user: User = Depends(get_current_user),
     db: DbSession = Depends(get_db),
 ) -> list[dict]:
+    current_permissions = set(collect_permissions(current_user))
     roles = db.scalars(
         select(Role).options(selectinload(Role.permissions)).order_by(asc(Role.id))
     ).all()
@@ -291,15 +422,21 @@ def list_roles(
             "permissions": sorted(p.slug for p in r.permissions),
         }
         for r in roles
+        if {permission.slug for permission in r.permissions}.issubset(current_permissions)
     ]
 
 
 @system_router.get("/system/permissions")
 def list_permissions(
-    _: User = Depends(require_permission("system:view")),
+    current_user: User = Depends(get_current_user),
     db: DbSession = Depends(get_db),
 ) -> list[dict]:
-    perms = db.scalars(select(Permission).order_by(asc(Permission.slug))).all()
+    current_permissions = set(collect_permissions(current_user))
+    perms = db.scalars(
+        select(Permission)
+        .where(Permission.slug.in_(current_permissions))
+        .order_by(asc(Permission.slug))
+    ).all()
     return [{"id": p.id, "slug": p.slug, "description": p.description} for p in perms]
 
 

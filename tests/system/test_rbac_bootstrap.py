@@ -46,16 +46,19 @@ def test_seed_rbac_creates_roles_permissions_and_admin(
 
     assert summary == {
         "created_admin": True,
-        "role_count": 3,
-        "roles": ["analyst", "monitoring_operator", "system_admin"],
+        "role_count": 2,
+        "roles": ["monitoring_operator", "system_admin"],
         "sections": [
-            "algorithm-lab",
             "devices",
+            "events",
             "history",
             "overview",
             "realtime",
+            "statistics",
             "system",
         ],
+        "retired_permissions": [],
+        "retired_roles": [],
     }
 
     with SessionLocal() as session:
@@ -71,7 +74,11 @@ def test_seed_rbac_creates_roles_permissions_and_admin(
         assert {permission.slug for permission in roles_by_slug["monitoring_operator"].permissions} == ROLE_PERMISSION_MAP[
             "monitoring_operator"
         ]
-        assert {permission.slug for permission in roles_by_slug["analyst"].permissions} == ROLE_PERMISSION_MAP["analyst"]
+        assert roles_by_slug["system_admin"].name == "系统管理员"
+        assert roles_by_slug["monitoring_operator"].name == "监控操作员"
+        assert {permission.slug for permission in permissions}.isdisjoint(
+            {"algorithm_lab:view", "analysis_jobs:manage"}
+        )
         assert admin is not None
         assert admin.display_name == "Phase 2 Admin"
         assert admin.is_active is True
@@ -96,6 +103,8 @@ def test_seed_rbac_is_idempotent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     assert second["created_admin"] is False
     assert first["role_count"] == second["role_count"] == len(ROLE_PERMISSION_MAP)
     assert first["roles"] == second["roles"] == sorted(ROLE_PERMISSION_MAP)
+    assert first["retired_roles"] == second["retired_roles"] == []
+    assert first["retired_permissions"] == second["retired_permissions"] == []
 
     with SessionLocal() as session:
         assert session.scalar(select(func.count()).select_from(Role)) == len(ROLE_PERMISSION_MAP)
@@ -104,6 +113,51 @@ def test_seed_rbac_is_idempotent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
         assert admin is not None
         assert [role.slug for role in admin.roles] == ["system_admin"]
+
+
+def test_seed_rbac_removes_retired_analyst_role_and_algorithm_permissions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase2_retired_seed.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_EMAIL", "admin@citymot.io")
+    monkeypatch.setenv("CITYMOT_BOOTSTRAP_ADMIN_PASSWORD", "super-secret-pass")
+
+    command.upgrade(build_alembic_config(), "head")
+    configure_session_local(database_url)
+
+    with SessionLocal() as session:
+        old_permission = Permission(slug="algorithm_lab:view", description="algorithm lab view")
+        old_job_permission = Permission(slug="analysis_jobs:manage", description="analysis jobs manage")
+        old_role = Role(
+            slug="analyst",
+            name="Analyst",
+            description="Legacy analyst role",
+            permissions=[old_permission, old_job_permission],
+        )
+        old_user = User(
+            email="analyst@citymot.io",
+            display_name="Research Analyst",
+            password_hash="not-used",
+            is_active=True,
+            roles=[old_role],
+        )
+        session.add(old_user)
+        session.commit()
+
+    summary = seed_rbac()
+
+    assert summary["retired_roles"] == ["analyst"]
+    assert summary["retired_permissions"] == ["algorithm_lab:view", "analysis_jobs:manage"]
+
+    with SessionLocal() as session:
+        assert session.scalar(select(Role).where(Role.slug == "analyst")) is None
+        assert session.scalar(select(Permission).where(Permission.slug == "algorithm_lab:view")) is None
+        assert session.scalar(select(Permission).where(Permission.slug == "analysis_jobs:manage")) is None
+        old_user = session.scalar(select(User).where(User.email == "analyst@citymot.io"))
+
+        assert old_user is not None
+        assert old_user.roles == []
 
 
 def test_seed_rbac_reseeds_bootstrap_admin_password_from_settings(

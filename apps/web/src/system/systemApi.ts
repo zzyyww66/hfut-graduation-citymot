@@ -33,8 +33,25 @@ export type SystemAuditLog = {
   created_at: string | null;
 };
 
+export type SystemUserCreate = {
+  email: string;
+  display_name: string;
+  password: string;
+  role_slugs: string[];
+  permission_slugs: string[];
+  is_active: boolean;
+};
+
 export function listUsers(accessToken: string) {
   return apiRequest<SystemUser[]>("/system/users", { accessToken });
+}
+
+export function createUser(accessToken: string, payload: SystemUserCreate) {
+  return apiRequest<SystemUser>("/system/users", {
+    accessToken,
+    body: payload,
+    method: "POST",
+  });
 }
 
 export function listRoles(accessToken: string) {
