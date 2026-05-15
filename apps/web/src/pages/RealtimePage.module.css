@@ -31,18 +31,6 @@
   .stage { order: 1; }
 }
 
-/* ── Health indicator dots (reused by strip tiles) ─────── */
-.iconHealthDot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--c-text-4);
-}
-
-.iconHealthDot[data-tone="on"]   { background: var(--c-success); }
-.iconHealthDot[data-tone="warn"] { background: var(--c-warning); }
-.iconHealthDot[data-tone="error"]{ background: var(--c-danger); }
-
 /* ── Primary stage (center) ────────────────────────────── */
 .stage {
   display: grid;
@@ -79,13 +67,6 @@
   display: inline-flex;
   align-items: center;
   gap: var(--sp-2);
-}
-
-.stageHeaderActions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: auto;
 }
 
 /* Video surface + overlay */
@@ -220,45 +201,10 @@
   object-fit: cover;
 }
 
-.stripOverlay {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-
-.stripAlert {
-  position: absolute;
-  bottom: 4px;
-  left: 4px;
-  min-width: 16px;
-  height: 14px;
-  padding: 0 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--c-danger);
-  color: var(--c-text-inverse);
-  font-size: 10px;
-  font-weight: var(--fw-semibold);
-  border-radius: var(--rd-pill);
-}
-
-.stripHealth {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  display: inline-flex;
-  gap: 3px;
-  padding: 2px 4px;
-  border-radius: var(--rd-pill);
-  background: rgba(15, 23, 42, 0.55);
-  backdrop-filter: blur(4px);
-}
-
 /* ── Right column: event feed ──────────────────────────── */
 .feed {
   display: grid;
-  grid-template-rows: auto auto auto 1fr;
+  grid-template-rows: auto auto 1fr;
   gap: var(--sp-3);
   padding: var(--sp-3);
   background: var(--c-bg-elev-1);
@@ -278,19 +224,6 @@
   font-size: var(--fs-sm);
   font-weight: var(--fw-semibold);
   color: var(--c-text-1);
-}
-
-.feedKbd {
-  display: inline-flex;
-  gap: 4px;
-  font-size: 10px;
-  color: var(--c-text-3);
-  flex-wrap: wrap;
-}
-
-.feedTimeline {
-  height: 56px;
-  padding: 0;
 }
 
 .feedList {
@@ -371,52 +304,6 @@
   min-height: 320px;
   display: grid;
   place-items: center;
-}
-
-/* utility */
-.srOnly {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  border: 0;
-}
-
-.iconBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--rd-sm);
-  border: 1px solid var(--c-border);
-  background: var(--c-bg-elev-1);
-  color: var(--c-text-2);
-  cursor: pointer;
-  transition: border-color var(--mo-fast) var(--mo-ease), color var(--mo-fast) var(--mo-ease);
-}
-
-.iconBtn:hover {
-  border-color: var(--c-border-strong);
-  color: var(--c-text-1);
-}
-
-.iconBtn[data-active="true"] {
-  border-color: var(--c-primary);
-  color: var(--c-primary);
-}
-
-.iconBtn:focus-visible {
-  outline: none;
-  box-shadow: var(--sh-focus);
-}
-
-.iconBtnRow {
-  display: inline-flex;
-  gap: 4px;
 }
 
 .alertBanner {

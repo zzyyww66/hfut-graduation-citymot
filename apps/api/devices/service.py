@@ -1,12 +1,14 @@
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from apps.api.analysis.binding_service import resolve_stream_analysis_binding
+from apps.api.db.models import FrameResult, RecordingSegment, TrackEvent, TrackObservation
 from apps.api.db.models.devices import Camera, EdgeNode, StreamSession
 from apps.api.devices.schemas import CameraCreate, CameraUpdate, EdgeNodeCreate, EdgeNodeUpdate, StreamSessionRead
 
 CAMERA_SOURCE_FIELDS = frozenset({"edge_node_id", "source_type", "source_uri"})
+DEMO_HIDDEN_CAMERA_CONFIG_KEY = "demo_hidden_camera"
 
 
 class DeviceNotFoundError(ValueError):
@@ -124,13 +126,130 @@ def delete_edge_node(db: Session, edge_node_id: int) -> None:
     db.commit()
 
 
-def list_cameras(db: Session) -> list[Camera]:
-    return list(db.scalars(select(Camera).order_by(Camera.name.asc(), Camera.id.asc())))
+def is_demo_hidden_camera(camera: Camera) -> bool:
+    config = camera.config
+    return isinstance(config, dict) and isinstance(config.get(DEMO_HIDDEN_CAMERA_CONFIG_KEY), dict)
+
+
+def _demo_hidden_config(camera: Camera) -> dict[str, object] | None:
+    config = camera.config
+    if not isinstance(config, dict):
+        return None
+    hidden_config = config.get(DEMO_HIDDEN_CAMERA_CONFIG_KEY)
+    return hidden_config if isinstance(hidden_config, dict) else None
+
+
+def _camera_config_without_demo_hidden_marker(camera: Camera) -> dict[str, object] | None:
+    config = dict(camera.config or {})
+    config.pop(DEMO_HIDDEN_CAMERA_CONFIG_KEY, None)
+    return config or None
+
+
+def _demo_restore_source_slug(payload: CameraCreate) -> str | None:
+    if payload.source_type != "simulated_edge":
+        return None
+    source_slug = payload.source_uri.strip().strip("/")
+    if not source_slug or "/" in source_slug or "\\" in source_slug:
+        return None
+    return source_slug
+
+
+def _hidden_camera_sort_key(db: Session, camera: Camera) -> tuple[int, str, int]:
+    hidden_config = _demo_hidden_config(camera) or {}
+    return (
+        _camera_restore_payload_score(db, camera),
+        str(hidden_config.get("hidden_at") or ""),
+        int(camera.id or 0),
+    )
+
+
+def _camera_restore_payload_score(db: Session, camera: Camera) -> int:
+    stream_session_count = int(
+        db.scalar(select(func.count(StreamSession.id)).where(StreamSession.camera_id == camera.id)) or 0
+    )
+    frame_count = int(
+        db.scalar(select(func.count(FrameResult.id)).where(FrameResult.camera_id == camera.id)) or 0
+    )
+    track_count = int(
+        db.scalar(
+            select(func.count(TrackObservation.frame_result_id))
+            .join(FrameResult, TrackObservation.frame_result_id == FrameResult.id)
+            .where(FrameResult.camera_id == camera.id)
+        )
+        or 0
+    )
+    event_count = int(
+        db.scalar(select(func.count(TrackEvent.id)).where(TrackEvent.camera_id == camera.id)) or 0
+    )
+    recording_count = int(
+        db.scalar(select(func.count(RecordingSegment.id)).where(RecordingSegment.camera_id == camera.id)) or 0
+    )
+    return (
+        recording_count * 1_000_000_000
+        + event_count * 1_000_000
+        + track_count * 1_000
+        + frame_count
+        + stream_session_count
+    )
+
+
+def _find_hidden_demo_camera_for_create(db: Session, payload: CameraCreate) -> Camera | None:
+    source_slug = _demo_restore_source_slug(payload)
+    if source_slug is None:
+        return None
+
+    cameras = list(db.scalars(select(Camera)))
+    candidates: list[Camera] = []
+    for camera in cameras:
+        hidden_config = _demo_hidden_config(camera)
+        if hidden_config is None:
+            continue
+        original_slug = hidden_config.get("original_slug")
+        if original_slug == source_slug or camera.source_uri == source_slug:
+            candidates.append(camera)
+
+    if not candidates:
+        return None
+    return sorted(candidates, key=lambda camera: _hidden_camera_sort_key(db, camera), reverse=True)[0]
+
+
+def _restore_hidden_demo_camera_for_create(
+    db: Session,
+    *,
+    camera: Camera,
+    payload: CameraCreate,
+) -> Camera:
+    camera.slug = payload.slug
+    camera.name = payload.name
+    camera.edge_node_id = payload.edge_node_id
+    camera.source_type = payload.source_type
+    camera.source_uri = payload.source_uri
+    camera.status = "idle"
+    camera.last_error = None
+    camera.config = _camera_config_without_demo_hidden_marker(camera)
+    db.add(camera)
+    _commit_or_raise_conflict(db, "Camera already exists")
+    db.refresh(camera)
+    return camera
+
+
+def list_cameras(db: Session, *, include_demo_hidden: bool = False) -> list[Camera]:
+    cameras = list(db.scalars(select(Camera).order_by(Camera.name.asc(), Camera.id.asc())))
+    if include_demo_hidden:
+        return cameras
+    return [camera for camera in cameras if not is_demo_hidden_camera(camera)]
 
 
 def create_camera(db: Session, payload: CameraCreate) -> Camera:
     _ensure_edge_node_exists(db, payload.edge_node_id)
     _raise_camera_conflict_if_needed(db, slug=payload.slug)
+    hidden_demo_camera = _find_hidden_demo_camera_for_create(db, payload)
+    if hidden_demo_camera is not None:
+        return _restore_hidden_demo_camera_for_create(
+            db,
+            camera=hidden_demo_camera,
+            payload=payload,
+        )
     camera = Camera(**payload.model_dump())
     db.add(camera)
     _commit_or_raise_conflict(db, "Camera already exists")

@@ -16,8 +16,10 @@
 #   2. Seed RBAC roles and bootstrap admin
 #   3. Start the backend (FastAPI on port 8000)
 #   4. Seed 14 demo cameras and start stream sessions
-#   5. Register demo recordings for the history page
-#   6. Start the frontend (Vite on port 5173)
+#   5. Hide demo-14 so it can be recreated from the frontend during presentation
+#   6. Register demo recordings for the history page
+#   7. Repair stale demo event/statistics rows from previous runs
+#   8. Start the frontend (Vite on port 5173)
 
 set -euo pipefail
 
@@ -99,8 +101,12 @@ fi
 
 # Kill existing processes on our ports
 log "Cleaning up existing processes..."
-lsof -ti:8000 2>/dev/null | xargs kill -9 2>/dev/null || true
-lsof -ti:5173 2>/dev/null | xargs kill -9 2>/dev/null || true
+for port in 8000 5173; do
+    port_pids="$(lsof -ti:"$port" 2>/dev/null || true)"
+    if [ -n "$port_pids" ]; then
+        kill -9 $port_pids 2>/dev/null || true
+    fi
+done
 sleep 1
 
 # Prepare runtime directories
@@ -163,11 +169,27 @@ done
 log "Seeding 14 demo cameras..."
 uv run python -m scripts.demo.seed_demo 2>&1
 
+if [ "${CITYMOT_HIDE_DEMO_14_ON_START:-1}" = "1" ]; then
+    uv run python -m scripts.demo.hide_demo_camera \
+        --api-timeout-seconds "${CITYMOT_DEMO_HIDE_API_TIMEOUT_SECONDS:-30}" \
+        hide demo-14 \
+        --force-db-stop >/dev/null
+else
+    warn "Keeping demo-14 visible because CITYMOT_HIDE_DEMO_14_ON_START=0."
+fi
+
 if [ "${CITYMOT_REGISTER_HISTORY_DEMO:-1}" = "1" ]; then
     log "Registering demo recordings for history playback..."
     uv run python -m scripts.demo.register_demo_recordings
 else
     warn "Skipping history recording registration because CITYMOT_REGISTER_HISTORY_DEMO=0."
+fi
+
+if [ "${CITYMOT_REPAIR_DEMO_EVENTS_ON_START:-1}" = "1" ]; then
+    log "Repairing stale demo event statistics..."
+    uv run python -m scripts.demo.repair_demo_events
+else
+    warn "Skipping demo event repair because CITYMOT_REPAIR_DEMO_EVENTS_ON_START=0."
 fi
 
 # Start frontend
@@ -188,12 +210,19 @@ for i in $(seq 1 15); do
     sleep 1
 done
 
+FRONTEND_URL="$(uv run python - <<'PY'
+from apps.api.settings import get_settings
+
+print(get_settings().ui_origin.rstrip("/"))
+PY
+)"
+
 echo ""
 log "========================================"
 log "  City MOT Demo is running!"
 log "========================================"
 log ""
-log "  Frontend:  http://localhost:5173"
+log "  Frontend:  $FRONTEND_URL"
 log "  Backend:   http://localhost:8000"
 log "  API Docs:  http://localhost:8000/docs"
 log ""
@@ -202,8 +231,8 @@ log ""
 log "  Backend log:  /tmp/citymot-backend.log"
 log "  Frontend log: /tmp/citymot-frontend.log"
 log ""
-log "  Realtime: http://localhost:5173/realtime"
-log "  History:  http://localhost:5173/history?camera_ids=1&camera_ids=2&camera_ids=3&primary_camera_id=1"
+log "  Realtime: $FRONTEND_URL/realtime"
+log "  History:  $FRONTEND_URL/history?camera_ids=1&camera_ids=2&camera_ids=3&primary_camera_id=1"
 log ""
 log "  Press Ctrl+C to stop."
 log "========================================"

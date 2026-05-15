@@ -124,6 +124,13 @@ uv run python -m scripts.demo.seed_demo
 uv run python -m scripts.demo.register_demo_recordings
 ```
 
+隐藏一路演示摄像头以便课堂上从前端重新创建同一 `slug`：
+
+```bash
+uv run python -m scripts.demo.hide_demo_camera hide demo-14
+uv run python -m scripts.demo.hide_demo_camera status demo-14
+```
+
 启动前端：
 
 ```bash

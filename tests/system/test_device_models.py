@@ -9,6 +9,8 @@ from sqlalchemy import create_engine, inspect, select
 from apps.api.db.base import Base
 from apps.api.db.models import Camera, CameraGroup, EdgeNode, StreamSession, camera_group_members
 from apps.api.db.session import SessionLocal, configure_session_local
+from apps.api.devices.schemas import CameraCreate
+from apps.api.devices.service import DEMO_HIDDEN_CAMERA_CONFIG_KEY, create_camera, list_cameras
 from apps.api.settings import Settings, get_settings
 
 
@@ -197,5 +199,126 @@ def test_phase_three_deleting_camera_removes_stream_sessions(
 
             assert session.scalar(select(Camera.id).where(Camera.slug == "cam-01")) is None
             assert session.scalar(select(StreamSession.id)) is None
+    finally:
+        engine.dispose()
+
+
+def test_list_cameras_filters_demo_hidden_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase3_hidden_camera.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    command.upgrade(build_alembic_config(), "head")
+
+    engine = configure_session_local(database_url)
+
+    try:
+        with SessionLocal() as session:
+            visible = Camera(
+                slug="demo-14",
+                name="Demo Camera 14",
+                source_type="simulated_edge",
+                source_uri="demo-14",
+            )
+            hidden = Camera(
+                slug="demo-14__hidden__2_20260504120000",
+                name="Demo Camera 14 (hidden)",
+                source_type="simulated_edge",
+                source_uri="demo-14",
+                config={
+                    DEMO_HIDDEN_CAMERA_CONFIG_KEY: {
+                        "original_slug": "demo-14",
+                        "hidden_at": "2026-05-04T12:00:00Z",
+                    }
+                },
+            )
+            session.add_all([visible, hidden])
+            session.commit()
+
+            assert [camera.slug for camera in list_cameras(session)] == ["demo-14"]
+            assert {
+                camera.slug for camera in list_cameras(session, include_demo_hidden=True)
+            } == {"demo-14", "demo-14__hidden__2_20260504120000"}
+    finally:
+        engine.dispose()
+
+
+def test_create_camera_restores_hidden_demo_camera(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database_url = f"sqlite+pysqlite:///{tmp_path / 'phase3_restore_hidden_camera.db'}"
+    monkeypatch.setenv("CITYMOT_DATABASE_URL", database_url)
+
+    command.upgrade(build_alembic_config(), "head")
+
+    engine = configure_session_local(database_url)
+
+    try:
+        with SessionLocal() as session:
+            edge_node = EdgeNode(slug="demo-node", name="Demo Node", node_type="simulated_edge")
+            shallow_hidden = Camera(
+                slug="demo-14__hidden__3_20260504130000",
+                name="Demo Camera 14 (shallow hidden)",
+                source_type="simulated_edge",
+                source_uri="demo-14",
+                status="stopped",
+                config={
+                    DEMO_HIDDEN_CAMERA_CONFIG_KEY: {
+                        "original_slug": "demo-14",
+                        "hidden_at": "2026-05-04T13:00:00Z",
+                    }
+                },
+            )
+            hidden = Camera(
+                slug="demo-14__hidden__2_20260504120000",
+                name="Demo Camera 14 (hidden)",
+                source_type="simulated_edge",
+                source_uri="demo-14",
+                status="stopped",
+                last_error="Hidden for demo reset.",
+                config={
+                    DEMO_HIDDEN_CAMERA_CONFIG_KEY: {
+                        "original_slug": "demo-14",
+                        "hidden_at": "2026-05-04T12:00:00Z",
+                    }
+                },
+            )
+            hidden.stream_sessions.append(
+                StreamSession(
+                    status="stopped",
+                    health_state="stopped",
+                    reconnect_backoff_seconds=5,
+                    normalized_source={"source_type": "simulated_edge"},
+                )
+            )
+            session.add_all([edge_node, shallow_hidden, hidden])
+            session.commit()
+            hidden_id = hidden.id
+            stream_session_ids = [stream_session.id for stream_session in hidden.stream_sessions]
+            edge_node_id = edge_node.id
+
+            restored = create_camera(
+                session,
+                CameraCreate(
+                    slug="teacher-demo-camera",
+                    name="课堂演示摄像头",
+                    edge_node_id=edge_node_id,
+                    source_type="simulated_edge",
+                    source_uri="demo-14",
+                ),
+            )
+
+            assert restored.id == hidden_id
+            assert restored.slug == "teacher-demo-camera"
+            assert restored.name == "课堂演示摄像头"
+            assert restored.edge_node_id == edge_node_id
+            assert restored.source_uri == "demo-14"
+            assert restored.status == "idle"
+            assert restored.last_error is None
+            assert restored.config is None
+            assert [stream_session.id for stream_session in restored.stream_sessions] == stream_session_ids
+            assert {camera.slug for camera in list_cameras(session)} == {"teacher-demo-camera"}
+            assert session.scalar(select(Camera.id).where(Camera.slug == "demo-14__hidden__2_20260504120000")) is None
     finally:
         engine.dispose()

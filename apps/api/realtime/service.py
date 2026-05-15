@@ -25,6 +25,7 @@ from apps.api.db.models import (
     RealtimeOperatorPreference,
     StreamSession,
 )
+from apps.api.events import BEHAVIOR_EVENT_TYPES, OPERATIONAL_EVENT_TYPES
 from apps.api.devices.runtime import get_ingestion_runtime_manager
 from apps.api.devices.service import list_active_stream_sessions, list_cameras
 from apps.api.recordings.service import get_camera_recording_status, list_camera_recording_statuses
@@ -669,6 +670,7 @@ def build_channel_summaries(
     }
 
     # Phase 9: batch query event counts per camera
+    from apps.api.db.models.events import RegionRule as _RegionRule
     from apps.api.db.models.events import TrackEvent as _TrackEvent
 
     camera_ids = [camera.id for camera in cameras]
@@ -676,13 +678,57 @@ def build_channel_summaries(
         cid: (0, None) for cid in camera_ids
     }
     if camera_ids:
+        auto_rule_rows = db.execute(
+            select(_RegionRule.camera_id, _RegionRule.id)
+            .where(
+                _RegionRule.camera_id.in_(camera_ids),
+                _RegionRule.name == "__behavior_auto__",
+            )
+        ).all()
+        auto_rule_ids_by_camera: dict[int, set[int]] = {}
+        for _cam_id, _rule_id in auto_rule_rows:
+            auto_rule_ids_by_camera.setdefault(int(_cam_id), set()).add(int(_rule_id))
+        config_rule_rows = db.scalars(
+            select(_RegionRule).where(_RegionRule.camera_id.in_(camera_ids))
+        ).all()
+        for _rule in config_rule_rows:
+            _config = _rule.config if isinstance(_rule.config, dict) else {}
+            if _config.get("auto_generated") is True:
+                auto_rule_ids_by_camera.setdefault(int(_rule.camera_id), set()).add(int(_rule.id))
+
+        event_filters = [
+            _TrackEvent.camera_id.in_(camera_ids),
+            _TrackEvent.event_type.in_(OPERATIONAL_EVENT_TYPES),
+        ]
+        auto_rule_ids = [
+            rule_id
+            for rule_ids in auto_rule_ids_by_camera.values()
+            for rule_id in rule_ids
+        ]
+        if auto_rule_ids:
+            event_filters.append(_TrackEvent.rule_id.not_in(auto_rule_ids))
+        active_session_ids = [
+            int(session.id)
+            for session in active_sessions_by_camera.values()
+            if session.id is not None
+        ]
+        if active_session_ids:
+            event_filters.append(_TrackEvent.stream_session_id.in_(active_session_ids))
+        active_result_version_ids = [
+            int(version_id)
+            for version_id in result_version_ids_by_camera.values()
+            if version_id is not None
+        ]
+        if active_result_version_ids:
+            event_filters.append(_TrackEvent.analysis_result_version_id.in_(active_result_version_ids))
+
         _event_rows = db.execute(
             select(
                 _TrackEvent.camera_id,
                 _TrackEvent.event_type,
                 func.count(_TrackEvent.id),
             )
-            .where(_TrackEvent.camera_id.in_(camera_ids))
+            .where(*event_filters)
             .group_by(_TrackEvent.camera_id, _TrackEvent.event_type)
         ).all()
         _breakdown_by_camera: dict[int, dict[str, int]] = {}
@@ -1583,6 +1629,8 @@ def _list_recent_result_events(
         for frame_row in frame_rows:
             raw_events = frame_row.raw_events or []
             for index, event in enumerate(raw_events):
+                if str(event.get("event_type", "")) in BEHAVIOR_EVENT_TYPES:
+                    continue
                 events.append(
                     RealtimeEventRead(
                         event_id=f"result-{frame_row.id}-{index}",

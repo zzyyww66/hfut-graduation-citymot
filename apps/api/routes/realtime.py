@@ -10,7 +10,8 @@ from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from apps.api.auth.dependencies import get_db, require_permission
-from apps.api.db.models import User
+from apps.api.bootstrap.camera_thumbnails import ensure_camera_thumbnail
+from apps.api.db.models import Camera, User
 from apps.api.realtime.event_hub import RealtimeEventSubscription, get_realtime_event_hub
 from apps.api.realtime.playlist_render import render_ticketed_playlist
 from apps.api.realtime.schemas import (
@@ -134,6 +135,29 @@ async def get_dashboard(
     user: User = Depends(require_permission("realtime:view")),
 ) -> RealtimeDashboardSnapshotRead:
     return await asyncio.to_thread(build_dashboard_snapshot, db, user.id)
+
+
+@router.get("/cameras/{camera_id}/thumbnail.jpg")
+async def get_realtime_camera_thumbnail(
+    camera_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_permission("realtime:view")),
+) -> FileResponse:
+    camera = db.get(Camera, camera_id)
+    if camera is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+
+    thumbnail_path = await asyncio.to_thread(ensure_camera_thumbnail, camera.slug)
+    if thumbnail_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Thumbnail for camera {camera.slug} is not available yet",
+        )
+    return FileResponse(
+        str(thumbnail_path),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @router.patch("/focus", response_model=RealtimeFocusStateRead)

@@ -3,8 +3,8 @@ import { Link } from "react-router-dom";
 import { Activity, AlertTriangle, Clock, Cpu, Timer, Users, Video } from "lucide-react";
 
 import { buildApiUrl } from "../lib/api";
-import { listCameras, listEdgeNodes, listStreamSessions } from "../devices/deviceApi";
-import type { Camera, EdgeNode, SessionStatus, StreamSession } from "../devices/types";
+import { getRealtimeDashboard } from "../realtime/realtimeApi";
+import type { RealtimeAnalysisState, RealtimeChannelSummary } from "../realtime/types";
 import { getCameraStatisticsSummary, getTrafficTrend, queryTrackEvents } from "../events/eventsApi";
 import type { CameraStatisticsSummary, StatisticsSnapshot } from "../events/types";
 import {
@@ -19,6 +19,13 @@ import styles from "./OverviewPage.module.css";
 type OverviewPageProps = { accessToken: string };
 type TrafficTone = "on" | "off" | "warn" | "error";
 type StatusTone = "success" | "warning" | "danger" | "muted";
+type OverviewCamera = {
+  id: number;
+  slug: string;
+  name: string;
+  streamStatus: RealtimeChannelSummary["stream_status"];
+  analysisState: RealtimeAnalysisState;
+};
 
 const HOURS_24 = 24;
 
@@ -60,21 +67,21 @@ function averageDwell(summaries: CameraStatisticsSummary[]): number | null {
   return valid.reduce((a, s) => a + (s.avg_dwell_seconds ?? 0), 0) / valid.length;
 }
 
-function sessionTone(status: SessionStatus): TrafficTone {
+function sessionTone(status: string): TrafficTone {
   if (status === "running") return "on";
   if (status === "starting" || status === "degraded") return "warn";
   if (status === "failed") return "error";
   return "off";
 }
 
-function analysisTone(state: StreamSession["analysis_state"]): TrafficTone {
+function analysisTone(state: RealtimeAnalysisState): TrafficTone {
   if (state === "ready_with_overlay") return "on";
   if (state === "starting_analysis") return "warn";
   if (state === "video_only_degraded") return "error";
   return "off";
 }
 
-const STATUS_BADGE: Record<SessionStatus | "idle", { tone: StatusTone; label: string }> = {
+const STATUS_BADGE: Record<string, { tone: StatusTone; label: string }> = {
   running: { tone: "success", label: "运行" },
   starting: { tone: "warning", label: "启动" },
   degraded: { tone: "warning", label: "降级" },
@@ -82,11 +89,6 @@ const STATUS_BADGE: Record<SessionStatus | "idle", { tone: StatusTone; label: st
   stopped: { tone: "muted", label: "停止" },
   idle: { tone: "muted", label: "空闲" },
 };
-
-function latestSessionFor(cam: Camera, list: StreamSession[]): StreamSession | null {
-  return list.filter((s) => s.camera_id === cam.id)
-    .sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime())[0] ?? null;
-}
 
 function formatDwellValue(sec: number | null): string {
   if (sec == null) return "—";
@@ -98,9 +100,7 @@ function formatDwellUnit(sec: number | null): string {
 }
 
 export function OverviewPage({ accessToken }: OverviewPageProps) {
-  const [cameras, setCameras] = useState<Camera[]>([]);
-  const [nodes, setNodes] = useState<EdgeNode[]>([]);
-  const [sessions, setSessions] = useState<StreamSession[]>([]);
+  const [cameras, setCameras] = useState<OverviewCamera[]>([]);
   const [trendValues, setTrendValues] = useState<number[]>([]);
   const [trendAxis, setTrendAxis] = useState<string[]>([]);
   const [eventsTotal, setEventsTotal] = useState<number | null>(null);
@@ -114,13 +114,16 @@ export function OverviewPage({ accessToken }: OverviewPageProps) {
       setLoading(true);
       setError(null);
       try {
-        const [camList, nodeList, sessionList] = await Promise.all([
-          listCameras({ accessToken }),
-          listEdgeNodes({ accessToken }),
-          listStreamSessions({ accessToken }),
-        ]);
+        const dashboard = await getRealtimeDashboard(accessToken);
+        const camList: OverviewCamera[] = dashboard.channels.map((channel) => ({
+          id: channel.camera_id,
+          slug: channel.camera_slug,
+          name: channel.display_name,
+          streamStatus: channel.stream_status,
+          analysisState: channel.analysis_state,
+        }));
         if (cancelled) return;
-        setCameras(camList); setNodes(nodeList); setSessions(sessionList);
+        setCameras(camList);
         const end = new Date();
         const start = hoursAgoIso(HOURS_24);
         const endIso = end.toISOString();
@@ -157,14 +160,21 @@ export function OverviewPage({ accessToken }: OverviewPageProps) {
   }, [accessToken]);
 
   const sessionBuckets = useMemo(() => {
-    const s: Record<SessionStatus, number> = {
+    const s: Record<string, number> = {
       running: 0, starting: 0, degraded: 0, stopped: 0, failed: 0, idle: 0,
     };
-    for (const x of sessions) s[x.status] = (s[x.status] ?? 0) + 1;
+    for (const camera of cameras) {
+      if (!camera.streamStatus) {
+        s.idle += 1;
+      } else {
+        s[camera.streamStatus] = (s[camera.streamStatus] ?? 0) + 1;
+      }
+    }
     return s;
-  }, [sessions]);
+  }, [cameras]);
 
   const activeStreams = sessionBuckets.running + sessionBuckets.starting;
+  const visibleCameraCount = cameras.length;
 
   const sessionSegments = useMemo(() => [
     { key: "running", value: sessionBuckets.running, tone: "ok" as const, label: "运行" },
@@ -214,7 +224,7 @@ export function OverviewPage({ accessToken }: OverviewPageProps) {
           <div className={styles.cardHead}>
             <div className={styles.cardHeadMeta}>
               <h2 className={styles.cardHeadTitle}>流会话健康</h2>
-              <span className={styles.cardHeadHint}>共 {sessions.length} 条会话</span>
+              <span className={styles.cardHeadHint}>共 {visibleCameraCount} 路摄像头</span>
             </div>
             <div className={styles.legend}>
               <LegendItem tone="success" label="运行" value={sessionBuckets.running} />
@@ -224,9 +234,9 @@ export function OverviewPage({ accessToken }: OverviewPageProps) {
               <LegendItem tone="muted" label="停止" value={sessionBuckets.stopped + sessionBuckets.idle} />
             </div>
           </div>
-          {loading && sessions.length === 0
+          {loading && visibleCameraCount === 0
             ? <Skeleton height={10} radius={6} />
-            : <HealthBar segments={sessionSegments} total={Math.max(sessions.length, 1)} />}
+            : <HealthBar segments={sessionSegments} total={Math.max(visibleCameraCount, 1)} />}
         </CardBody>
       </Card>
 
@@ -235,11 +245,11 @@ export function OverviewPage({ accessToken }: OverviewPageProps) {
           value={cameras.length} unit="台"
           footer={<span className={styles.metricFoot}>已注册设备</span>} />
         <MetricCard label="活跃流" icon={<Activity size={14} strokeWidth={1.8} />}
-          value={activeStreams} unit={`/ ${sessions.length}`}
+          value={activeStreams} unit={`/ ${visibleCameraCount}`}
           footer={<span className={styles.metricFoot}>运行 + 启动中</span>} />
-        <MetricCard label="边缘节点" icon={<Cpu size={14} strokeWidth={1.8} />}
-          value={nodes.length} unit="个"
-          footer={<span className={styles.metricFoot}>在册节点</span>} />
+        <MetricCard label="监控通道" icon={<Cpu size={14} strokeWidth={1.8} />}
+          value={visibleCameraCount} unit="路"
+          footer={<span className={styles.metricFoot}>总览可见通道</span>} />
         <MetricCard label="24h 事件" icon={<Users size={14} strokeWidth={1.8} />}
           value={eventsTotal ?? (loading ? "—" : 0)}
           spark={trendValues.length > 0 ? trendValues : undefined}
@@ -280,9 +290,8 @@ export function OverviewPage({ accessToken }: OverviewPageProps) {
               {cameras.map((cam) => (
                 <CameraTile
                   key={cam.id}
-                  camera={cam}
-                  session={latestSessionFor(cam, sessions)}
                   accessToken={accessToken}
+                  camera={cam}
                 />
               ))}
             </div>
@@ -328,28 +337,23 @@ function LegendItem({ tone, label, value }: { tone: StatusTone; label: string; v
 }
 
 function CameraTile({
-  camera,
-  session,
   accessToken,
+  camera,
 }: {
-  camera: Camera;
-  session: StreamSession | null;
   accessToken: string;
+  camera: OverviewCamera;
 }) {
-  const stream = session ? sessionTone(session.status) : "off";
-  const analysis = session ? analysisTone(session.analysis_state) : "off";
-  const badge = STATUS_BADGE[session?.status ?? "idle"];
+  const stream = sessionTone(camera.streamStatus);
+  const analysis = analysisTone(camera.analysisState);
+  const badge = STATUS_BADGE[camera.streamStatus] ?? STATUS_BADGE.idle;
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!accessToken) {
-      return;
-    }
     let cancelled = false;
     let objectUrl: string | null = null;
     (async () => {
       try {
-        const url = await buildApiUrl(`/devices/cameras/${camera.id}/thumbnail.jpg`);
+        const url = await buildApiUrl(`/realtime/cameras/${camera.id}/thumbnail.jpg`);
         const res = await fetch(url, {
           headers: { Authorization: `Bearer ${accessToken}` },
         });

@@ -1,23 +1,11 @@
 import {
-  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
-import {
-  Expand,
-  Lock,
-  Pause,
-  Play,
-  Repeat,
-  Square,
-  Target,
-  Video,
-  Volume2,
-  VolumeX,
-} from "lucide-react";
+import { Video } from "lucide-react";
 
 import { HlsVideo } from "../realtime/HlsVideo";
 import type { HlsPlaybackState } from "../realtime/HlsVideo";
@@ -27,8 +15,6 @@ import { useRealtimeOverlayStore } from "../realtime/useRealtimeOverlayStore";
 import type {
   RealtimeAnalysisState,
   RealtimeChannelSummary,
-  RealtimeEvent,
-  RealtimeFocusState,
   RealtimeMediaDescriptor,
   RealtimeOverlay,
   RealtimePublicationPolicy,
@@ -39,16 +25,14 @@ import {
   Donut,
   EmptyState,
   EventTypeChip,
-  FocusModePill,
   HealthTrafficLight,
-  KbdHint,
   PageHeader,
   PolicyShield,
   RelativeTime,
   StatusDot,
   Tooltip,
+  getEventTypeMeta,
 } from "../ui";
-import { EChart } from "../ui/chart/EChart";
 
 import styles from "./RealtimePage.module.css";
 
@@ -72,14 +56,6 @@ export const REALTIME_POLICY_LABELS = {
   bounded_grid: "有界网格",
   focus_only: "仅聚焦",
 };
-
-// ---------------------------------------------------------------
-// Key assignments for 14 channels + modal shortcuts.
-// ---------------------------------------------------------------
-const CHANNEL_HOTKEYS = [
-  "1", "2", "3", "4", "5", "6", "7", "8", "9",
-  "0", "Q", "W", "E", "R",
-];
 
 const TILE_CAMERA_DOT_PALETTE = [
   "var(--c-chart-1)",
@@ -143,19 +119,6 @@ function mapAnalysisStateToSeg(state: RealtimeAnalysisState | null | undefined) 
   if (state === "starting_analysis") return "warn" as const;
   if (state === "video_only_degraded") return "error" as const;
   return "off" as const;
-}
-
-function mapFocusMode(focus: RealtimeFocusState | null | undefined) {
-  switch (focus?.mode) {
-    case "manual_locked":
-      return "manual_locked" as const;
-    case "manual_with_auto_follow":
-      return "manual_follow" as const;
-    case "auto_follow":
-      return "auto" as const;
-    default:
-      return "syncing" as const;
-  }
 }
 
 function mapPolicy(policy: RealtimePublicationPolicy | null | undefined) {
@@ -266,49 +229,52 @@ function pickOverlayFrame(
   return getLatestFrame(overlay);
 }
 
-function isManualLockActive(focus: RealtimeFocusState | null | undefined) {
-  return focus?.mode === "manual_locked" && focus.locked_camera_id !== null;
-}
-
 // ---------------------------------------------------------------
 // Demo overlays hook (kept for legacy demo dataset endpoint)
 // ---------------------------------------------------------------
 function useDemoOverlays(
   accessToken: string,
+  activeCameraId: number | null,
   channels: RealtimeChannelSummary[],
 ) {
   const [overlays, setOverlays] = useState<Record<number, RealtimeOverlay>>({});
   const fetched = useRef<Set<number>>(new Set());
 
   useEffect(() => {
-    const ids = channels
-      .filter((c) => c.video_url !== null)
-      .map((c) => c.camera_id);
-    for (const id of ids) {
-      if (fetched.current.has(id)) continue;
-      fetched.current.add(id);
-      try {
-        fetch(
-          `/api/v1/demo/cameras/${id}/overlay?source_ms_start=0&source_ms_end=999999`,
-          {
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              Accept: "application/json",
-            },
-          },
-        )
-          .then((r) => (r.ok ? r.json() : null))
-          .then((ov: RealtimeOverlay | null) => {
-            if (ov && ov.frames) {
-              setOverlays((prev) => ({ ...prev, [id]: ov }));
-            }
-          })
-          .catch(() => {});
-      } catch {
-        // ignore
-      }
+    if (activeCameraId === null || fetched.current.has(activeCameraId)) {
+      return;
     }
-  }, [accessToken, channels]);
+
+    const activeChannel = channels.find(
+      (channel) => channel.camera_id === activeCameraId,
+    );
+
+    if (activeChannel?.video_url == null) {
+      return;
+    }
+
+    fetched.current.add(activeCameraId);
+    try {
+      fetch(
+        `/api/v1/demo/cameras/${activeCameraId}/overlay?source_ms_start=0&source_ms_end=999999`,
+        {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: "application/json",
+          },
+        },
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((ov: RealtimeOverlay | null) => {
+          if (ov && ov.frames) {
+            setOverlays((prev) => ({ ...prev, [activeCameraId]: ov }));
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // ignore
+    }
+  }, [accessToken, activeCameraId, channels]);
 
   return overlays;
 }
@@ -338,9 +304,9 @@ function DirectMp4Video({
 
   useEffect(() => {
     const v = videoRef.current;
-    if (!v || !src) return;
+    if (!v || !src || !onPlaybackStateChange) return;
     const emit = () => {
-      onPlaybackStateChange?.({
+      onPlaybackStateChange({
         currentTimeSeconds: v.currentTime,
         durationSeconds:
           Number.isFinite(v.duration) && v.duration > 0 ? v.duration : null,
@@ -397,18 +363,28 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   const publicationPolicy = dashboard?.publication_policy ?? null;
 
   const liveCameraIds = useMemo(() => {
-    return [
-      ...new Set(
-        (dashboard?.media ?? [])
-          .filter((m) => m.status === "ready")
-          .map((m) => m.camera_id),
-      ),
-    ];
-  }, [dashboard?.media]);
+    if (activeCameraId === null) {
+      return [];
+    }
+
+    const activeChannelHasDirectVideo = channels.some(
+      (channel) =>
+        channel.camera_id === activeCameraId && channel.video_url !== null,
+    );
+
+    if (activeChannelHasDirectVideo) {
+      return [];
+    }
+
+    const hasReadyActiveMedia = (dashboard?.media ?? []).some(
+      (media) => media.camera_id === activeCameraId && media.status === "ready",
+    );
+
+    return hasReadyActiveMedia ? [activeCameraId] : [];
+  }, [activeCameraId, channels, dashboard?.media]);
 
   const {
     overlayErrorsByCameraId,
-    overlayLoadingByCameraId,
     overlaysByCameraId: realtimeOverlaysByCameraId,
   } = useRealtimeOverlayStore({
     accessToken,
@@ -417,162 +393,70 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     overlayUpdateSignal,
   });
 
-  const demoOverlaysByCameraId = useDemoOverlays(accessToken, channels);
+  const demoOverlaysByCameraId = useDemoOverlays(
+    accessToken,
+    activeCameraId,
+    channels,
+  );
   const overlaysByCameraId = useMemo(
-    () => ({ ...demoOverlaysByCameraId, ...realtimeOverlaysByCameraId }),
+    () => ({ ...realtimeOverlaysByCameraId, ...demoOverlaysByCameraId }),
     [demoOverlaysByCameraId, realtimeOverlaysByCameraId],
   );
 
   const [playbackStateByCameraId, setPlaybackStateByCameraId] = useState<
     Record<number, HlsPlaybackState | null>
   >({});
-  const [isEventDrawerOpen, setIsEventDrawerOpen] = useState(false);
-  const [isOverlayVisible, setIsOverlayVisible] = useState(true);
-  const [isPaused, setIsPaused] = useState(false);
-  const [isMuted, setIsMuted] = useState(true);
-  const [showOverlayDebug, setShowOverlayDebug] = useState(false);
-  const [highlightedTrackId, setHighlightedTrackId] = useState<number | null>(
-    null,
-  );
   const [focusedEventId, setFocusedEventId] = useState<string | null>(null);
   const [mediaFailures, setMediaFailures] = useState<Record<string, true>>({});
-  const surfaceRef = useRef<HTMLDivElement>(null);
 
-  const handlePlaybackStateChange = useCallback(
-    (cameraId: number, state: HlsPlaybackState | null) => {
-      setPlaybackStateByCameraId((prev) => {
-        const existing = prev[cameraId] ?? null;
-        if (
-          existing?.currentTimeSeconds === state?.currentTimeSeconds &&
-          existing?.durationSeconds === state?.durationSeconds
-        ) {
-          return prev;
-        }
-        return { ...prev, [cameraId]: state };
-      });
-    },
-    [],
-  );
-
-  const handlePromoteCamera = useCallback(
-    (cameraId: number) => {
-      void submitFocusUpdate({
-        auto_follow_enabled: true,
-        camera_id: cameraId,
-        mode: "manual_with_auto_follow",
-      });
-    },
-    [submitFocusUpdate],
-  );
-
-  const handleLockMainChannel = useCallback(() => {
-    if (activeCameraId === null) return;
-    void submitFocusUpdate({
-      auto_follow_enabled: false,
-      camera_id: activeCameraId,
-      mode: "manual_locked",
+  const handlePlaybackStateChange = (
+    cameraId: number,
+    state: HlsPlaybackState | null,
+  ) => {
+    setPlaybackStateByCameraId((prev) => {
+      const existing = prev[cameraId] ?? null;
+      if (
+        existing?.currentTimeSeconds === state?.currentTimeSeconds &&
+        existing?.durationSeconds === state?.durationSeconds
+      ) {
+        return prev;
+      }
+      return { ...prev, [cameraId]: state };
     });
-  }, [activeCameraId, submitFocusUpdate]);
+  };
 
-  const handleResumeAutoFollow = useCallback(() => {
-    if (activeCameraId === null) return;
+  const handlePromoteCamera = (cameraId: number) => {
     void submitFocusUpdate({
       auto_follow_enabled: true,
-      mode: "auto_follow",
-    });
-  }, [activeCameraId, submitFocusUpdate]);
-
-  const handleManualFollow = useCallback(() => {
-    if (activeCameraId === null) return;
-    void submitFocusUpdate({
-      auto_follow_enabled: true,
-      camera_id: activeCameraId,
+      camera_id: cameraId,
       mode: "manual_with_auto_follow",
     });
-  }, [activeCameraId, submitFocusUpdate]);
+  };
 
-  const markMediaFailure = useCallback(
-    (cameraId: number | null, profile: "primary" | "tile") => {
-      if (cameraId == null) return;
-      const key = `${cameraId}:${profile}`;
-      setMediaFailures((prev) =>
-        prev[key] ? prev : { ...prev, [key]: true },
-      );
-    },
-    [],
-  );
+  const markMediaFailure = (
+    cameraId: number | null,
+    profile: "primary" | "tile",
+  ) => {
+    if (cameraId == null) return;
+    const key = `${cameraId}:${profile}`;
+    setMediaFailures((prev) =>
+      prev[key] ? prev : { ...prev, [key]: true },
+    );
+  };
 
-  const clearMediaFailure = useCallback(
-    (cameraId: number | null, profile: "primary" | "tile") => {
-      if (cameraId == null) return;
-      const key = `${cameraId}:${profile}`;
-      setMediaFailures((prev) => {
-        if (!prev[key]) return prev;
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-    },
-    [],
-  );
-
-  // ── Keyboard shortcuts ──────────────────────────────────
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      const k = e.key.toUpperCase();
-
-      // Channel hotkeys
-      const idx = CHANNEL_HOTKEYS.indexOf(k);
-      if (idx !== -1 && channels[idx]) {
-        e.preventDefault();
-        handlePromoteCamera(channels[idx].camera_id);
-        return;
-      }
-
-      if (e.key === " ") {
-        e.preventDefault();
-        setIsOverlayVisible((v) => !v);
-        return;
-      }
-      if (k === "F") {
-        e.preventDefault();
-        handleManualFollow();
-        return;
-      }
-      if (k === "L") {
-        e.preventDefault();
-        handleLockMainChannel();
-        return;
-      }
-      if (k === "A") {
-        e.preventDefault();
-        handleResumeAutoFollow();
-        return;
-      }
-      if (k === "B") {
-        e.preventDefault();
-        setIsEventDrawerOpen((v) => !v);
-        return;
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [
-    channels,
-    handleLockMainChannel,
-    handleManualFollow,
-    handlePromoteCamera,
-    handleResumeAutoFollow,
-  ]);
+  const clearMediaFailure = (
+    cameraId: number | null,
+    profile: "primary" | "tile",
+  ) => {
+    if (cameraId == null) return;
+    const key = `${cameraId}:${profile}`;
+    setMediaFailures((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
 
   // ── Active-channel derived data ─────────────────────────
   const activeChannel = findChannel(channels, activeCameraId);
@@ -607,7 +491,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
   );
 
   const effectiveTrackCount = effectiveFrame?.tracks.length ?? 0;
-  const effectiveDetectionCount = effectiveFrame?.detections.length ?? 0;
+  const rawDetectionCount = effectiveFrame?.detections.length ?? 0;
+  const effectiveTargetCount =
+    rawDetectionCount > 0 ? rawDetectionCount : effectiveTrackCount;
   const eventCount = activeChannel?.latest_event_count ?? 0;
   const alignmentWarnings = effectiveOverlay?.alignment_warning_count_total ?? 0;
 
@@ -664,9 +550,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
     }
   }
 
-  // ── Feed timeline option (24h event density by minute) ──
   const events = dashboard?.events ?? [];
-  const timelineOption = useMemo(() => buildTimelineOption(events), [events]);
 
   // ── Empty state ─────────────────────────────────────────
   if (!isDashboardLoading && channels.length === 0) {
@@ -735,118 +619,16 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
               {activeChannel?.display_name ?? "—"}
             </span>
             <span className={styles.stageHeaderMid}>
-              <FocusModePill mode={mapFocusMode(dashboard?.focus)} compact />
               <HealthTrafficLight
                 stream={mapStreamStateToSeg(activeChannel?.stream_status)}
                 recording={mapRecordingHealthToSeg(activeChannel?.recording_health)}
                 analysis={mapAnalysisStateToSeg(activeChannel?.analysis_state)}
               />
             </span>
-
-            {/* focus-mode trio (icon-only) */}
-            <span className={styles.iconBtnRow}>
-              <Tooltip label="手动锁定 (L)">
-                <button
-                  type="button"
-                  className={styles.iconBtn}
-                  data-active={dashboard?.focus.mode === "manual_locked"}
-                  onClick={handleLockMainChannel}
-                  disabled={activeCameraId === null || isFocusUpdating}
-                  aria-label="手动锁定"
-                >
-                  <Lock size={14} strokeWidth={2} />
-                </button>
-              </Tooltip>
-              <Tooltip label="手动聚焦 · 自动跟随 (F)">
-                <button
-                  type="button"
-                  className={styles.iconBtn}
-                  data-active={
-                    dashboard?.focus.mode === "manual_with_auto_follow"
-                  }
-                  onClick={handleManualFollow}
-                  disabled={activeCameraId === null || isFocusUpdating}
-                  aria-label="手动跟随"
-                >
-                  <Target size={14} strokeWidth={2} />
-                </button>
-              </Tooltip>
-              <Tooltip label="自动跟随 (A)">
-                <button
-                  type="button"
-                  className={styles.iconBtn}
-                  data-active={dashboard?.focus.mode === "auto_follow"}
-                  onClick={handleResumeAutoFollow}
-                  disabled={activeCameraId === null || isFocusUpdating}
-                  aria-label="自动跟随"
-                >
-                  <Repeat size={14} strokeWidth={2} />
-                </button>
-              </Tooltip>
-            </span>
-
-            {/* right: pause/debug/mute/fullscreen */}
-            <span className={styles.stageHeaderActions}>
-              <Tooltip label={isPaused ? "继续" : "暂停"}>
-                <button
-                  type="button"
-                  className={styles.iconBtn}
-                  onClick={() => setIsPaused((v) => !v)}
-                  aria-label={isPaused ? "继续播放" : "暂停播放"}
-                >
-                  {isPaused ? (
-                    <Play size={14} strokeWidth={2} />
-                  ) : (
-                    <Pause size={14} strokeWidth={2} />
-                  )}
-                </button>
-              </Tooltip>
-              <Tooltip label="叠加调试">
-                <button
-                  type="button"
-                  className={styles.iconBtn}
-                  data-active={showOverlayDebug}
-                  onClick={() => setShowOverlayDebug((v) => !v)}
-                  aria-label="叠加调试"
-                >
-                  <Square size={14} strokeWidth={2} />
-                </button>
-              </Tooltip>
-              <Tooltip label={isMuted ? "取消静音" : "静音"}>
-                <button
-                  type="button"
-                  className={styles.iconBtn}
-                  onClick={() => setIsMuted((v) => !v)}
-                  aria-label={isMuted ? "取消静音" : "静音"}
-                >
-                  {isMuted ? (
-                    <VolumeX size={14} strokeWidth={2} />
-                  ) : (
-                    <Volume2 size={14} strokeWidth={2} />
-                  )}
-                </button>
-              </Tooltip>
-              <Tooltip label="全屏">
-                <button
-                  type="button"
-                  className={styles.iconBtn}
-                  onClick={() => {
-                    const el = surfaceRef.current;
-                    if (el && document.fullscreenEnabled) {
-                      void el.requestFullscreen?.();
-                    }
-                  }}
-                  aria-label="全屏"
-                >
-                  <Expand size={14} strokeWidth={2} />
-                </button>
-              </Tooltip>
-            </span>
           </div>
 
           {/* video surface */}
           <div
-            ref={surfaceRef}
             className={styles.surface}
             data-tone={borderTone}
           >
@@ -855,7 +637,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 ariaLabel="Primary analysis video"
                 className={styles.video}
                 videoUrl={activeChannel.video_url}
-                muted={isMuted}
+                muted
                 onPlaybackStateChange={(s) => {
                   if (activeCameraId === null) return;
                   handlePlaybackStateChange(activeCameraId, s);
@@ -867,7 +649,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 autoPlay
                 className={styles.video}
                 media={primaryMedia}
-                muted={isMuted}
+                muted
                 onPlaybackStateChange={(s) => {
                   if (activeCameraId === null) return;
                   handlePlaybackStateChange(activeCameraId, s);
@@ -887,7 +669,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 playsInline
               />
             )}
-            {isOverlayVisible && effectiveOverlay ? (
+            {effectiveOverlay ? (
               <RealtimeOverlayLayer
                 ariaLabel="Primary overlay layer"
                 className={styles.overlay}
@@ -924,17 +706,17 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
 
           {/* HUD */}
           <div className={styles.hud}>
-            <Tooltip label="检测数">
+            <Tooltip label="当前帧目标数">
               <span className={styles.hudItem}>
                 <Donut
                   size={24}
                   thickness={3}
-                  value={Math.min(effectiveDetectionCount / 20, 1)}
+                  value={Math.min(effectiveTargetCount / 20, 1)}
                 />
                 <span className={styles.hudItemValue}>
-                  {effectiveDetectionCount}
+                  {effectiveTargetCount}
                 </span>
-                <span>检</span>
+                <span>目</span>
               </span>
             </Tooltip>
             <Tooltip label="轨迹数">
@@ -996,24 +778,6 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                 );
                 const hasDirect = !!channel.video_url;
                 const isTileLive = hasDirect || tileMedia?.status === "ready";
-                const tileKey = `${channel.camera_id}:tile`;
-                const isTileDegraded =
-                  isTileLive && mediaFailures[tileKey] === true;
-                const isReady = channel.overlay_status === "ready";
-                const hasDemo =
-                  demoOverlaysByCameraId[channel.camera_id] !== undefined;
-                const overlay =
-                  overlaysByCameraId[channel.camera_id] ?? null;
-                const effOverlay = isReady || hasDemo ? overlay : null;
-                const effFrame = pickOverlayFrame(
-                  effOverlay,
-                  playbackStateByCameraId[channel.camera_id] ?? null,
-                  tileMedia,
-                );
-
-                const streamTone = mapStreamStateToSeg(channel.stream_status);
-                const recTone = mapRecordingHealthToSeg(channel.recording_health);
-                const analTone = mapAnalysisStateToSeg(channel.analysis_state);
 
                 return (
                   <button
@@ -1023,16 +787,12 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     className={styles.stripTile}
                     disabled={isFocusUpdating}
                     onClick={() => handlePromoteCamera(channel.camera_id)}
-                    data-tone={isTileDegraded ? "danger" : undefined}
                   >
                     {channel.video_url ? (
                       <DirectMp4Video
                         ariaLabel={`Secondary channel video ${channel.display_name}`}
                         className={styles.stripVideo}
                         videoUrl={channel.video_url}
-                        onPlaybackStateChange={(s) =>
-                          handlePlaybackStateChange(channel.camera_id, s)
-                        }
                       />
                     ) : (
                       <HlsVideo
@@ -1042,49 +802,9 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                         enabled={isTileLive}
                         media={tileMedia}
                         muted
-                        onPlaybackStateChange={(s) =>
-                          handlePlaybackStateChange(channel.camera_id, s)
-                        }
-                        onError={() =>
-                          markMediaFailure(channel.camera_id, "tile")
-                        }
-                        onLoadedData={() =>
-                          clearMediaFailure(channel.camera_id, "tile")
-                        }
                         playsInline
                       />
                     )}
-                    {effOverlay && effFrame ? (
-                      <RealtimeOverlayLayer
-                        ariaLabel={`Secondary overlay layer ${channel.display_name}`}
-                        className={styles.stripOverlay}
-                        frameTimestampMs={parseTimestampMs(
-                          effFrame.absolute_timestamp,
-                        )}
-                        frameWidth={effOverlay.frame_width}
-                        frameHeight={effOverlay.frame_height}
-                        overlay={effOverlay}
-                      />
-                    ) : null}
-                    {channel.alert_count > 0 ? (
-                      <span className={styles.stripAlert}>
-                        {channel.alert_count}
-                      </span>
-                    ) : null}
-                    <span className={styles.stripHealth} aria-hidden>
-                      <span
-                        className={styles.iconHealthDot}
-                        data-tone={streamTone}
-                      />
-                      <span
-                        className={styles.iconHealthDot}
-                        data-tone={recTone}
-                      />
-                      <span
-                        className={styles.iconHealthDot}
-                        data-tone={analTone}
-                      />
-                    </span>
                   </button>
                 );
               })}
@@ -1098,21 +818,8 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
           aria-label="Realtime event feed"
         >
           <div className={styles.feedHead}>
-            <span className={styles.feedHeadTitle}>事件流</span>
-            <span className={styles.feedKbd}>
-              <KbdHint>Space</KbdHint>
-              <KbdHint>F</KbdHint>
-              <KbdHint>L</KbdHint>
-              <KbdHint>A</KbdHint>
-              <KbdHint>B</KbdHint>
-            </span>
+            <span className={styles.feedHeadTitle}>最近告警</span>
           </div>
-
-          <EChart
-            option={timelineOption}
-            height={56}
-            className={styles.feedTimeline}
-          />
 
           {focusNotice ? (
             <p
@@ -1158,14 +865,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     disabled={isFocusUpdating || event.camera_id === null}
                     onClick={() => {
                       if (event.camera_id === null) return;
-                      if (isManualLockActive(dashboard?.focus)) {
-                        setFocusNotice(
-                          "手动锁定已激活，请先恢复自动跟随再从事件流中聚焦。",
-                        );
-                        return;
-                      }
                       setFocusedEventId(event.event_id);
-                      setHighlightedTrackId(null);
                       void submitFocusUpdate({
                         auto_follow_enabled: true,
                         camera_id: event.camera_id,
@@ -1192,7 +892,7 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
                     />
                     <span className={styles.feedItemTitle}>
                       <span className={styles.feedItemHeadline}>
-                        {event.title}
+                        {formatRealtimeEventTitle(event)}
                       </span>
                       <span className={styles.feedItemMeta}>
                         {eventChannel?.display_name ?? "平台"}
@@ -1207,14 +907,6 @@ export function RealtimePage({ accessToken }: RealtimePageProps) {
           </ol>
         </aside>
       </div>
-
-      {/* Small indicators for highlighted track / overlay debug are silent */}
-      <span className={styles.srOnly} aria-hidden>
-        {highlightedTrackId ? `track-${highlightedTrackId}` : null}
-        {showOverlayDebug ? " overlay-debug" : null}
-        {isPaused ? " paused" : null}
-        {isEventDrawerOpen ? " drawer-open" : null}
-      </span>
     </section>
   );
 }
@@ -1241,6 +933,29 @@ function activeMediaFailureKey(
     return `${activeCameraId}:tile`;
   }
   return null;
+}
+
+const PLATFORM_EVENT_LABELS: Record<string, string> = {
+  alignment_warning: "分析与录像时间存在偏差",
+  device_offline: "设备离线",
+  device_unhealthy: "设备状态异常",
+  realtime_media_unavailable: "实时视频暂不可用",
+  recorder_degraded: "录像质量异常",
+  recorder_stale: "录像写入延迟",
+  result_freshness_missing: "暂无分析结果",
+  result_freshness_stale: "分析结果延迟",
+  result_ingest_degraded: "分析结果写入异常",
+};
+
+function formatRealtimeEventTitle(event: { event_type: string; title: string }) {
+  if (PLATFORM_EVENT_LABELS[event.event_type]) {
+    return PLATFORM_EVENT_LABELS[event.event_type];
+  }
+  const meta = getEventTypeMeta(event.event_type);
+  if (meta.label !== event.event_type) {
+    return meta.label;
+  }
+  return event.title;
 }
 
 type PhaseBarProps = {
@@ -1281,59 +996,4 @@ function PhaseBar({ overlay, playbackState, media }: PhaseBarProps): ReactNode {
       </span>
     </Tooltip>
   );
-}
-
-function buildTimelineOption(events: RealtimeEvent[]) {
-  // 24 buckets, one per hour
-  const now = Date.now();
-  const buckets = new Array<number>(24).fill(0);
-  const axis = new Array<string>(24);
-  for (let i = 0; i < 24; i++) {
-    const hourStart = new Date(now - (23 - i) * 3_600_000);
-    hourStart.setMinutes(0, 0, 0);
-    axis[i] = `${String(hourStart.getHours()).padStart(2, "0")}:00`;
-  }
-  const twentyFourHoursAgo = now - 24 * 3_600_000;
-  for (const evt of events) {
-    const ms = parseTimestampMs(evt.occurred_at);
-    if (ms === null || ms < twentyFourHoursAgo) continue;
-    const bucketIndex = Math.floor((ms - twentyFourHoursAgo) / 3_600_000);
-    if (bucketIndex >= 0 && bucketIndex < 24) buckets[bucketIndex] += 1;
-  }
-  return {
-    grid: { top: 4, right: 4, bottom: 16, left: 4 },
-    xAxis: {
-      type: "category",
-      data: axis,
-      axisLine: { show: false },
-      axisTick: { show: false },
-      axisLabel: {
-        fontSize: 9,
-        color: "var(--c-text-4)",
-        interval: 5,
-      },
-    },
-    yAxis: {
-      type: "value",
-      show: false,
-    },
-    series: [
-      {
-        type: "bar",
-        data: buckets,
-        barWidth: "70%",
-        itemStyle: { color: "var(--c-primary-soft)" },
-        emphasis: { itemStyle: { color: "var(--c-primary)" } },
-      },
-    ],
-    tooltip: {
-      trigger: "axis",
-      confine: true,
-      formatter: (params: unknown) => {
-        const list = params as Array<{ name: string; value: number }>;
-        const it = list[0];
-        return it ? `${it.name} · ${it.value} 事件` : "";
-      },
-    },
-  };
 }

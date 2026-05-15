@@ -605,13 +605,15 @@ export function DevicesPage({ accessToken, canManageDevices }: DevicesPageProps)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accessToken, isLoading]);
 
-  // Refresh coverage when cameras, range or coverageNow anchor changes
+  // Refresh coverage when cameras or range change. Avoid automatic time-anchor
+  // updates while the operator is scrolled into this matrix; reflowing all rows
+  // every few seconds makes the page appear to jump.
   useEffect(() => {
     if (isLoading) return;
     const rangeMs = COVERAGE_RANGE_MS[coverageRange];
     void loadCoverageSegments(cameras, rangeMs, coverageNow);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cameras.length, coverageRange, coverageNow, isLoading]);
+  }, [cameras.length, coverageRange, isLoading]);
 
   // ─── Derivations ──────────────────────────────────────────────────
 
@@ -1582,7 +1584,7 @@ function RecordingCoverageCard({
           <div>
             <h2 className={styles.cardHeadTitle}>录制覆盖</h2>
             <div className={styles.cardHeadHint}>
-              每格 {Math.round(rangeMs / slotCount / 60000)} 分钟 · 共 {rangeMinutes} 分钟
+              每格 {Math.round(rangeMs / slotCount / 60000)} 分钟 · 共 {rangeMinutes} 分钟。绿色表示可回放，灰色为缺口，黄色/红色表示异常片段。
             </div>
           </div>
           <div className={styles.presets}>
@@ -2227,7 +2229,10 @@ function CameraFormBody({
           ))}
         </Select>
       </Field>
-      <Field label="数据源类型">
+      <Field
+        label="数据源类型"
+        hint="文件：本地视频；模拟：演示数据通道；RTSP：真实网络摄像头地址。"
+      >
         <Select
           disabled={submitting}
           value={draft.source_type}
@@ -2245,7 +2250,10 @@ function CameraFormBody({
           ))}
         </Select>
       </Field>
-      <Field label="数据源 URI">
+      <Field
+        label="数据源 URI"
+        hint="文件填写视频路径；模拟填写演示标识；RTSP 填写 rtsp:// 开头的摄像头地址。"
+      >
         <TextInput
           disabled={submitting}
           value={draft.source_uri}
@@ -2307,7 +2315,10 @@ function EdgeNodeFormBody({
           }
         />
       </Field>
-      <Field label="节点类型">
+      <Field
+        label="节点类型"
+        hint="单机：本机采集分析；远程：其他机器上的边缘节点；模拟：演示数据回放节点。"
+      >
         <Select
           disabled={submitting}
           value={draft.node_type}
