@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Minus, Plus, Star, Video } from "lucide-react";
+import { Star, Video } from "lucide-react";
 
 import {
   Card,
   CardBody,
-  IconButton,
   StatusDot,
   Tab,
   TabList,
@@ -35,49 +33,12 @@ type HistorySelectionBarProps = {
   windowStart: string;
 };
 
-function formatIsoTimestamp(timestampMs: number) {
-  return new Date(timestampMs).toISOString().replace(".000Z", "Z");
-}
-
-function formatClockTime(timestampMs: number) {
-  const d = new Date(timestampMs);
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const mm = String(d.getUTCMinutes()).padStart(2, "0");
-  const ss = String(d.getUTCSeconds()).padStart(2, "0");
-  return `${hh}:${mm}:${ss}`;
-}
-
-function getSecondsOffset(
-  anchorAt: string,
-  windowStart: string,
-  windowEnd: string,
-) {
-  const startMs = Date.parse(windowStart);
-  const endMs = Date.parse(windowEnd);
-  const anchorMs = Date.parse(anchorAt);
-  const durationSeconds = Math.max(1, Math.round((endMs - startMs) / 1000));
-  const offsetSeconds = Math.round((anchorMs - startMs) / 1000);
-
-  return Math.min(durationSeconds, Math.max(0, offsetSeconds));
-}
-
-function getDurationSeconds(windowStart: string, windowEnd: string) {
-  return Math.max(
-    1,
-    Math.round((Date.parse(windowEnd) - Date.parse(windowStart)) / 1000),
-  );
-}
-
-function buildAnchorFromOffset(windowStart: string, offsetSeconds: number) {
-  return formatIsoTimestamp(Date.parse(windowStart) + offsetSeconds * 1000);
-}
-
 export function HistorySelectionBar({
   anchorAt,
   availableCameras,
   controlsDisabled,
   isRefreshing,
-  onAnchorChange,
+  onAnchorChange: _onAnchorChange,
   onReplayCameraChange,
   onReplayModeChange,
   onSynchronizedCameraToggle,
@@ -88,54 +49,6 @@ export function HistorySelectionBar({
   windowEnd,
   windowStart,
 }: HistorySelectionBarProps) {
-  const durationSeconds = getDurationSeconds(windowStart, windowEnd);
-  const anchorOffsetSeconds = getSecondsOffset(anchorAt, windowStart, windowEnd);
-  const [localOffset, setLocalOffset] = useState(anchorOffsetSeconds);
-  const [isDragging, setIsDragging] = useState(false);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    if (!isDragging) {
-      setLocalOffset(anchorOffsetSeconds);
-    }
-  }, [anchorOffsetSeconds, isDragging]);
-
-  const commitAnchor = useCallback(
-    (offset: number) => {
-      onAnchorChange(buildAnchorFromOffset(windowStart, offset));
-    },
-    [onAnchorChange, windowStart],
-  );
-
-  const debouncedCommit = useCallback(
-    (offset: number) => {
-      if (debounceRef.current !== null) {
-        clearTimeout(debounceRef.current);
-      }
-      debounceRef.current = setTimeout(() => {
-        commitAnchor(offset);
-        debounceRef.current = null;
-      }, 400);
-    },
-    [commitAnchor],
-  );
-
-  const nudgeAnchor = useCallback(
-    (deltaSeconds: number) => {
-      const next = Math.min(
-        durationSeconds,
-        Math.max(0, localOffset + deltaSeconds),
-      );
-      setLocalOffset(next);
-      commitAnchor(next);
-    },
-    [commitAnchor, durationSeconds, localOffset],
-  );
-
-  const windowStartMs = Date.parse(windowStart);
-  const currentClock = formatClockTime(windowStartMs + localOffset * 1000);
-  const fillPercent = (localOffset / durationSeconds) * 100;
-
   const isSync = replayMode === "synchronized";
   const selectedSet = new Set(selectedCameraIds);
 
@@ -237,119 +150,6 @@ export function HistorySelectionBar({
           </div>
         </div>
 
-        {/* Row 3: anchor slider with clock meta */}
-        <div className={styles.row}>
-          <span className={styles.rowLabel}>锚点</span>
-          <div className={styles.rangeMeta} aria-hidden>
-            <span>{formatClockTime(Date.parse(windowStart))}</span>
-          </div>
-
-          <div
-            className={styles.sliderWrap}
-            style={{ ["--sliderFill" as string]: `${fillPercent}%` }}
-          >
-            {isDragging && (
-              <div
-                className={styles.sliderTooltip}
-                style={{ left: `${fillPercent}%` }}
-              >
-                {currentClock}
-              </div>
-            )}
-            <input
-              aria-label="回放起始点"
-              className={styles.slider}
-              data-testid="history-anchor-slider"
-              disabled={controlsDisabled}
-              id="history-anchor-slider"
-              max={durationSeconds}
-              min={0}
-              onInput={(event) => {
-                const v = Number.parseInt(
-                  (event.target as HTMLInputElement).value,
-                  10,
-                );
-                setLocalOffset(v);
-              }}
-              onPointerDown={() => {
-                setIsDragging(true);
-              }}
-              onPointerUp={(event) => {
-                setIsDragging(false);
-                commitAnchor(
-                  Number.parseInt(
-                    (event.target as HTMLInputElement).value,
-                    10,
-                  ),
-                );
-              }}
-              onChange={(event) => {
-                const v = Number.parseInt(event.target.value, 10);
-                setLocalOffset(v);
-                debouncedCommit(v);
-              }}
-              step={1}
-              type="range"
-              value={localOffset}
-            />
-          </div>
-
-          <div className={styles.rangeMeta}>
-            <span className={styles.rangeMetaCurrent}>{currentClock}</span>
-            <span>/</span>
-            <span>{formatClockTime(Date.parse(windowEnd))}</span>
-          </div>
-
-          <div className={styles.nudgeGroup} role="group" aria-label="微调">
-            <IconButton
-              icon={<Minus size={12} strokeWidth={2.2} />}
-              label="后退 5 秒"
-              size="sm"
-              disabled={controlsDisabled}
-              onClick={() => nudgeAnchor(-5)}
-            />
-            <IconButton
-              icon={<Plus size={12} strokeWidth={2.2} />}
-              label="前进 5 秒"
-              size="sm"
-              disabled={controlsDisabled}
-              onClick={() => nudgeAnchor(5)}
-            />
-            <IconButton
-              icon={
-                <>
-                  <Plus size={10} strokeWidth={2.2} />
-                  <span
-                    style={{ fontSize: 10, marginLeft: 1, fontWeight: 600 }}
-                  >
-                    15
-                  </span>
-                </>
-              }
-              label="前进 15 秒"
-              size="sm"
-              disabled={controlsDisabled}
-              onClick={() => nudgeAnchor(15)}
-            />
-            <IconButton
-              icon={
-                <>
-                  <Plus size={10} strokeWidth={2.2} />
-                  <span
-                    style={{ fontSize: 10, marginLeft: 1, fontWeight: 600 }}
-                  >
-                    30
-                  </span>
-                </>
-              }
-              label="前进 30 秒"
-              size="sm"
-              disabled={controlsDisabled}
-              onClick={() => nudgeAnchor(30)}
-            />
-          </div>
-        </div>
-
         {/* Timelines (hidden anchor marker for tests) */}
         <span
           data-testid="history-current-anchor-marker"
@@ -373,7 +173,6 @@ export function HistorySelectionBar({
               windowEnd={windowEnd}
               windowStart={windowStart}
               showLegend={index === 0}
-              onAnchorPick={controlsDisabled ? undefined : onAnchorChange}
             />
           ))}
         </div>

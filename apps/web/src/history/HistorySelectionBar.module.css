@@ -1,5 +1,5 @@
 /* ================================================================
-   HistorySelectionBar — anchor slider + camera chips (single card)
+   HistorySelectionBar — camera chips + coverage timelines
    ================================================================ */
 
 .bar {
@@ -80,105 +80,6 @@
 .chipStarActive {
   color: var(--c-warning);
   fill: var(--c-warning);
-}
-
-/* Anchor slider row */
-
-.sliderWrap {
-  position: relative;
-  flex: 1;
-  min-width: 200px;
-  display: flex;
-  align-items: center;
-  height: 28px;
-}
-
-.slider {
-  appearance: none;
-  -webkit-appearance: none;
-  width: 100%;
-  height: 6px;
-  border-radius: var(--rd-pill);
-  background: linear-gradient(
-    to right,
-    var(--c-primary) 0%,
-    var(--c-primary) var(--sliderFill, 0%),
-    var(--c-bg-inset) var(--sliderFill, 0%),
-    var(--c-bg-inset) 100%
-  );
-  outline: none;
-  cursor: pointer;
-}
-
-.slider:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.slider::-webkit-slider-thumb {
-  appearance: none;
-  -webkit-appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--c-bg-elev-1);
-  border: 2px solid var(--c-primary);
-  box-shadow: var(--sh-sm);
-  cursor: grab;
-  transition: transform var(--mo-fast) var(--mo-ease);
-}
-
-.slider::-webkit-slider-thumb:active {
-  transform: scale(1.15);
-  cursor: grabbing;
-}
-
-.slider::-moz-range-thumb {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--c-bg-elev-1);
-  border: 2px solid var(--c-primary);
-  box-shadow: var(--sh-sm);
-  cursor: grab;
-}
-
-.sliderTooltip {
-  position: absolute;
-  bottom: calc(100% + 4px);
-  transform: translateX(-50%);
-  padding: 2px 6px;
-  border-radius: var(--rd-sm);
-  background: var(--c-text-1);
-  color: var(--c-text-inverse);
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 2;
-}
-
-.nudgeGroup {
-  display: flex;
-  gap: 2px;
-  flex-shrink: 0;
-}
-
-.rangeMeta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--c-text-3);
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.rangeMetaCurrent {
-  color: var(--c-primary);
-  font-weight: var(--fw-semibold);
 }
 
 .refreshHint {

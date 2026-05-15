@@ -6,7 +6,7 @@
 
 .controlsRow {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: var(--sp-2);
   align-items: end;
 }

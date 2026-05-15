@@ -33,6 +33,13 @@ function formatResultVersionLabel(detail: HistoryTrackDetail) {
   return detail.result_version_slug ?? `v${detail.result_version_id}`;
 }
 
+function formatTrackState(state: string) {
+  if (state === "tracked") return "已跟踪";
+  if (state === "lost") return "已丢失";
+  if (state === "removed") return "已结束";
+  return state;
+}
+
 function buildHistoryHref(detail: HistoryTrackDetail) {
   const params = new URLSearchParams();
   params.set("camera_id", String(detail.history_handoff.camera_id));
@@ -163,7 +170,7 @@ export function HistoryTrackDetailPage({
     return (
       <section className={styles.page}>
         <PageHeader
-          eyebrow="History"
+          eyebrow="历史分析"
           title="轨迹详情"
           description="回放 · 元数据 · 生命线"
         />
@@ -178,7 +185,7 @@ export function HistoryTrackDetailPage({
     return (
       <section className={styles.page}>
         <PageHeader
-          eyebrow="History"
+          eyebrow="历史分析"
           title="轨迹详情"
           description="回放 · 元数据 · 生命线"
         />
@@ -200,7 +207,7 @@ export function HistoryTrackDetailPage({
   return (
     <section className={styles.page}>
       <PageHeader
-        eyebrow="History · Track"
+        eyebrow="历史分析 · 轨迹"
         title={`轨迹 #${detail.track_id}`}
         description={detail.camera_display_name}
         actions={
@@ -241,7 +248,7 @@ export function HistoryTrackDetailPage({
               <div className={styles.heroHead}>
                 <span className={styles.heroId}>#{detail.track_id}</span>
                 <Badge tone="info" variant="soft">
-                  {detail.state_summary}
+                  {formatTrackState(detail.state_summary)}
                 </Badge>
                 <Badge tone="primary" variant="outline">
                   {formatResultVersionLabel(detail)}
@@ -343,7 +350,7 @@ export function HistoryTrackDetailPage({
         <Card>
           <CardBody density="compact">
             <div className={styles.lifeline}>
-              <h3 className={styles.lifelineTitle}>生命线</h3>
+              <h3 className={styles.lifelineTitle}>轨迹时间线</h3>
               <div className={styles.lifelineRow} aria-label="观测时间线">
                 <span className={styles.lifelineBase} aria-hidden />
                 <span
@@ -404,7 +411,7 @@ export function HistoryTrackDetailPage({
                         : "未对齐"}
                     </Badge>
                     <Badge tone="neutral" variant="outline">
-                      分 {frame.score.toFixed(2)}
+                      置信度 {frame.score.toFixed(2)}
                     </Badge>
                   </div>
                 </li>

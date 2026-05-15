@@ -307,8 +307,27 @@ def _camera_has_windowed_media(
     return any(segment.status == "finalized" and segment.integrity_flag == "ok" for segment in segments)
 
 
+def _demo_mp4_url(db: Session, *, camera_id: int) -> str | None:
+    camera = db.get(Camera, camera_id)
+    if camera is None:
+        return None
+    camera_slug = str(camera.slug)
+    config = camera.config if isinstance(camera.config, dict) else {}
+    hidden = config.get("demo_hidden_camera") if isinstance(config, dict) else None
+    if isinstance(hidden, dict) and isinstance(hidden.get("original_slug"), str):
+        camera_slug = str(hidden["original_slug"])
+
+    settings = get_settings()
+    h264_path = Path(settings.results_root / "videos-h264" / f"{camera_slug}.mp4")
+    video_path = Path(settings.results_root / "videos" / f"{camera_slug}.mp4")
+    if h264_path.is_file() or video_path.is_file():
+        return f"{settings.api_prefix}/demo/videos/{camera_slug}.mp4"
+    return None
+
+
 def _build_media_descriptor(
     *,
+    db: Session,
     user_id: int,
     camera_id: int,
     profile: str,
@@ -337,6 +356,7 @@ def _build_media_descriptor(
         playlist_url=(
             f"{settings.api_prefix}/history/media/cameras/{camera_id}/{profile}/index.m3u8?ticket={ticket}"
         ),
+        mp4_url=_demo_mp4_url(db, camera_id=camera_id),
         expires_at=expires_at,
         status="ready" if ready else "unavailable",
     )
@@ -470,6 +490,7 @@ def build_history_workspace(
         )
         profile = "primary" if camera.id == primary_camera.id else "tile"
         media_descriptor = _build_media_descriptor(
+            db=db,
             user_id=user_id,
             camera_id=camera.id,
             profile=profile,

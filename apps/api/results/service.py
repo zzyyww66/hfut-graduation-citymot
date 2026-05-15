@@ -21,6 +21,7 @@ from apps.api.db.models.results import (
     TrackPoint,
 )
 from apps.api.events.evaluator import TrackPointData
+from apps.api.events import BEHAVIOR_EVENT_TYPES
 from apps.api.events.service import (
     clear_evaluator_cache as _clear_evaluator_cache,
     generate_and_persist_events_for_frame as _generate_events,
@@ -239,6 +240,8 @@ def _build_realtime_events(frame_row: FrameResult) -> list[RealtimeEventRead]:
 
     events: list[RealtimeEventRead] = []
     for index, event in enumerate(frame_row.raw_events or []):
+        if str(event.get("event_type", "")) in BEHAVIOR_EVENT_TYPES:
+            continue
         events.append(
             RealtimeEventRead(
                 event_id=f"result-{frame_row.id}-{index}",

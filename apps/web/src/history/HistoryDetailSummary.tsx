@@ -1,6 +1,6 @@
 import { Camera as CameraIcon, Clock } from "lucide-react";
 
-import { Badge, Donut, RelativeTime } from "../ui";
+import { Badge, RelativeTime, StatusDot } from "../ui";
 
 import styles from "./HistoryDetailSummary.module.css";
 import type { HistoryWorkspaceSnapshot } from "./types";
@@ -31,23 +31,6 @@ function hasDistinctActiveVersion(
   );
 }
 
-function computeAlignmentRate(
-  warnings: number,
-  windowStart: string,
-  windowEnd: string,
-) {
-  // Estimate total frames by assuming 25 fps reasonable default cap
-  // Since exact total is not in payload, derive a normalized rate:
-  // rate = max(0, 1 - warnings / reference). reference = window seconds * 5
-  const seconds = Math.max(
-    1,
-    Math.round((Date.parse(windowEnd) - Date.parse(windowStart)) / 1000),
-  );
-  const reference = seconds * 5;
-  const clamped = Math.max(0, Math.min(1, 1 - warnings / reference));
-  return clamped;
-}
-
 export function HistoryDetailSummary({
   detailSummary,
   exportCapabilities,
@@ -63,13 +46,8 @@ export function HistoryDetailSummary({
     (detailSummary.active_monitoring_result_version_id !== null
       ? `#${detailSummary.active_monitoring_result_version_id}`
       : null);
-  const alignmentRate = computeAlignmentRate(
-    detailSummary.alignment_warning_count_total,
-    detailSummary.window_start,
-    detailSummary.window_end,
-  );
-  const alignmentPercent = Math.round(alignmentRate * 100);
   const showActive = hasDistinctActiveVersion(detailSummary);
+  const hasAlignmentWarnings = detailSummary.alignment_warning_count_total > 0;
 
   return (
     <section data-testid="history-detail-summary" className={styles.root}>
@@ -111,29 +89,21 @@ export function HistoryDetailSummary({
           </div>
         </div>
 
-        {/* alignment donut */}
+        {/* overlay state */}
         <div className={styles.tile}>
-          <span className={styles.label}>对齐率</span>
-          <div className={styles.donutRow}>
-            <Donut
-              value={alignmentRate}
-              size={40}
-              thickness={4}
-              color={
-                alignmentRate >= 0.95
-                  ? "var(--c-success)"
-                  : alignmentRate >= 0.8
-                    ? "var(--c-warning)"
-                    : "var(--c-danger)"
-              }
+          <span className={styles.label}>叠加状态</span>
+          <div className={styles.statusLine}>
+            <StatusDot
+              tone={hasAlignmentWarnings ? "warning" : "success"}
+              size="sm"
             />
-            <div className={styles.donutText}>
-              <span className={styles.donutPercent}>{alignmentPercent}%</span>
-              <span className={styles.donutHint}>
-                {detailSummary.alignment_warning_count_total} 次偏差
-              </span>
-            </div>
+            <span className={styles.value}>
+              {hasAlignmentWarnings ? "按视频时间匹配" : "已对齐"}
+            </span>
           </div>
+          {hasAlignmentWarnings ? (
+            <span className={styles.statusHint}>存在时间偏差记录，检测框仍会叠加显示</span>
+          ) : null}
         </div>
 
         {/* server time */}

@@ -7,9 +7,10 @@
 
 .hero {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.65fr);
   gap: var(--sp-4);
   align-items: stretch;
+  min-width: 0;
 }
 
 @media (max-width: 860px) {
@@ -27,6 +28,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  min-width: 0;
 }
 
 .heroFrameImg {
@@ -45,6 +47,8 @@
   flex-direction: column;
   gap: var(--sp-3);
   padding: var(--sp-3);
+  min-width: 0;
+  overflow: hidden;
 }
 
 .heroHead {

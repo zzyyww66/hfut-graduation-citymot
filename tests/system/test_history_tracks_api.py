@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from apps.api.db.models import AnalysisJob, Camera, User
+from apps.api.db.models import AnalysisJob, Camera, StreamSession, User
 from apps.api.db.session import SessionLocal
 from apps.api.devices.runtime import reset_ingestion_runtime_manager
 from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
@@ -176,6 +176,85 @@ def test_history_track_search_filters_by_result_version_and_min_duration(
     assert body["items"][0]["duration_seconds"] >= 4
 
 
+def test_history_track_search_uses_recording_session_for_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, headers, camera_id, stream_session_id, _camera_ids = build_operator_client(monkeypatch, tmp_path)
+    _replace_camera_recordings_with_specs(
+        tmp_path,
+        camera_id=camera_id,
+        segment_specs=[
+            (
+                stream_session_id,
+                0,
+                HISTORY_BASE + timedelta(seconds=10),
+                HISTORY_BASE + timedelta(seconds=20),
+                10,
+            )
+        ],
+    )
+    result_version_id = _ingest_track_series(
+        camera_id=camera_id,
+        stream_session_id=stream_session_id,
+        result_version_slug="offline-phase8-window-session",
+        track_id=4,
+        frame_specs=[
+            (1, 10_000, [10.0, 10.0, 30.0, 40.0], 0.91, (20.0, 25.0)),
+            (2, 14_000, [12.0, 12.0, 32.0, 42.0], 0.90, (22.0, 27.0)),
+        ],
+    )
+    with SessionLocal() as session:
+        active_session = session.get(StreamSession, stream_session_id)
+        assert active_session is not None
+        stale_session = StreamSession(
+            camera_id=camera_id,
+            status="stopped",
+            health_state="healthy",
+            reconnect_attempts=0,
+            reconnect_backoff_seconds=5,
+            normalized_source=dict(active_session.normalized_source),
+            started_at=HISTORY_BASE,
+            last_heartbeat_at=HISTORY_BASE + timedelta(seconds=14),
+            stopped_at=HISTORY_BASE + timedelta(seconds=15),
+        )
+        session.add(stale_session)
+        session.commit()
+        stale_stream_session_id = int(stale_session.id)
+
+    _ingest_track_series(
+        camera_id=camera_id,
+        stream_session_id=stale_stream_session_id,
+        result_version_slug="offline-phase8-window-session",
+        track_id=4,
+        frame_specs=[
+            (1, 10_000, [50.0, 50.0, 70.0, 80.0], 0.99, (60.0, 65.0)),
+            (2, 14_000, [52.0, 52.0, 72.0, 82.0], 0.98, (62.0, 67.0)),
+        ],
+        batch_sequence=2,
+    )
+
+    response = client.get(
+        "/api/v1/history/tracks/search",
+        headers=headers,
+        params={
+            "camera_ids": camera_id,
+            "window_start": _format_api_datetime(HISTORY_BASE + timedelta(seconds=10)),
+            "window_end": _format_api_datetime(HISTORY_BASE + timedelta(seconds=20)),
+            "result_version_id": result_version_id,
+            "limit": 20,
+            "offset": 0,
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["coverage_state"] == "covered"
+    assert body["total"] == 1
+    assert body["items"][0]["stream_session_id"] == stream_session_id
+    assert body["items"][0]["track_id"] == 4
+
+
 def test_history_track_search_rejects_invalid_summary_state(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -238,6 +317,8 @@ def test_history_track_detail_returns_representative_frames_and_history_handoff(
     assert body["end_timestamp"] == _format_api_datetime(HISTORY_BASE + timedelta(seconds=16))
     assert len(body["representative_frames"]) == get_settings().analysis_track_detail_frame_limit
     assert body["trajectory_summary"]["dominant_state"] == "tracked"
+    assert body["trajectory_summary"]["start_anchor"] == pytest.approx([20 / 1280, 25 / 720])
+    assert body["trajectory_summary"]["end_anchor"] == pytest.approx([24 / 1280, 29 / 720])
     assert body["history_handoff"]["camera_id"] == camera_id
     assert body["history_handoff"]["result_version_id"] == result_version_id
     assert body["history_handoff"]["anchor_state"] == "exact"

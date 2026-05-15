@@ -7,7 +7,6 @@ import {
   CoverageLamp,
   EmptyState,
   Field,
-  Select,
   TextInput,
 } from "../ui";
 
@@ -52,9 +51,9 @@ export function HistoryTrackSearchPanel({
   minDurationSeconds,
   onMinDurationSecondsChange,
   onSearch,
-  onSummaryStateChange,
+  onSummaryStateChange: _onSummaryStateChange,
   results,
-  summaryState,
+  summaryState: _summaryState,
   total,
 }: HistoryTrackSearchPanelProps) {
   const lampState = coverageState !== null
@@ -76,21 +75,6 @@ export function HistoryTrackSearchPanel({
             onChange={(event) => onMinDurationSecondsChange(event.target.value)}
             value={minDurationSeconds}
           />
-        </Field>
-
-        <Field label="状态" className={styles.fieldShort}>
-          <Select
-            disabled={controlsDisabled || isSearching}
-            onChange={(event) =>
-              onSummaryStateChange(
-                event.target.value as HistoryTrackSummaryState | "",
-              )
-            }
-            value={summaryState}
-          >
-            <option value="">全部</option>
-            <option value="tracked">tracked</option>
-          </Select>
         </Field>
 
         <div className={styles.searchBtnWrap}>
@@ -147,7 +131,7 @@ export function HistoryTrackSearchPanel({
                     {item.observation_count} 帧
                   </Badge>
                   <Badge tone="neutral" variant="outline">
-                    分 {item.max_score.toFixed(2)}
+                    置信度 {item.max_score.toFixed(2)}
                   </Badge>
                 </div>
               </Link>

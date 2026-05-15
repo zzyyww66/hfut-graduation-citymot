@@ -83,6 +83,7 @@ class HistoryMediaDescriptorRead(BaseModel):
     camera_id: int
     profile: HistoryMediaProfile
     playlist_url: str
+    mp4_url: str | None = None
     expires_at: datetime
     status: str
 

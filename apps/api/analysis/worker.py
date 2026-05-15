@@ -6,10 +6,8 @@ from datetime import UTC, datetime, timedelta
 import logging
 import threading
 
-from sqlalchemy import func, select, update
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.orm import Session
-
-from apps.api.events.service import clear_evaluator_cache as _clear_event_evaluator_cache
 
 from apps.api.analysis import runner as analysis_runner
 from apps.api.analysis.binding_service import (
@@ -23,9 +21,17 @@ from apps.api.db.models import (
     AnalysisResultVersion,
     Camera,
     FrameResult,
+    RegionRule,
+    ResultIngestBatch,
     StreamAnalysisBinding,
     StreamSession,
+    TrackEvent,
+    TrackObservation,
+    TrackPoint,
 )
+from apps.api.events import OPERATIONAL_EVENT_TYPES
+from apps.api.events.service import clear_evaluator_cache as _clear_event_evaluator_cache
+from apps.api.events.service import is_auto_behavior_rule
 from apps.api.db.session import SessionLocal
 from apps.api.realtime.notifier import publish_realtime_dashboard_refreshes
 from apps.api.results.schemas import ResultFrameIngest, ResultIngestBatchCreate, ResultTrackIngest, ResultTrackPointIngest
@@ -513,6 +519,241 @@ def _materialize_auto_startup_demo_cache(*, job_id: int) -> bool:
         return publish_auto_startup_demo_cache(demo_cache_db, job_id=job_id)
 
 
+def _resolve_demo_reanalysis_source_version(
+    db: Session,
+    *,
+    job: AnalysisJob,
+    camera_id: int,
+    window_start: datetime,
+    window_end: datetime,
+) -> int | None:
+    if job.base_result_version_id is not None:
+        has_frames = db.scalar(
+            select(FrameResult.id)
+            .where(
+                FrameResult.analysis_result_version_id == job.base_result_version_id,
+                FrameResult.camera_id == camera_id,
+                FrameResult.absolute_timestamp >= window_start,
+                FrameResult.absolute_timestamp < window_end,
+            )
+            .limit(1)
+        )
+        if has_frames is not None:
+            return int(job.base_result_version_id)
+
+    version = db.scalar(
+        select(AnalysisResultVersion)
+        .join(FrameResult, FrameResult.analysis_result_version_id == AnalysisResultVersion.id)
+        .where(
+            AnalysisResultVersion.is_active.is_(True),
+            FrameResult.camera_id == camera_id,
+            FrameResult.absolute_timestamp >= window_start,
+            FrameResult.absolute_timestamp < window_end,
+        )
+        .order_by(desc(AnalysisResultVersion.created_at), desc(AnalysisResultVersion.id))
+        .limit(1)
+    )
+    return None if version is None else int(version.id)
+
+
+def _copy_demo_reanalysis_rows(
+    db: Session,
+    *,
+    camera_id: int,
+    source_result_version_id: int,
+    target_result_version_id: int,
+    window_start: datetime,
+    window_end: datetime,
+) -> int:
+    frames = db.scalars(
+        select(FrameResult)
+        .where(
+            FrameResult.analysis_result_version_id == source_result_version_id,
+            FrameResult.camera_id == camera_id,
+            FrameResult.absolute_timestamp >= window_start,
+            FrameResult.absolute_timestamp < window_end,
+        )
+        .order_by(FrameResult.stream_session_id, FrameResult.absolute_timestamp, FrameResult.id)
+    ).all()
+    if not frames:
+        return 0
+
+    frame_ids = [int(frame.id) for frame in frames]
+    observations_by_frame: dict[int, list[TrackObservation]] = {}
+    for observation in db.scalars(
+        select(TrackObservation)
+        .where(TrackObservation.frame_result_id.in_(frame_ids))
+        .order_by(TrackObservation.frame_result_id, TrackObservation.track_id)
+    ).all():
+        observations_by_frame.setdefault(int(observation.frame_result_id), []).append(observation)
+
+    points_by_key: dict[tuple[int, datetime], list[TrackPoint]] = {}
+    for point in db.scalars(
+        select(TrackPoint)
+        .where(
+            TrackPoint.analysis_result_version_id == source_result_version_id,
+            TrackPoint.camera_id == camera_id,
+            TrackPoint.absolute_timestamp >= window_start,
+            TrackPoint.absolute_timestamp < window_end,
+        )
+        .order_by(TrackPoint.stream_session_id, TrackPoint.absolute_timestamp, TrackPoint.track_id)
+    ).all():
+        points_by_key.setdefault((int(point.stream_session_id), point.absolute_timestamp), []).append(point)
+
+    auto_rule_ids = {
+        int(rule.id)
+        for rule in db.scalars(select(RegionRule).where(RegionRule.camera_id == camera_id)).all()
+        if is_auto_behavior_rule(rule)
+    }
+    clean_events = db.scalars(
+        select(TrackEvent)
+        .where(
+            TrackEvent.analysis_result_version_id == source_result_version_id,
+            TrackEvent.camera_id == camera_id,
+            TrackEvent.occurred_at >= window_start,
+            TrackEvent.occurred_at < window_end,
+            TrackEvent.event_type.in_(OPERATIONAL_EVENT_TYPES),
+        )
+        .order_by(TrackEvent.occurred_at, TrackEvent.id)
+    ).all()
+
+    stream_session_ids = sorted({int(frame.stream_session_id) for frame in frames})
+    batches_by_session: dict[int, ResultIngestBatch] = {}
+    next_frame_ids_by_old_id: dict[int, int] = {}
+    for index, stream_session_id in enumerate(stream_session_ids, start=1):
+        session_frames = [frame for frame in frames if int(frame.stream_session_id) == stream_session_id]
+        source_batch = db.scalar(
+            select(ResultIngestBatch)
+            .where(
+                ResultIngestBatch.analysis_result_version_id == source_result_version_id,
+                ResultIngestBatch.camera_id == camera_id,
+                ResultIngestBatch.stream_session_id == stream_session_id,
+            )
+            .order_by(ResultIngestBatch.batch_sequence.asc(), ResultIngestBatch.id.asc())
+            .limit(1)
+        )
+        batch = ResultIngestBatch(
+            analysis_result_version_id=target_result_version_id,
+            camera_id=camera_id,
+            stream_session_id=stream_session_id,
+            dataset_slug=f"demo-fast-reanalysis-{camera_id}-{stream_session_id}",
+            batch_sequence=index,
+            payload_checksum=f"demo-fast-reanalysis-{target_result_version_id}-{camera_id}-{stream_session_id}",
+            dataset_started_at=source_batch.dataset_started_at if source_batch is not None else session_frames[0].absolute_timestamp,
+            frame_count=len(session_frames),
+            status="accepted",
+        )
+        db.add(batch)
+        db.flush()
+        batches_by_session[stream_session_id] = batch
+
+    for frame in frames:
+        batch = batches_by_session[int(frame.stream_session_id)]
+        copied = FrameResult(
+            analysis_result_version_id=target_result_version_id,
+            ingest_batch_id=batch.id,
+            camera_id=frame.camera_id,
+            stream_session_id=frame.stream_session_id,
+            dataset_slug=batch.dataset_slug,
+            source_frame_index=frame.source_frame_index,
+            source_timestamp_ms=frame.source_timestamp_ms,
+            absolute_timestamp=frame.absolute_timestamp,
+            alignment_status=frame.alignment_status,
+            raw_detections=frame.raw_detections,
+            raw_events=frame.raw_events,
+        )
+        db.add(copied)
+        db.flush()
+        next_frame_ids_by_old_id[int(frame.id)] = int(copied.id)
+
+        for observation in observations_by_frame.get(int(frame.id), []):
+            db.add(
+                TrackObservation(
+                    frame_result_id=copied.id,
+                    track_id=observation.track_id,
+                    class_id=observation.class_id,
+                    score=observation.score,
+                    bbox_x1=observation.bbox_x1,
+                    bbox_y1=observation.bbox_y1,
+                    bbox_x2=observation.bbox_x2,
+                    bbox_y2=observation.bbox_y2,
+                )
+            )
+        for point in points_by_key.get((int(frame.stream_session_id), frame.absolute_timestamp), []):
+            db.add(
+                TrackPoint(
+                    analysis_result_version_id=target_result_version_id,
+                    camera_id=point.camera_id,
+                    stream_session_id=point.stream_session_id,
+                    track_id=point.track_id,
+                    absolute_timestamp=point.absolute_timestamp,
+                    anchor_x=point.anchor_x,
+                    anchor_y=point.anchor_y,
+                )
+            )
+
+    for event in clean_events:
+        if int(event.rule_id) in auto_rule_ids and event.event_type in OPERATIONAL_EVENT_TYPES:
+            continue
+        db.add(
+            TrackEvent(
+                camera_id=event.camera_id,
+                analysis_result_version_id=target_result_version_id,
+                stream_session_id=event.stream_session_id,
+                rule_id=event.rule_id,
+                track_id=event.track_id,
+                event_type=event.event_type,
+                occurred_at=event.occurred_at,
+                detail=event.detail,
+            )
+        )
+
+    db.flush()
+    return len(next_frame_ids_by_old_id)
+
+
+def _try_fast_demo_reanalysis(
+    *,
+    job: AnalysisJob,
+    requested_camera_ids: list[int],
+    target_result_version_id: int,
+    window_start: datetime,
+    window_end: datetime,
+) -> bool:
+    if job.job_type != "offline_reanalysis" or not get_settings().analysis_demo_fast_reanalysis_enabled:
+        return False
+
+    with SessionLocal() as db:
+        copied_frames = 0
+        for camera_id in requested_camera_ids:
+            source_version_id = _resolve_demo_reanalysis_source_version(
+                db,
+                job=job,
+                camera_id=camera_id,
+                window_start=window_start,
+                window_end=window_end,
+            )
+            if source_version_id is None:
+                db.rollback()
+                return False
+            copied_frames += _copy_demo_reanalysis_rows(
+                db,
+                camera_id=camera_id,
+                source_result_version_id=source_version_id,
+                target_result_version_id=target_result_version_id,
+                window_start=window_start,
+                window_end=window_end,
+            )
+        if copied_frames == 0:
+            db.rollback()
+            return False
+        target_version = db.get(AnalysisResultVersion, target_result_version_id)
+        if target_version is not None:
+            target_version.is_active = True
+        db.commit()
+    return True
+
+
 def _mark_job_terminal(
     *,
     lease: AnalysisJobLease,
@@ -636,6 +877,22 @@ def run_analysis_queue_once(*, worker_id: str) -> int:
 
     with _analysis_job_heartbeat(lease=lease):
         try:
+            if job.job_type == "offline_reanalysis" and _try_fast_demo_reanalysis(
+                job=job,
+                requested_camera_ids=requested_camera_ids,
+                target_result_version_id=target_result_version_id,
+                window_start=window_start,
+                window_end=window_end,
+            ):
+                if not _update_job_progress(lease=lease, progress_percent=100):
+                    return 1
+                _mark_job_terminal(
+                    lease=lease,
+                    status="succeeded",
+                    activate_target_version=True,
+                )
+                return 1
+
             total_cameras = max(len(requested_camera_ids), 1)
             for index, camera_id in enumerate(requested_camera_ids, start=1):
                 if lease.is_lost():

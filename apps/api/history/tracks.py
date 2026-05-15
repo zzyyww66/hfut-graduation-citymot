@@ -4,7 +4,7 @@ import cv2
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import Float, and_, asc, cast, desc, func, select
+from sqlalchemy import Float, and_, asc, cast, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from apps.api.db.models import (
@@ -41,6 +41,8 @@ class TrackIdentity:
     camera_id: int
     stream_session_id: int
     track_id: int
+    window_start_ms: int | None = None
+    window_end_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -59,24 +61,33 @@ class TrackObservationSnapshot:
 def encode_track_key(identity: TrackIdentity) -> str:
     """Encode a stable track identity for the history domain."""
 
-    return f"{identity.result_version_id}:{identity.camera_id}:{identity.stream_session_id}:{identity.track_id}"
+    base_key = f"{identity.result_version_id}:{identity.camera_id}:{identity.stream_session_id}:{identity.track_id}"
+    if identity.window_start_ms is None or identity.window_end_ms is None:
+        return base_key
+    return f"{base_key}:{identity.window_start_ms}:{identity.window_end_ms}"
 
 
 def decode_track_key(track_key: str) -> TrackIdentity:
     """Decode the stable history-domain track identity key."""
 
     tokens = track_key.split(":")
-    if len(tokens) != 4:
+    if len(tokens) not in {4, 6}:
         raise InvalidTrackKeyError("Track key is invalid")
     try:
-        result_version_id, camera_id, stream_session_id, track_id = (int(token) for token in tokens)
+        result_version_id, camera_id, stream_session_id, track_id = (int(token) for token in tokens[:4])
+        window_start_ms = int(tokens[4]) if len(tokens) == 6 else None
+        window_end_ms = int(tokens[5]) if len(tokens) == 6 else None
     except ValueError as error:
         raise InvalidTrackKeyError("Track key is invalid") from error
+    if window_start_ms is not None and window_end_ms is not None and window_start_ms >= window_end_ms:
+        raise InvalidTrackKeyError("Track key window is invalid")
     return TrackIdentity(
         result_version_id=result_version_id,
         camera_id=camera_id,
         stream_session_id=stream_session_id,
         track_id=track_id,
+        window_start_ms=window_start_ms,
+        window_end_ms=window_end_ms,
     )
 
 
@@ -84,6 +95,14 @@ def _normalize_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _epoch_ms(value: datetime) -> int:
+    return int(round(_normalize_utc(value).timestamp() * 1000))
+
+
+def _datetime_from_epoch_ms(value: int) -> datetime:
+    return datetime.fromtimestamp(value / 1000, tz=UTC)
 
 
 def _require_existing_cameras(db: Session, *, camera_ids: list[int]) -> list[int]:
@@ -164,6 +183,52 @@ def _coverage_state_for_version(
     return "incomplete"
 
 
+def _recording_session_ids_for_window(
+    db: Session,
+    *,
+    camera_ids: list[int],
+    window_start: datetime,
+    window_end: datetime,
+) -> dict[int, set[int]]:
+    """Return finalized recording stream sessions that overlap the requested window."""
+
+    rows = db.execute(
+        select(
+            RecordingSegment.camera_id,
+            RecordingSegment.stream_session_id,
+        )
+        .where(
+            RecordingSegment.camera_id.in_(camera_ids),
+            RecordingSegment.start_timestamp < window_end,
+            RecordingSegment.end_timestamp > window_start,
+            RecordingSegment.status == "finalized",
+            RecordingSegment.integrity_flag == "ok",
+        )
+        .group_by(RecordingSegment.camera_id, RecordingSegment.stream_session_id)
+    ).all()
+    session_ids_by_camera: dict[int, set[int]] = {camera_id: set() for camera_id in camera_ids}
+    for camera_id, stream_session_id in rows:
+        session_ids_by_camera.setdefault(int(camera_id), set()).add(int(stream_session_id))
+    return session_ids_by_camera
+
+
+def _recording_window_filter(
+    *,
+    session_ids_by_camera: dict[int, set[int]],
+):
+    clauses = [
+        and_(
+            FrameResult.camera_id == camera_id,
+            FrameResult.stream_session_id.in_(stream_session_ids),
+        )
+        for camera_id, stream_session_ids in session_ids_by_camera.items()
+        if stream_session_ids
+    ]
+    if not clauses:
+        return None
+    return or_(*clauses)
+
+
 def _representative_frame_preview_url(*, track_key: str, frame_index: int) -> str:
     return f"{get_settings().api_prefix}/history/tracks/{track_key}/representative-frames/{frame_index}/preview"
 
@@ -225,13 +290,22 @@ def _resolve_history_handoff_anchor(
     return nearest_observed, "clamped"
 
 
-def _anchor_from_row(row: object) -> list[float]:
-    if row.anchor_x is not None and row.anchor_y is not None:
-        return [float(row.anchor_x), float(row.anchor_y)]
+def _normalize_anchor(anchor: list[float], *, camera: Camera) -> list[float]:
+    frame_width = max(float(camera.frame_width or 1280.0), 1.0)
+    frame_height = max(float(camera.frame_height or 720.0), 1.0)
     return [
+        min(max(anchor[0] / frame_width, 0.0), 1.0),
+        min(max(anchor[1] / frame_height, 0.0), 1.0),
+    ]
+
+
+def _anchor_from_row(row: object, *, camera: Camera) -> list[float]:
+    if row.anchor_x is not None and row.anchor_y is not None:
+        return _normalize_anchor([float(row.anchor_x), float(row.anchor_y)], camera=camera)
+    return _normalize_anchor([
         float(row.bbox_x1 + row.bbox_x2) / 2.0,
         float(row.bbox_y1 + row.bbox_y2) / 2.0,
-    ]
+    ], camera=camera)
 
 
 def _track_duration_seconds_expression(db: Session):
@@ -267,6 +341,20 @@ def _load_track_rows(
     *,
     identity: TrackIdentity,
 ) -> list[TrackObservationSnapshot]:
+    filters = [
+        FrameResult.analysis_result_version_id == identity.result_version_id,
+        FrameResult.camera_id == identity.camera_id,
+        FrameResult.stream_session_id == identity.stream_session_id,
+        TrackObservation.track_id == identity.track_id,
+    ]
+    if identity.window_start_ms is not None and identity.window_end_ms is not None:
+        filters.extend(
+            [
+                FrameResult.absolute_timestamp >= _datetime_from_epoch_ms(identity.window_start_ms),
+                FrameResult.absolute_timestamp < _datetime_from_epoch_ms(identity.window_end_ms),
+            ]
+        )
+
     rows = db.execute(
         select(
             FrameResult.absolute_timestamp.label("absolute_timestamp"),
@@ -290,12 +378,7 @@ def _load_track_rows(
                 TrackPoint.absolute_timestamp == FrameResult.absolute_timestamp,
             ),
         )
-        .where(
-            FrameResult.analysis_result_version_id == identity.result_version_id,
-            FrameResult.camera_id == identity.camera_id,
-            FrameResult.stream_session_id == identity.stream_session_id,
-            TrackObservation.track_id == identity.track_id,
-        )
+        .where(*filters)
         .order_by(asc(FrameResult.absolute_timestamp), asc(FrameResult.id), asc(TrackObservation.id))
     ).all()
     return [
@@ -369,6 +452,16 @@ def search_history_tracks(
     if coverage_state != "covered":
         return HistoryTrackSearchRead(items=[], total=0, coverage_state=coverage_state)
 
+    session_ids_by_camera = _recording_session_ids_for_window(
+        db,
+        camera_ids=resolved_camera_ids,
+        window_start=normalized_window_start,
+        window_end=normalized_window_end,
+    )
+    recording_filter = _recording_window_filter(session_ids_by_camera=session_ids_by_camera)
+    if recording_filter is None:
+        return HistoryTrackSearchRead(items=[], total=0, coverage_state="no_coverage")
+
     grouped_tracks = (
         select(
             FrameResult.analysis_result_version_id.label("result_version_id"),
@@ -386,7 +479,8 @@ def search_history_tracks(
             FrameResult.analysis_result_version_id == result_version_id,
             FrameResult.camera_id.in_(resolved_camera_ids),
             FrameResult.absolute_timestamp >= normalized_window_start,
-            FrameResult.absolute_timestamp <= normalized_window_end,
+            FrameResult.absolute_timestamp < normalized_window_end,
+            recording_filter,
         )
         .group_by(
             FrameResult.analysis_result_version_id,
@@ -420,6 +514,8 @@ def search_history_tracks(
             camera_id=int(row.camera_id),
             stream_session_id=int(row.stream_session_id),
             track_id=int(row.track_id),
+            window_start_ms=_epoch_ms(normalized_window_start),
+            window_end_ms=_epoch_ms(normalized_window_end),
         )
         items.append(
             HistoryTrackSearchItemRead(
@@ -476,8 +572,8 @@ def get_history_track_detail(db: Session, *, track_key: str) -> HistoryTrackDeta
         state_summary="tracked",
         trajectory_summary=HistoryTrackTrajectorySummaryRead(
             dominant_state="tracked",
-            start_anchor=_anchor_from_row(rows[0]),
-            end_anchor=_anchor_from_row(rows[-1]),
+            start_anchor=_anchor_from_row(rows[0], camera=camera),
+            end_anchor=_anchor_from_row(rows[-1], camera=camera),
         ),
         representative_frames=[
             HistoryTrackRepresentativeFrameRead(

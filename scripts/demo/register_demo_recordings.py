@@ -212,13 +212,12 @@ def register_recordings(
                     """
                     delete from recording_segments
                     where camera_id = :camera_id
-                      and stream_session_id = :stream_session_id
-                      and segment_index = 0
+                      and local_path like :demo_recording_path_prefix
                     """
                 ),
                 {
                     "camera_id": camera_id,
-                    "stream_session_id": stream_session_id,
+                    "demo_recording_path_prefix": f"%/{camera_slug}/%",
                 },
             )
             conn.execute(
@@ -246,6 +245,24 @@ def register_recordings(
                     "fps": fps,
                     "frame_count": frame_count,
                     "duration_seconds": duration,
+                },
+            )
+            conn.execute(
+                text(
+                    """
+                    update frame_results
+                    set alignment_status = 'aligned'
+                    where camera_id = :camera_id
+                      and stream_session_id = :stream_session_id
+                      and absolute_timestamp >= :start_timestamp
+                      and absolute_timestamp < :end_timestamp
+                    """
+                ),
+                {
+                    "camera_id": camera_id,
+                    "stream_session_id": stream_session_id,
+                    "start_timestamp": start_at,
+                    "end_timestamp": end_at,
                 },
             )
             print(

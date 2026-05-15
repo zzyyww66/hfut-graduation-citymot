@@ -1,4 +1,4 @@
-import type { CSSProperties, MouseEvent } from "react";
+import type { CSSProperties } from "react";
 
 import { StatusDot } from "../ui";
 
@@ -14,7 +14,6 @@ type HistoryTimelineProps = {
   timeline: HistoryTimelineModel;
   windowEnd: string;
   windowStart: string;
-  onAnchorPick?: (anchorIso: string) => void;
   showLegend?: boolean;
 };
 
@@ -134,7 +133,6 @@ export function HistoryTimeline({
   timeline,
   windowEnd,
   windowStart,
-  onAnchorPick,
   showLegend = true,
 }: HistoryTimelineProps) {
   const windowStartMs = getTimestampMs(windowStart);
@@ -143,18 +141,6 @@ export function HistoryTimeline({
   const recordingSpans = mergeItems(timeline.items, RECORDING_KINDS);
   const resultSpans = mergeItems(timeline.items, RESULT_KINDS);
   const ticks = buildTicks(windowStartMs, windowEndMs);
-
-  const handleBandClick = (event: MouseEvent<HTMLDivElement>) => {
-    if (onAnchorPick === undefined) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const ratio = Math.min(
-      1,
-      Math.max(0, (event.clientX - rect.left) / rect.width),
-    );
-    const ms = windowStartMs + ratio * (windowEndMs - windowStartMs);
-    const iso = new Date(ms).toISOString().replace(".000Z", "Z");
-    onAnchorPick(iso);
-  };
 
   const recordingKind = (kind: string) => {
     if (kind === "recording_segment") return styles.segmentRec;
@@ -172,16 +158,16 @@ export function HistoryTimeline({
         {showLegend ? (
           <span className={styles.legend}>
             <span className={styles.legendItem}>
-              <StatusDot tone="success" size="sm" /> 录
+              <StatusDot tone="success" size="sm" /> 录像
             </span>
             <span className={styles.legendItem}>
-              <StatusDot tone="muted" size="sm" /> 间
+              <StatusDot tone="muted" size="sm" /> 缺口
             </span>
             <span className={styles.legendItem}>
-              <StatusDot tone="warning" size="sm" /> 降
+              <StatusDot tone="warning" size="sm" /> 异常
             </span>
             <span className={styles.legendItem}>
-              <StatusDot tone="info" size="sm" /> 析
+              <StatusDot tone="info" size="sm" /> 分析
             </span>
           </span>
         ) : null}
@@ -189,9 +175,8 @@ export function HistoryTimeline({
 
       <div
         className={styles.band}
-        role="row"
-        onClick={handleBandClick}
-        tabIndex={0}
+        role="img"
+        aria-label={`${cameraLabel} 录像与分析覆盖时间轴`}
       >
         <div
           aria-hidden="true"

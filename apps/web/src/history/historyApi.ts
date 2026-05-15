@@ -60,12 +60,14 @@ export function createHistoryExport(
     accessToken,
     body: payload,
     method: "POST",
+    timeoutMs: 60_000,
   });
 }
 
 export function getHistoryExport(accessToken: string, exportJobId: number) {
   return apiRequest<HistoryExportJob>(`/history/exports/${exportJobId}`, {
     accessToken,
+    timeoutMs: 180_000,
   });
 }
 

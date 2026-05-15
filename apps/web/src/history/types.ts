@@ -22,6 +22,7 @@ export type HistoryMediaDescriptor = {
   camera_id: number;
   profile: "primary" | "tile";
   playlist_url: string;
+  mp4_url?: string | null;
   expires_at: string;
   status: string;
 };
@@ -75,6 +76,7 @@ export type HistoryTimeline = {
 export type HistoryOverlayFrame = {
   id: number;
   absolute_timestamp: string;
+  source_timestamp_ms?: number | null;
   alignment_status: "aligned" | "unaligned";
   detections: Array<{
     bbox: [number, number, number, number];

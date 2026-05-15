@@ -77,29 +77,16 @@
   flex-wrap: wrap;
 }
 
-.donutRow {
+.statusLine {
   display: flex;
   align-items: center;
-  gap: var(--sp-2);
+  gap: 6px;
 }
 
-.donutText {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.donutPercent {
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-semibold);
-  color: var(--c-text-1);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.1;
-}
-
-.donutHint {
+.statusHint {
   font-size: 10px;
   color: var(--c-text-3);
+  line-height: var(--lh-snug);
 }
 
 .notes {

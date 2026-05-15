@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from typing import TYPE_CHECKING
 
 import httpx
@@ -18,6 +18,10 @@ LOGGER = logging.getLogger(__name__)
 # Serialize direct DB ingest writes when using SQLite (single-writer limitation).
 # PostgreSQL handles concurrent writes natively so the lock is a no-op.
 _direct_ingest_lock = Lock()
+
+# The 14-camera demo can otherwise start 14 concurrent result-ingest
+# transactions while the browser is also polling overlays and media.
+_direct_ingest_slots = BoundedSemaphore(value=4)
 
 
 class ResultPublishError(RuntimeError):
@@ -43,6 +47,7 @@ class DirectResultIngestPublisher:
     def publish_batch(self, payload: ResultIngestBatchCreate) -> ResultIngestBatchRead:
         from apps.api.results.service import ingest_result_batch
 
+        _direct_ingest_slots.acquire()
         if self._use_write_lock:
             _direct_ingest_lock.acquire()
         try:
@@ -53,6 +58,7 @@ class DirectResultIngestPublisher:
         finally:
             if self._use_write_lock:
                 _direct_ingest_lock.release()
+            _direct_ingest_slots.release()
 
     def close(self) -> None:
         pass

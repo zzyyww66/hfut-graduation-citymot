@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Star } from "lucide-react";
 
 import { HlsVideo } from "../realtime/HlsVideo";
 import type { HlsPlaybackState } from "../realtime/HlsVideo";
 import { RealtimeOverlayLayer } from "../realtime/RealtimeOverlayLayer";
 import type { RealtimeMediaDescriptor } from "../realtime/types";
+import { resolveRuntimeUrl } from "../lib/api";
 import { Alert, Badge, IconButton } from "../ui";
 
 import styles from "./HistoryPlaybackPanel.module.css";
@@ -42,6 +43,96 @@ function toRealtimeMediaDescriptor(
   };
 }
 
+function HistoryVideo({
+  ariaLabel,
+  className,
+  media,
+  onPlaybackStateChange,
+}: {
+  ariaLabel: string;
+  className: string;
+  media: HistoryMediaDescriptor;
+  onPlaybackStateChange: (state: HlsPlaybackState | null) => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [resolvedMp4Url, setResolvedMp4Url] = useState<string | null>(null);
+  const mp4Url = media.mp4_url ?? null;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (mp4Url === null) {
+      setResolvedMp4Url(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+    void resolveRuntimeUrl(mp4Url).then((nextUrl) => {
+      if (!cancelled) setResolvedMp4Url(nextUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mp4Url]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video === null || resolvedMp4Url === null) return undefined;
+
+    const emitPlaybackState = () => {
+      onPlaybackStateChange({
+        currentTimeSeconds: video.currentTime,
+        durationSeconds:
+          Number.isFinite(video.duration) && video.duration > 0
+            ? video.duration
+            : null,
+        videoWidth: video.videoWidth > 0 ? video.videoWidth : null,
+        videoHeight: video.videoHeight > 0 ? video.videoHeight : null,
+      });
+    };
+    const resetPlaybackState = () => onPlaybackStateChange(null);
+
+    video.addEventListener("durationchange", emitPlaybackState);
+    video.addEventListener("loadedmetadata", emitPlaybackState);
+    video.addEventListener("timeupdate", emitPlaybackState);
+    video.addEventListener("emptied", resetPlaybackState);
+    return () => {
+      video.removeEventListener("durationchange", emitPlaybackState);
+      video.removeEventListener("loadedmetadata", emitPlaybackState);
+      video.removeEventListener("timeupdate", emitPlaybackState);
+      video.removeEventListener("emptied", resetPlaybackState);
+      resetPlaybackState();
+    };
+  }, [onPlaybackStateChange, resolvedMp4Url]);
+
+  if (resolvedMp4Url !== null && media.status === "ready") {
+    return (
+      <video
+        ref={videoRef}
+        aria-label={ariaLabel}
+        autoPlay
+        className={className}
+        controls
+        muted
+        playsInline
+        src={resolvedMp4Url}
+      />
+    );
+  }
+
+  return (
+    <HlsVideo
+      aria-label={ariaLabel}
+      autoPlay
+      className={className}
+      controls
+      media={toRealtimeMediaDescriptor(media)}
+      muted
+      onPlaybackStateChange={onPlaybackStateChange}
+      playsInline
+    />
+  );
+}
+
 function getLatestOverlayFrame(overlay: HistoryOverlay | null) {
   return overlay?.frames[overlay.frames.length - 1] ?? null;
 }
@@ -53,9 +144,8 @@ function shouldRenderOverlay(
   const latestFrame = getLatestOverlayFrame(overlay);
 
   return (
-    channel.overlay_state === "ready" &&
     latestFrame !== null &&
-    latestFrame.alignment_status === "aligned"
+    (channel.overlay_state === "ready" || channel.overlay_state === "unaligned")
   );
 }
 
@@ -84,7 +174,7 @@ function getChannelAlerts(
     channel.overlay_state === "unaligned" ||
     latestFrame?.alignment_status === "unaligned"
   ) {
-    alerts.push({ tone: "warning", text: "分析与录像未对齐" });
+    alerts.push({ tone: "warning", text: "分析时间与录像存在轻微偏差，已按视频时间匹配叠加框" });
   }
   if (channel.overlay_state === "degraded") {
     alerts.push({ tone: "warning", text: "分析数据质量异常" });
@@ -214,15 +304,11 @@ export function HistoryPlaybackCard({
       </div>
 
       <div className={styles.surface}>
-        <HlsVideo
-          aria-label={mediaLabel}
-          autoPlay
+        <HistoryVideo
+          ariaLabel={mediaLabel}
           className={[styles.videoPrimary, videoClassName].filter(Boolean).join(" ")}
-          controls
-          media={toRealtimeMediaDescriptor(channel.media)}
-          muted
+          media={channel.media}
           onPlaybackStateChange={setPlaybackState}
-          playsInline
         />
 
         {shouldRenderOverlay(channel, overlay) && overlay !== null ? (

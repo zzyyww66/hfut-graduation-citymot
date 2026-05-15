@@ -61,19 +61,19 @@ function parsePositiveIntList(values: string[]) {
 }
 
 function formatErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Failed to load history workspace.";
+  return error instanceof Error ? error.message : "加载历史工作区失败。";
 }
 
 function formatExportErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Failed to export history evidence.";
+  return error instanceof Error ? error.message : "导出历史证据失败。";
 }
 
 function formatAnalysisJobErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Failed to start offline re-analysis.";
+  return error instanceof Error ? error.message : "启动离线重分析失败。";
 }
 
 function formatTrackSearchErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Failed to search historical tracks.";
+  return error instanceof Error ? error.message : "检索历史轨迹失败。";
 }
 
 function getReplayMode(cameraIds: number[]): HistoryReplayMode {
@@ -105,13 +105,13 @@ function getExportProgressMessage(
 ) {
   if (status === "processing") {
     return kind === "snapshot"
-      ? "Rendering snapshot export..."
-      : "Rendering clip export...";
+      ? "正在生成截图..."
+      : "正在生成视频片段...";
   }
 
   return kind === "snapshot"
-    ? "Preparing snapshot export..."
-    : "Preparing clip export...";
+    ? "正在准备截图..."
+    : "正在准备视频片段...";
 }
 
 function delayExportPoll(milliseconds: number) {
@@ -191,8 +191,8 @@ function isHistoryAnalysisJobPending(status: HistoryAnalysisJob["status"]) {
 
 function getAnalysisJobProgressMessage(status: HistoryAnalysisJob["status"]) {
   return status === "processing"
-    ? "Running offline re-analysis..."
-    : "Queueing offline re-analysis...";
+    ? "正在执行离线重分析..."
+    : "正在排队重分析任务...";
 }
 
 function buildAnalysisJobSummary(job: HistoryAnalysisJob): HistoryAnalysisJobSummary {
@@ -623,20 +623,20 @@ export function useHistoryWorkspace(accessToken: string) {
       if (settledJob.status === "failed") {
         setAnalysisJobMessage(
           settledJob.failure_stage !== null && settledJob.failure_stage !== undefined
-            ? `${settledJob.failure_stage}: ${settledJob.failure_reason ?? "Offline re-analysis failed."}`
-            : (settledJob.failure_reason ?? "Offline re-analysis failed."),
+            ? `${settledJob.failure_stage}: ${settledJob.failure_reason ?? "离线重分析失败。"}`
+            : (settledJob.failure_reason ?? "离线重分析失败。"),
         );
         return;
       }
 
       setAnalysisJobMessage(
-        `${settledJob.target_result_version.slug} ${settledJob.status}`,
+        `重分析完成：${settledJob.target_result_version.slug}`,
       );
       void loadWorkspace({
         anchorAt: workspace.selection.anchor_at,
         cameraIds: workspace.selection.camera_ids,
         primaryCameraId: workspace.selection.primary_camera_id,
-        resultVersionId: workspace.selection.result_version_id,
+        resultVersionId: settledJob.target_result_version.id,
       });
     } catch (analysisJobError: unknown) {
       if (analysisJobSequenceRef.current !== requestId) {
@@ -708,7 +708,7 @@ export function useHistoryWorkspace(accessToken: string) {
           updateExportState(kind, {
             isBusy: false,
             message:
-              settledJob.failure_reason ?? "History export could not be completed.",
+              settledJob.failure_reason ?? "历史导出未完成。",
             tone: "error",
           });
           return;
@@ -717,7 +717,7 @@ export function useHistoryWorkspace(accessToken: string) {
         if (settledJob.status !== "ready" || settledJob.asset === null) {
           updateExportState(kind, {
             isBusy: false,
-            message: "History export finished without a downloadable asset.",
+            message: "导出完成，但没有可下载文件。",
             tone: "error",
           });
           return;
@@ -725,7 +725,7 @@ export function useHistoryWorkspace(accessToken: string) {
 
         updateExportState(kind, {
           isBusy: true,
-          message: `Downloading ${settledJob.asset.file_name}...`,
+          message: `正在下载 ${settledJob.asset.file_name}...`,
           tone: "neutral",
         });
 
@@ -743,7 +743,7 @@ export function useHistoryWorkspace(accessToken: string) {
 
         updateExportState(kind, {
           isBusy: false,
-          message: `${settledJob.asset.file_name} ready`,
+          message: `${settledJob.asset.file_name} 已就绪`,
           tone: "success",
         });
       } catch (exportError: unknown) {
